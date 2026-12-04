@@ -20,8 +20,16 @@ and the installed application checks.
 
 ## Reference task client
 
-For local verification, `tests/task-client.sh --build-only <output-directory>`
-builds the Task CLI and Console for the build host. Use the
+On Linux, install Python 3.11 or later, a C linker and the Rust toolchain
+specified in [rust-toolchain.toml](../rust-toolchain.toml), including Clippy.
+From the repository root, build the Console and Task CLI into a fresh directory:
+
+```sh
+output_dir="$(mktemp -d)"
+CARGO_ARCHIVES_FETCH=1 apps/tests/task-client.sh --build-only "$output_dir/bin"
+```
+
+The first build can fetch locked third-party crates from crates.io. Use the
 [ARM64 board build](docs/software-acceptance.md#arm64-board-build) for Board Runtime inputs.
 
 The Task CLI, Console and Recorder each own a Cargo manifest and lock in their
@@ -82,8 +90,7 @@ host. The check verifies both archives against the workspace lock and remaps bui
 Use the Linux x86-64 computer that will run MuJoCo and display the Console.
 The current launcher prints a local URL that you can open in your existing
 browser. The Profile's `browser` command is optional and can open that URL
-automatically. The historical v0.1.0 `mujoco-runtime.tar.gz` ships a headless
-Chrome profile for software checks and does not contain the desktop wheelhouse.
+automatically.
 
 For a desktop release, follow the [Linux desktop installation instructions](../docs/simulation.md#安装-linux-桌面发行包)
 to verify and unpack the archive, install from its wheelhouse and create the

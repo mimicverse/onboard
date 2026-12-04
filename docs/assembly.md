@@ -121,8 +121,8 @@ Each component supplies `asset` (its filename) and `build` (its SHA-256).
 Skill Execution supplies both the standalone Task API and the full Skill SDK.
 Supply the SDK files under
 `sdk-artifacts/<layer>/<asset>`, with hyphens in the layer directory names.
-The installed release reports its SDK pins. Each SDK remains an
-independent download from its provider repository.
+The installed release reports its SDK pins. The matching SDK archives for
+this source tree are in [build/inputs](../build/inputs).
 
 Collect build records from the fixed provider outputs and verify them against
 the original build evidence. Pass the approved records file and its

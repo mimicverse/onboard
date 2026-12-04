@@ -38,12 +38,11 @@ Run the projection cases against each supported read-only capability when its fi
 
 The Console uses the Robot Control SDK directly to submit a grant release and keeps one provider connection for the active browser page. An original-number lookup can use a separate connection. The configured Control idle limit closes the provider connection if a heartbeat fails to complete in time. The HTTP I/O timeout applies to each request independently.
 
-Use the managed Robot Control executable and its `robot-control.build.json`. Set `CONTROL_SOURCE_ARCHIVE` to the `onboard-robot-control-51d03bd8.tar.gz` corresponding source attachment from the Linux release. Extract the HD1910 fixture from that attachment to `CONTROL_DEVICE_FIXTURE`. The runner checks the executable digest, matched public Control SDK and fixture digest. Build the SDK peer from this checkout. The check starts Console and uses Node.js and Chrome to exercise the grant panel.
+Use the managed Robot Control executable and its `robot-control.build.json`. Set `CONTROL_SOURCE` to a matching [Robot Control checkout](https://github.com/mimicverse/onboard-robot-control). The runner checks the executable digest, matched public Control SDK and fixture digest. Build the SDK peer from this checkout. The check starts Console and uses Node.js and Chrome to exercise the grant panel.
 
 ```sh
 sha256sum --check "$CONTROL_ARTIFACT_CHECKSUMS"
-tar -xOf "$CONTROL_SOURCE_ARCHIVE" onboard-robot-control-51d03bd8/ci/fixtures/hd1910_device.py \
-  > "$CONTROL_DEVICE_FIXTURE"
+CONTROL_DEVICE_FIXTURE="$CONTROL_SOURCE/ci/fixtures/hd1910_device.py"
 tests/task-client.sh --console-only "$OUTPUT_DIR"
 tests/control-sdk-peer.sh "$OUTPUT_DIR"
 python3 -B tests/control-console.py "$CONTROL_EXECUTABLE" "$CONTROL_BUILD_RECORD" \

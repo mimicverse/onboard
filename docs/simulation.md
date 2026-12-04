@@ -12,11 +12,10 @@ world.
 
 ## 安装 Linux 桌面发行包
 
-本节适用于随包提供 `wheelhouse/` 的桌面发行。v0.1.0 的同名附件使用无头 Profile，
-且未包含 `wheelhouse/`。在 Linux x86-64 主机安装带共享 `libpython` 的
+本节适用于已取得桌面安装包及配套校验清单的用户。安装包包含 `wheelhouse/`。
+在 Linux x86-64 主机安装带共享 `libpython` 的
 CPython 3.12。发行 Profile 配置了 `browser` 时，还需安装指定的桌面浏览器。
-从同一 Onboard Release 下载
-`mujoco-runtime.tar.gz` 及 `SHA256SUMS`，在下载目录验证附件。
+将同一版本的 `mujoco-runtime.tar.gz` 和 `SHA256SUMS` 放在同一目录，再验证安装包。
 
 ```sh
 awk '$2 == "mujoco-runtime.tar.gz"' SHA256SUMS | sha256sum --check --strict
@@ -286,10 +285,8 @@ loads and qualifies each ONNX model and manifest.
 | `bipedal_to_quadrupedal` | Bipedal to Quadrupedal Transition | Configure the direction, locked reference, and entry and tracking limits under `tracking.policy.transition`. Checkpoint 449 samples the forward phase from the shared body reference. Bind the verified transition method and terminal posture source. | Qualify the complete transition and the subsequent Quadrupedal Walk using actual feedback from the same world. |
 | `quadrupedal_to_bipedal` | Quadrupedal to Bipedal Transition | Configure the direction, locked reference, and entry and tracking limits under `tracking.policy.transition`. Checkpoint 400 uses the reverse phase and interpolates the two measured endpoint poses. Bind the verified transition method and terminal posture source. | Qualify the complete transition and the subsequent Bipedal Walk using actual feedback from the same world. |
 
-Use the four original ONNX files under `policies/` at the [fixed Skill
-Development main revision](https://github.com/mimicverse/skill-development/tree/9a8393bf9bbedc47256bf036728171cadae9ad2c/policies).
-The [input manifest](https://github.com/mimicverse/skill-development/blob/9a8393bf9bbedc47256bf036728171cadae9ad2c/README.md#m32-policy-inputs)
-records the original SHA-256 values and the shared transition reference.
+Supply the four ONNX models, their manifests and the shared transition reference
+for the selected Profile. These assets are distributed separately from the Onboard source.
 Record exact approved policy, derived policy, and manifest digests in the
 artifact and Profile records. Both Walk derivatives add the command semantics
 for the Rust loader. The loader rejects transition originals at a Walk mode.
