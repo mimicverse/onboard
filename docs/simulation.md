@@ -66,8 +66,8 @@ corresponding path with `--profile`.
 | --- | --- |
 | Bipedal Walk | `profile.json` |
 | Quadrupedal Walk | `payload/start-profiles/quadrupedal-home/profile.json` |
-| Bipedal to Quadrupedal | `payload/start-profiles/standing-measured/profile.json` |
-| Quadrupedal to Bipedal | `payload/start-profiles/gorilla-measured/profile.json` |
+| Bipedal to Quadrupedal Transition | `payload/start-profiles/standing-measured/profile.json` |
+| Quadrupedal to Bipedal Transition | `payload/start-profiles/gorilla-measured/profile.json` |
 
 For example, to start on all fours:
 
@@ -374,7 +374,13 @@ Concurrent instances require separate state directories and loopback ports.
 | `motion` | `machine`, `reference_frame`, `reference_point`, `calibration_version`, and `max_age_ms` for original motion evidence. For transition actions, `transition_ground_geom` names the fixed scene plane used to measure the height of the floating base origin. |
 | `s2_host` | Required for configured S2 methods. `entry` names a locked `payload/` member. `settings` follow S2 Host schema 1 and include the frame limit, authority module, and credential file. |
 | `control_observation` | Required for configured Skill Runtime joint observations. Supply the Robot Control permit's `capacity` and `check_period`. |
-| `operator_joint` | Optional. Enable single-joint control under `services.console_uid`. Set the shared `idle_ms`, a dedicated `source`, a read-only `observation`, a `joint` `mode` without policy tracking, and locked `head_axes` settings under `payload/`. Voice has its own configuration. |
+| `console.control_idle_ms` | Console idle timeout in milliseconds. Required for manual motion or single-joint control. |
+| `operator_joint` | Optional. Enable single-joint control under `services.console_uid`. Set a dedicated `source`, a read-only `observation`, a `joint` `mode` without policy tracking, and locked `head_axes` settings under `payload/`. Voice has its own configuration. |
+
+When reusing a custom profile from an earlier release, move its existing
+`operator_joint.idle_ms` value to `console.control_idle_ms` and remove the old
+key. Keep the value in milliseconds. For manual motion without single-joint
+control, set `console.control_idle_ms` directly and omit `operator_joint`.
 
 In all four bundled profiles, `tracking.policy.joints` maps the policy's
 `left_elbow_pitch_joint` and `right_elbow_pitch_joint` to the Fleet's
@@ -402,10 +408,42 @@ motion protection digests.
 `control.hardware.scenario` can select actuator settings, `support_geoms`,
 `self_collision`, and `actuation_delay_steps`. The frozen scene supplies the
 robot geometry, identified actuator parameters, and the physics grid. Delay is
-in physics substeps and may be at most one Control period. Motion evidence
-binds the scene digest, initial pose digest, selected scenario,
-and any configured transition ground geometry. Each
-Control mode reports the exact digest of its own loaded model.
+in physics substeps and may be at most one Control period.
+
+The locked scene can also configure `simulation.body_joint_backlash_rad`
+and `simulation.multi_ccd`. Policy feedback includes configured encoder
+play, while rendering and return to the stand use the physical joints.
+
+Use `scenario.mode_actuation` to bind `kp_fw`, `kd_fw` and `delay_steps`
+to individual Control modes. A mode may also set `vin` and select its
+support geometry and CCD settings. Control applies these settings before it
+enables the actuators. An optional `entry_targets_rad` seeds actuator history
+and the delay queue at the first authorized locomotion tick. During a receiver handoff, the
+selected command applies the receiving mode's proportional gain and preserves
+the delay queue. Both stages use the same derivative gain. Control resolves the
+receiver from the tracking policy's `terminal.receiver_mode`. If
+`mode_actuation` is set, it must cover all tracking modes.
+
+For a velocity policy, `delay_actor_body_one_tick` delays the actor's
+angular velocity and projected gravity. Protection uses live feedback.
+`min_home_gravity_alignment` sets the ongoing orientation guard.
+`home_ramp` sets the duration and position threshold for a smooth move
+from measured joint angles to the policy HOME before the actor starts.
+
+Set `terminal.kind` to select how the motion ends. `endpoint_hold` keeps the
+Bipedal to Quadrupedal Transition policy running at the endpoint until the
+measured state settles. `receiver_handoff` blends the Quadrupedal to Bipedal
+Transition policy into zero-command Bipedal Walk once the measured state
+settles. Both rules require `settling` limits for duration, timeout, gravity,
+angular speed, and sample continuity. `receiver_handoff` also requires
+`receiver_mode`, `duration`, and `standing_joint_error_rad`, and uses the
+receiving mode's posture envelope during the blend. Control records completion when
+the device adopts the corresponding command. A finite plan can use
+`fixed_pose` with a receiving mode, a duration, and a compensation factor.
+
+Motion evidence binds the scene digest, initial pose digest, selected
+scenario, and any configured transition ground geometry. Each Control mode
+reports the digest of its loaded model.
 
 Before starting services, the launcher checks the installed Skill Library,
 report and evidence digests. Qualification binds the selected Skill method,

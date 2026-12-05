@@ -168,7 +168,7 @@ fn main() -> Result<()> {
     } = configuration;
     let turns = realtime_turns.map(realtime::Turns::open).transpose()?;
     let model = model
-        .map(|path| model::Model::open(path, robot_pose_socket))
+        .map(|path| model::Model::open(path, robot_pose_socket).map(Arc::new))
         .transpose()?;
     let simulation = robot_pose_socket.is_some();
     let camera_source = camera.as_ref().map(|input| (input.stream, input.sensor));
@@ -226,7 +226,7 @@ fn main() -> Result<()> {
             origin.clone(),
             instance.clone(),
             camera.map(|input| input.config),
-            model,
+            model.clone(),
             timeout,
         )?
     } else {
@@ -321,6 +321,7 @@ fn main() -> Result<()> {
     ).expect("Console browser policy")];
     let task = TaskHttp {
         endpoint: task_endpoint,
+        simulation_model: model.as_deref().filter(|_| simulation && managed_motion),
         request: Mutex::new(()),
         withdrawal,
         handback: Mutex::new(()),

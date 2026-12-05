@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::time::Instant;
+
 use anyhow::{Context, Result, ensure};
 use onboard_robot_control_sdk::{ManualLocomotionPhase, ManualLocomotionStatus, Outcome};
 use onboard_skill_execution_sdk::{
@@ -18,9 +20,13 @@ use onboard_task_api::{
 use onboard_task_query::{LookupResult, project_response};
 use serde_json::{Value, json};
 
-use crate::task_actions::Velocity;
+use crate::{model::Model, task_actions::Velocity};
 
-pub(super) fn handbacks(client: &Client, task_id: u64) -> Result<LookupResult> {
+pub(super) fn handbacks(
+    client: &Client,
+    task_id: u64,
+    simulation: Option<(&Model, Instant)>,
+) -> Result<LookupResult> {
     let record = match client.query_task(TaskQuery::TaskId(task_id)) {
         Ok(record) => record,
         Err(error) => return project_response(Err(error)),
@@ -29,20 +35,31 @@ pub(super) fn handbacks(client: &Client, task_id: u64) -> Result<LookupResult> {
         record.receipt.as_ref().map(|receipt| receipt.task_id) == Some(task_id),
         "Task query returned a different task"
     );
-    handbacks_for_record(client, record)
+    project_handbacks(client, record, simulation)
 }
 
 pub(super) fn handbacks_for_record(client: &Client, record: TaskRecord) -> Result<LookupResult> {
-    let task_id = record
+    project_handbacks(client, record, None)
+}
+
+fn project_handbacks(
+    client: &Client,
+    record: TaskRecord,
+    simulation: Option<(&Model, Instant)>,
+) -> Result<LookupResult> {
+    let receipt = record
         .receipt
-        .context("Task query reply has no task receipt")?
-        .task_id;
+        .context("Task query reply has no task receipt")?;
+    let task_id = receipt.task_id;
+    let first_execution = record.executions.first().copied();
     let mut executions = Vec::with_capacity(record.executions.len());
-    let mut settled = matches!(
+    let terminal = matches!(
         TaskState::try_from(record.state),
         Ok(TaskState::Succeeded | TaskState::Interrupted | TaskState::TimedOut)
     );
+    let mut settled = terminal;
     let mut owner = None;
+    let mut previous_binding = None;
     for execution in record.executions {
         let action = match query(client, execution) {
             Ok(action) => action,
@@ -64,7 +81,21 @@ pub(super) fn handbacks_for_record(client: &Client, record: TaskRecord) -> Resul
             .as_ref()
             .map(|value| (value.execution_id, value.revision));
         let identity = (action.execution_id, action.revision);
+        let binding = (terminal
+            && simulation.is_some()
+            && first_execution == Some(execution)
+            && origin == Some(identity))
+        .then(|| action.run_binding.clone());
         let (mut projection, device_settled) = project_current(client, action)?;
+        let cancellation_closed =
+            |cancel: &Value| matches!(cancel["state"].as_str(), Some("confirmed" | "unconfirmed"));
+        if let Some(binding) = binding
+            && cancellation_closed(&projection["cancel"])
+            && (projection["cancel_retry"].is_null()
+                || cancellation_closed(&projection["cancel_retry"]))
+        {
+            previous_binding = Some(binding);
+        }
         match origin {
             Some(source) if source == identity => {
                 ensure!(
@@ -82,9 +113,21 @@ pub(super) fn handbacks_for_record(client: &Client, record: TaskRecord) -> Resul
         }
         executions.push(projection);
     }
-    Ok(LookupResult::Returned(
-        json!({ "task_id": task_id, "executions": executions, "settled": settled }),
-    ))
+    let mut result = json!({
+        "task_id": task_id, "revision": receipt.revision, "executions": executions, "settled": settled,
+    });
+    if let (Some(binding), Some((model, deadline))) = (previous_binding, simulation)
+        && model.names_previous_world(&binding)
+    {
+        let can_start = model.simulation_ready(deadline)
+            && client.preflight(0).is_ok_and(|admission| {
+                admission.window.is_some()
+                    && admission.release.is_some()
+                    && !admission.principal.trim().is_empty()
+            });
+        result["previous_world"] = json!({ "can_start": can_start });
+    }
+    Ok(LookupResult::Returned(result))
 }
 
 pub(super) fn exchange(client: &Client, operation: Operation) -> Result<SkillOutcome, ClientError> {

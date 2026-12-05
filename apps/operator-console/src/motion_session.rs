@@ -213,7 +213,7 @@ impl Owner {
             drop(held);
             if let Some(task) = task {
                 if let Ok(client) = Client::new(&self.endpoint, self.timeout)
-                    && matches!(task_device::handbacks(&client, task),
+                    && matches!(task_device::handbacks(&client, task, None),
                         Ok(LookupResult::Returned(result)) if result["settled"] == true)
                 {
                     self.finish(original);

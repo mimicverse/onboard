@@ -248,7 +248,10 @@ class SimulationStartupTests(unittest.TestCase):
             with self.subTest(report=report):
                 self.check_console_startup(desktop=True, report=report)
 
-    def check_console_startup(self, *, desktop, bounded_motion=True, report=None):
+    def test_manual_walk_uses_task_control_without_a_joint_scope(self):
+        self.check_console_startup(desktop=False, manual_walk=True)
+
+    def check_console_startup(self, *, desktop, bounded_motion=True, report=None, manual_walk=False):
         origin = "http://127.0.0.1:17856/"
         ready = (origin + "\n").encode()
         console_report = ready if report is None else report
@@ -273,13 +276,16 @@ class SimulationStartupTests(unittest.TestCase):
                 "startup_timeout_ms": 100, "shutdown_timeout_ms": 100,
                 "state_directory": str(root / "state"), "runtime_directory": str(root),
             }
+            if manual_walk:
+                profile["console"]["control_idle_ms"] = 1_000
             if desktop:
                 profile["browser"] = ["/bin/true"]
             control = {
                 "sockets": {"skill": "/tmp/control.sock"},
                 "control": {"modes": []},
             }
-            actions = [{"contract_id": "walk", "object": "robot", "command": {"kind": "walk"}}]
+            actions = [{"contract_id": "walk", "method_version": "1", "object": "robot",
+                        "command": {"kind": "manual_walk" if manual_walk else "walk"}}]
             names = []
 
             def start(runtime, name, argv, **options):
@@ -294,6 +300,10 @@ class SimulationStartupTests(unittest.TestCase):
                         self.assertNotIn("bounded_simulation", installed)
                 if name == "console":
                     self.assertTrue(options["pipe"])
+                    self.assertEqual("--control-idle-ms" in argv, manual_walk)
+                    self.assertNotIn("--control-scope", argv)
+                    if manual_walk:
+                        self.assertEqual(argv[argv.index("--control-idle-ms") + 1], "1000")
                     self.assertEqual((runtime.run / "browser").exists(), desktop)
                     motion_path = Path(argv[argv.index("--motion-actions") + 1])
                     self.assertEqual(json.loads(motion_path.read_bytes()), actions)
@@ -310,6 +320,9 @@ class SimulationStartupTests(unittest.TestCase):
                 configured = json.loads(path.read_bytes())
                 self.assertIs(configured["bounded_simulation"], True)
                 self.assertEqual(configured["limits"]["task_window_ms"], 120_000)
+                return {"motion_qualification": {"task_methods": [
+                    {"contract_id": "walk", "version": "1", "manual_authorization_ms": 2_200},
+                ]}}
 
             if not launches:
                 result = self.assertRaisesRegex(RuntimeError, "configured loopback origin")
@@ -323,6 +336,7 @@ class SimulationStartupTests(unittest.TestCase):
                 patch.object(launch, "qualify_motion_evidence", side_effect=qualify),
                 patch.object(launch, "qualify_managed_configuration", side_effect=cold_check) as check_skill,
                 patch.object(launch, "snapshot_environment", return_value={}),
+                patch.object(launch, "check_configuration", return_value=b"{}") as check_console,
                 patch.object(launch, "service_ready"),
                 patch.object(launch.signal, "signal"),
                 patch.object(launch.Runtime, "start", start),
@@ -334,6 +348,7 @@ class SimulationStartupTests(unittest.TestCase):
                 launch.launch(profile)
             stop.assert_called_once()
             self.assertEqual(check_skill.call_count, int(bounded_motion))
+            self.assertEqual(check_console.call_count, int(manual_walk))
             self.assertEqual(names.count("browser"), int(desktop and launches))
             lines = output.getvalue().splitlines()
             self.assertEqual("Onboard simulation ready" in lines, launches)

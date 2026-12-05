@@ -12,10 +12,11 @@ use onboard_realtime_wire::{
     ConversationContext, SkillContext, SkillDescription, Ticket,
 };
 use onboard_task_api::{
-    client::{Client, SubmissionWithdrawal},
+    client::{Client, ClientError, SubmissionWithdrawal},
     identity::{AdmissionWindow, OperationKind, RequestId},
     task::{Guarantee, OrchestrationMode, SubmitTask, TaskQuery, TaskRecord, TaskState},
     value::{Scalar, Value, WalkTarget},
+    wire::FailureCode,
 };
 use onboard_task_query::{LookupResult, project_receipt, project_record, project_response};
 use prost::Message;
@@ -25,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     http_lane::{HttpResponse, Request, json_reply, problem},
+    model::Model,
     realtime::{Turn, Turns},
 };
 
@@ -224,12 +226,18 @@ impl MotionActions {
         deadline: Instant,
         turns: Option<&Turns>,
         owner: Option<&Owner>,
+        simulation: Option<&Model>,
     ) -> Result<HttpResponse> {
         if request.path.starts_with("/api/motion/start/") {
             let Some(owner) = owner else {
                 return Ok(problem(404, "Continuous locomotion is unavailable."));
             };
-            return self.start(task, owner, request);
+            return self.start(
+                task,
+                owner,
+                request,
+                simulation.map(|model| (model, deadline)),
+            );
         }
         if let Some(execution) = request.path.strip_prefix("/api/motion/recover-handback/") {
             let Ok(execution @ 1..) = execution.parse::<u64>() else {
@@ -320,6 +328,23 @@ impl MotionActions {
                         400,
                         "The request does not match the configured motion action.",
                     ));
+                }
+                if simulation.is_some_and(|model| !model.simulation_ready(deadline)) {
+                    let Some(original) = submission.request_id.clone() else {
+                        return Ok(problem(400, "An original task submission ID is required."));
+                    };
+                    match task.query_task(TaskQuery::Submission(original)) {
+                        // The original remains idempotent after its own skill takes Control.
+                        Ok(_) => {}
+                        Err(ClientError::Rejected(failure))
+                            if failure.code() == FailureCode::NotAdmitted =>
+                        {
+                            return Ok(simulation_not_ready());
+                        }
+                        Err(error) => {
+                            return project_response(Err(error)).map(crate::routes::task_response);
+                        }
+                    }
                 }
                 project_response(
                     task.submit_task(submission)
@@ -589,6 +614,16 @@ fn original(principal: String, window: Option<AdmissionWindow>) -> Result<Reques
         kind: OperationKind::SubmitTask as i32,
         window: Some(window),
     })
+}
+
+fn simulation_not_ready() -> HttpResponse {
+    json_reply(
+        409,
+        json!({
+            "detail": "The simulation is not ready to start a new skill.",
+            "disposition": "NotDispatched",
+        }),
+    )
 }
 
 fn prepared(id: &RequestId, request: Vec<u8>) -> Json {

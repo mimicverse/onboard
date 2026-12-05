@@ -25,7 +25,7 @@ pub fn start(
     console_origin: String,
     instance: std::sync::Arc<str>,
     camera: Option<Config>,
-    model: Option<Model>,
+    model: Option<std::sync::Arc<Model>>,
     timeout: Duration,
 ) -> Result<String> {
     let preview = camera
@@ -37,7 +37,9 @@ pub fn start(
         console_origin,
         instance,
         timeout,
-        move |request, deadline| response(request.path, preview.as_ref(), model.as_ref(), deadline),
+        move |request, deadline| {
+            response(request.path, preview.as_ref(), model.as_deref(), deadline)
+        },
     )
 }
 

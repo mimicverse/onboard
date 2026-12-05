@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::time::Instant;
+
 use anyhow::{Context, Result, ensure};
 use onboard_skill_execution_sdk::{
     execution::{Discover, Discovery, ExecutionQuery, Query, Start},
@@ -11,15 +13,20 @@ use onboard_task_api::{
     identity::{OperationKind, RequestId},
     task::{OrchestrationMode, TaskQuery},
     value::{Scalar, Value},
+    wire::FailureCode,
 };
 use onboard_task_query::project_response;
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::{Action, Command, MotionActions, Velocity, decode_exact, original, prepared};
+use super::{
+    Action, Command, MotionActions, Velocity, decode_exact, original, prepared,
+    simulation_not_ready,
+};
 use crate::{
     http_lane::{HttpResponse, Request, problem},
+    model::Model,
     motion_session::Owner,
     routes::task_response,
     task_device::{exchange, manual_walk},
@@ -46,6 +53,7 @@ impl MotionActions {
         task: &Client,
         owner: &Owner,
         request: &Request<'_>,
+        simulation: Option<(&Model, Instant)>,
     ) -> Result<HttpResponse> {
         let token = request.header("X-Motion-Session");
         let content = request.header("Content-Type");
@@ -183,6 +191,33 @@ impl MotionActions {
                     .is_some_and(|(current, _)| current == id)
                 {
                     return Ok(problem(409, "The original run closed before Start."));
+                }
+                if start.step == 0
+                    && simulation.is_some_and(|(model, deadline)| !model.simulation_ready(deadline))
+                {
+                    let original = start
+                        .request_id
+                        .clone()
+                        .context("Missing original Start ID")?;
+                    match exchange(
+                        task,
+                        Operation::Query(Query {
+                            query: Some(ExecutionQuery::Request(original)),
+                        }),
+                    ) {
+                        // An admitted Start can be replayed after it takes Control.
+                        Ok(Outcome::ExecutionRecord(_)) => {}
+                        Ok(_) => return Err(ClientError::UnexpectedOutcome.into()),
+                        Err(ClientError::Rejected(failure))
+                            if matches!(
+                                failure.code(),
+                                FailureCode::NotAdmitted | FailureCode::PendingReconciliation
+                            ) =>
+                        {
+                            return Ok(simulation_not_ready());
+                        }
+                        Err(error) => return Ok(task_response(project_response(Err(error))?)),
+                    }
                 }
                 project_response(exchange(task, Operation::Start(start)).and_then(|outcome| {
                     match outcome {
