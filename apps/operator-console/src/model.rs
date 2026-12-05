@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use onboard_robot_control_sdk::ManagementReport;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, Visitor},
@@ -152,7 +153,7 @@ impl Model {
         })
     }
 
-    fn read_pose(&self, path: &Path, deadline: Instant) -> Result<Vec<u8>> {
+    fn read_snapshot(path: &Path, request: u8, deadline: Instant) -> Result<Vec<u8>> {
         // A nonblocking Unix connect also bounds the wait for a full listener backlog.
         // SAFETY: socket takes integer arguments and returns a new descriptor on success.
         let fd = unsafe {
@@ -176,16 +177,43 @@ impl Model {
                 .context("Robot pose deadline elapsed")
         };
         socket.set_write_timeout(Some(remaining()?))?;
-        ensure!(socket.send(&[2])? == 1, "Incomplete robot pose request");
+        ensure!(
+            socket.send(&[request])? == 1,
+            "Incomplete simulation snapshot request"
+        );
         socket.set_read_timeout(Some(remaining()?))?;
         const LIMIT: usize = 64 * 1024;
         let mut bytes = vec![0; LIMIT + 1];
         let size = socket.recv(&mut bytes)?;
         ensure!(
             (1..=LIMIT).contains(&size),
-            "Missing or oversized robot pose packet"
+            "Missing or oversized simulation snapshot"
         );
         bytes.truncate(size);
+        Ok(bytes)
+    }
+
+    pub(super) fn names_previous_world(&self, original: &str) -> bool {
+        !original.trim().is_empty() && original != self.manifest.binding
+    }
+
+    fn simulation_status(&self, deadline: Instant) -> Option<ManagementReport> {
+        // Read the paired snapshot socket. The supervisor's management socket
+        // also handles control requests and remains separate.
+        let packet = Self::read_snapshot(self.pose_socket.as_deref()?, 3, deadline).ok()?;
+        let report: ManagementReport = serde_json::from_slice(&packet).ok()?;
+        (report.binding == self.manifest.binding).then_some(report)
+    }
+
+    pub(super) fn simulation_ready(&self, deadline: Instant) -> bool {
+        self.simulation_status(deadline).is_some_and(|status| {
+            status.state == onboard_robot_control_sdk::ManagedState::Standby
+                && status.body_feedback_available == Some(true)
+        })
+    }
+
+    fn read_pose(&self, path: &Path, deadline: Instant) -> Result<Vec<u8>> {
+        let bytes = Self::read_snapshot(path, 2, deadline)?;
         let pose: Pose<'_> = serde_json::from_slice(&bytes)?;
         let norm_squared: f64 = pose.root_orientation_wxyz.iter().map(|n| n * n).sum();
         ensure!(

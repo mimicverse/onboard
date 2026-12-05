@@ -217,7 +217,7 @@ dependencies = [
 name = "onboard-robot-control-sdk"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3"
+checksum = "e1eff99cb332c810ae2605600beb8f6b8527c579aea1188c6b2c4ffdf526a860"
 dependencies = [
  "rustix",
  "serde",

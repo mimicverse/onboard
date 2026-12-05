@@ -36,6 +36,7 @@ pub(super) struct ControlHttp<'a> {
 
 pub(super) struct TaskHttp<'a> {
     pub endpoint: Option<&'a Path>,
+    pub simulation_model: Option<&'a crate::model::Model>,
     pub request: Mutex<()>,
     pub withdrawal: Arc<Mutex<()>>,
     pub handback: Mutex<()>,
@@ -160,6 +161,7 @@ pub(super) fn handle(
                 deadline,
                 task.turns.as_ref(),
                 task.owner.as_ref(),
+                task.simulation_model,
             )
         });
     }
@@ -189,7 +191,12 @@ pub(super) fn handle(
             return problem(400, "Enter a positive task ID.");
         };
         return dispatch_task(task.endpoint, &task.handback, deadline, |client| {
-            task_device::handbacks(client, id).map(task_response)
+            task_device::handbacks(
+                client,
+                id,
+                task.simulation_model.map(|model| (model, deadline)),
+            )
+            .map(task_response)
         });
     }
 

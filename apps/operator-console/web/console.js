@@ -155,6 +155,7 @@ async function call(path, options = {}) {
     }
     return item;
   });
+  if (consoleChanged) throw Error("The Console restarted. Reload this tab to continue.");
   return { status: response.status, headers: response.headers, value };
 }
 
@@ -377,8 +378,10 @@ function recoveryStatusText(execution) {
   }
 }
 
-function readHandback(id) {
+function readHandback(id, fresh = false) {
   const key = id;
+  const pending = pendingHandbacks.get(key);
+  if (fresh && pending) return pending.catch(() => undefined).then(() => readHandback(id, true));
   if (!pendingHandbacks.has(key)) {
     const request = call(`/api/task-handbacks/${encodeURIComponent(id)}`, {
       signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
@@ -516,6 +519,7 @@ if (element("walk-actions")) {
   let taskRefreshRequest;
   let motionHandbackRequest;
   let pendingCancelRefresh;
+  let previousWorld;
   let manualActions = new Set();
   let lease;
   let support;
@@ -531,6 +535,11 @@ if (element("walk-actions")) {
   const withdrawalRequested = (saved) => saved?.action === "cancel" || saved?.action === "withdraw";
   const stopPending = () => withdrawalRequested(original) && original.pending;
   const manualCancellationPending = () => original?.manual && original.action === "cancel" && original.pending;
+  const previousWorldRun = () => previousWorld?.original === original?.original ? previousWorld : undefined;
+  const canStartAfterCancellation = () => {
+    const previous = previousWorldRun();
+    return previous?.canStart === true && previous.runtimeFailure === runtimeFailure;
+  };
   const isAcceptedCancellation = (cancel) => cancel?.accepted === true && cancel.state === "pending"
     && decimalId(cancel.number) && cancel.number !== "0";
   const acceptedCancellationPending = () => manualCancellationPending() && linkedRun(walkTask)
@@ -898,7 +907,8 @@ if (element("walk-actions")) {
   }
 
   updateWalkActions = () => {
-    const pending = original?.pending;
+    const previous = previousWorldRun();
+    const pending = previous ? !canStartAfterCancellation() : original?.pending;
     const active = walkTask?.state === "Active";
     const canCancelReleased = original?.manual && ["submit", "withdraw"].includes(original.action)
       && linkedRun(walkTask) && runEnded(walkTask.state);
@@ -906,7 +916,7 @@ if (element("walk-actions")) {
     start.disabled = action.disabled || Boolean(lease) || !skillServiceAvailable();
     command.disabled = sendCommand.disabled = busy || withdrawing || !checked || Boolean(pending) || active
       || Boolean(lease) || !action.options.length || !skillServiceAvailable();
-    stop.disabled = withdrawing || acceptedCancellationPending() || (preparing ? preparing.cancelled
+    stop.disabled = (Boolean(previous) && !preparing) || withdrawing || acceptedCancellationPending() || (preparing ? preparing.cancelled
       : !original || (checked && !active && !pending && !canCancelReleased));
     stop.hidden = !active && !pending && !preparing && !withdrawing && stop.disabled;
     checkHandback.disabled = busy || withdrawing;
@@ -920,17 +930,69 @@ if (element("walk-actions")) {
     const voiceTicket = voiceFeedback && voiceFeedback.original === original?.original ? voiceFeedback.ticket : original?.turn;
     if (voiceTicket) showVoiceExecution?.(voiceTicket, taskState.textContent, summary);
     recover.disabled = busy || sendingSpeed || withdrawing || !original;
-    retry.disabled = busy || sendingSpeed || withdrawing || acceptedCancellationPending()
+    retry.disabled = Boolean(previous) || busy || sendingSpeed || withdrawing || acceptedCancellationPending()
       || (original?.manual && !lease && !withdrawalRequested(original));
+    if (previous) retry.hidden = true;
     renderSpeed();
   };
 
-  const retain = (value) => {
-    if (!value.instance && value.original && value.original !== original?.original) value.instance = consoleInstance;
+  const storeOriginal = (value) => {
+    const history = original?.previousCancellations;
     sessionStorage.setItem(storage, JSON.stringify(value));
     original = value;
+    if (value.previousCancellations !== history) showPreviousCancellations();
     showStageHistory();
   };
+
+  const retain = (value) => {
+    const history = original?.previousCancellations ?? [];
+    const previous = previousWorldRun();
+    if (previous && value.original !== previous.original) {
+      const { original, taskId, revision, execution, cancel, cancelRetry } = previous;
+      value.previousCancellations = [...history, { original, taskId, revision, execution, cancel, cancelRetry }];
+    } else if (history.length) value.previousCancellations = history;
+    if (!value.instance && value.original && value.original !== original?.original) value.instance = consoleInstance;
+    storeOriginal(value);
+  };
+
+  function showPreviousCancellations() {
+    const list = element("walk-previous-cancellations");
+    list.replaceChildren(...(original?.previousCancellations ?? []).map((saved) => {
+      const { taskId, revision, execution, cancel, cancelRetry } = saved;
+      const row = document.createElement("li");
+      row.textContent = `Previous simulation · Task ${taskId} · Execution ${execution}`;
+      for (const [receipt, label] of [[cancel, "Explicit cancellation"], [cancelRetry, "Cancellation retry"]]) {
+        if (!receipt) continue;
+        const outcome = document.createElement("div");
+        outcome.textContent = cancellationText(receipt, label);
+        const check = document.createElement("button");
+        check.type = "button";
+        check.className = "secondary";
+        check.textContent = `Check cancellation ${receipt.number}`;
+        check.addEventListener("click", async () => {
+          check.disabled = true;
+          try {
+            const original = await lookupOriginal(saved.original);
+            if (original.status !== 200 || original.value.task_id !== taskId || original.value.revision !== revision
+                || !original.value.executions?.includes(execution)) throw Error();
+            const path = [taskId, "cancel-release", execution, receipt.number].map(encodeURIComponent).join("/");
+            const result = await call(`/api/task-handbacks/${path}`, {
+              signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+            });
+            if (result.status !== 200 || result.value?.number !== receipt.number) throw Error();
+            outcome.textContent = cancellationText(result.value, label);
+          } catch {
+            outcome.textContent = `${cancellationText(receipt, label)} · Current readback unavailable.`;
+          } finally {
+            check.disabled = false;
+          }
+        });
+        row.append(outcome, check);
+      }
+      return row;
+    }));
+    list.hidden = !list.childElementCount;
+  }
 
   function settleStage(saved, execution, state) {
     const stage = saved.manualStart;
@@ -998,7 +1060,10 @@ if (element("walk-actions")) {
       : executions?.find(item => item.execution_id === owner && item.grant_owner === owner);
   };
 
-  const showMotionHandback = (task, refreshing = false) => {
+  const closedCancellation = (receipt) => ["confirmed", "unconfirmed"].includes(receipt?.state)
+    && decimalId(receipt.number) && receipt.number !== "0";
+
+  const showMotionHandback = (task, refreshing = false, fresh = false) => {
     if (!runEnded(task.state) || !linkedRun(task)) {
       handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
       delete handback.dataset.state;
@@ -1006,7 +1071,8 @@ if (element("walk-actions")) {
     }
     const matches = (other) => other?.task_id === task.task_id && other.revision === task.revision && other.state === task.state;
     const saved = original;
-    if (matches(motionHandbackRequest?.task) && motionHandbackRequest.saved === saved) {
+    const failure = runtimeFailure;
+    if (!fresh && matches(motionHandbackRequest?.task) && motionHandbackRequest.saved === saved) {
       return motionHandbackRequest.request;
     }
     const stillCurrent = () => matches(walkTask) && linkedRun(walkTask)
@@ -1015,6 +1081,10 @@ if (element("walk-actions")) {
       && motionHandbackRequest?.request === request;
     const explicitCancel = saved?.manual && saved.action === "cancel";
     const cancellationPending = explicitCancel && saved.pending;
+    if (previousWorldRun()) {
+      previousWorld.canStart = false;
+      updateWalkActions();
+    }
     handback.hidden = checkHandback.hidden = false;
     retryRelease.hidden = true;
     if (!refreshing && !handback.dataset.state) {
@@ -1023,7 +1093,7 @@ if (element("walk-actions")) {
     const request = (async () => {
       let readFailure;
       try {
-        const result = await readHandback(task.task_id);
+        const result = await readHandback(task.task_id, fresh);
         if (!stillCurrent()) return;
         if (result.status !== 200) readFailure = result.value?.detail;
         if (result.status !== 200 || result.value?.task_id !== task.task_id) throw Error();
@@ -1036,6 +1106,19 @@ if (element("walk-actions")) {
         const cancellation = wrongNumber ? undefined : observedCancel;
         const cancelRetry = wrongNumber ? undefined : originalExecution?.cancel_retry;
         const displayedCancellation = cancellation ?? knownCancel;
+        if (original === saved && explicitCancel) {
+          if (result.value.revision === task.revision && typeof result.value.previous_world?.can_start === "boolean"
+              && closedCancellation(cancellation)
+              && (!cancelRetry || (closedCancellation(cancelRetry) && BigInt(cancelRetry.number) > BigInt(cancellation.number)))) {
+            previousWorld = {
+              original: saved.original, taskId: task.task_id, revision: task.revision, execution: originalExecution.execution_id,
+              cancel: cancellation, cancelRetry, canStart: result.value.previous_world.can_start, runtimeFailure: failure,
+            };
+          } else if (previousWorldRun()) {
+            previousWorld.canStart = false;
+          }
+        }
+        const historical = previousWorldRun();
         if (explicitCancel && displayedCancellation?.number) {
           walkTask.cancel = displayedCancellation;
           if (isAcceptedCancellation(displayedCancellation)) retry.hidden = true;
@@ -1046,7 +1129,7 @@ if (element("walk-actions")) {
         const latestCancellation = cancelRetry ?? displayedCancellation;
         const awaitingRegistration = !cancelRetry && cancellation?.state === "unconfirmed"
           && originalExecution?.handback_recovery_status === "ready";
-        if (cancellationPending && original === saved && latestCancellation?.number
+        if (cancellationPending && !historical && original === saved && latestCancellation?.number
             && (latestCancellation.state === "pending" || awaitingRegistration)) {
           if (pendingCancelRefresh?.saved !== saved || !matches(pendingCancelRefresh.task)
               || pendingCancelRefresh.number !== latestCancellation.number
@@ -1092,7 +1175,7 @@ if (element("walk-actions")) {
           const readiness = recoveryExecutions.map(recoveryStatusText).find(Boolean);
           if (readiness) handback.append(document.createElement("br"), readiness);
         }
-        retryRelease.hidden = !needsRecovery || !eligible || !saved?.original;
+        retryRelease.hidden = Boolean(historical) || !needsRecovery || !eligible || !saved?.original;
         retryRelease.onclick = retryRelease.hidden ? null : () => {
           if (!busy && !withdrawing && !consoleChanged && original === saved && matches(walkTask)) {
             void run(() => recoverRelease(task, saved, eligible));
@@ -1120,6 +1203,7 @@ if (element("walk-actions")) {
         return result;
       } catch {
         if (stillCurrent()) {
+          if (previousWorldRun()) previousWorld.canStart = false;
           delete handback.dataset.state;
           handback.textContent = "Device release could not be checked.";
           if (typeof readFailure === "string" && readFailure) handback.append(document.createElement("br"), readFailure);
@@ -1162,11 +1246,17 @@ if (element("walk-actions")) {
     if (walkTask) void showMotionHandback(walkTask);
   });
 
-  const requireTaskHandback = async () => {
+  const requireTaskHandback = async (starting = false) => {
     const task = walkTask;
     if (!task) return;
     if (!linkedRun(task)) throw Error("Check the original request on this target before continuing.");
-    const result = await (runEnded(task.state) ? showMotionHandback(task) : readHandback(task.task_id));
+    const result = await (runEnded(task.state) ? showMotionHandback(task, false, starting) : readHandback(task.task_id, starting));
+    if (previousWorldRun()) {
+      if (!linkedRun(task) || result?.value?.previous_world?.can_start !== true || !canStartAfterCancellation()) {
+        throw Error("The new simulation cannot start a skill yet.");
+      }
+      return;
+    }
     if (!linkedRun(task) || result?.status !== 200 || result.value.task_id !== task.task_id || !result.value.settled) {
       throw Error(handbackRequired);
     }
@@ -1191,11 +1281,13 @@ if (element("walk-actions")) {
       && pendingCancelRefresh.task.executions[0] === selected.executions?.[0]
       && (pendingCancelRefresh.registrationUntil === undefined
         || performance.now() < pendingCancelRefresh.registrationUntil);
-    if (selected?.state !== "Active" && !readPendingCancel()) return;
+    const waitingForNewWorld = () => !document.hidden && linkedRun(selected)
+      && runEnded(selected.state) && previousWorldRun() && !canStartAfterCancellation();
+    if (selected?.state !== "Active" && !readPendingCancel() && !waitingForNewWorld()) return;
     refresh = setTimeout(async () => {
       if (walkTask !== selected) return;
       if (selected.state !== "Active") {
-        if (!readPendingCancel()) return;
+        if (!readPendingCancel() && !waitingForNewWorld()) return;
         if (!busy && !withdrawing && checked) await showMotionHandback(selected, true);
         else scheduleRefresh();
         return;
@@ -1297,7 +1389,11 @@ if (element("walk-actions")) {
 
   const showUncertain = (saved, detail) => {
     if (original !== saved) return;
-    retry.hidden = acceptedCancellationPending();
+    retry.hidden = Boolean(previousWorldRun()) || acceptedCancellationPending();
+    if (previousWorldRun()) {
+      display("", detail);
+      return;
+    }
     if (retry.hidden) {
       display("Cancellation in progress.");
       return;
@@ -1343,14 +1439,16 @@ if (element("walk-actions")) {
       if (original !== saved) return;
       if (result.status === 200) {
         const withdrawal = saved.action === "cancel_prepare";
-        retain({ ...result.value, turn: saved.turn, action: withdrawal ? "withdraw" : "submit", pending: true });
+        retain({ ...result.value, turn: saved.turn, action: withdrawal ? "withdraw" : "submit", pending: true,
+          checkPreviousWorld: saved.checkPreviousWorld });
         if (!withdrawal && result.value.manual && result.value.session && !lease) startHeartbeats(result.value);
         if (withdrawal) await sendOriginal();
         else await findOriginal();
         return;
       }
       if (result.status === 404) {
-        settleNoTask("This voice request did not start a run.");
+        if (saved.checkPreviousWorld) await restorePreviousCancellation(saved);
+        else settleNoTask("This voice request did not start a run.");
       } else {
         display("The voice request is unconfirmed. Check the original request in Run details.", result.value.detail);
       }
@@ -1398,14 +1496,54 @@ if (element("walk-actions")) {
           retry.hidden = !lease;
         }
       }
+    } else if (saved.checkPreviousWorld && result.status === 422 && result.value.disposition === "NotAdmitted") {
+      await restorePreviousCancellation(saved);
     } else if (!settleClosedOriginal(result)) {
       showUncertain(saved);
     }
   };
 
-  const sendOriginal = async () => {
-    const saved = original;
+  async function restorePreviousCancellation(saved) {
+    const history = saved.previousCancellations ?? [];
+    const previous = history.at(-1);
+    if (!previous || original !== saved || consoleChanged) return;
+    if (lease) dropLease();
+    checked = false;
+    storeOriginal({ original: previous.original, action: "cancel", manual: true, pending: true,
+      previousCancellations: history.slice(0, -1) });
+    await findOriginal();
+  }
+
+  async function recheckPreviousWorld(saved) {
+    const previous = saved.previousCancellations?.at(-1);
+    if (!previous) return false;
+    const result = await readHandback(previous.taskId, true).catch(() => undefined);
+    if (original !== saved || consoleChanged) return false;
+    const value = result?.value;
+    const execution = value?.executions?.find(item => item.execution_id === previous.execution
+      && item.grant_owner === previous.execution);
+    return result?.status === 200 && value.task_id === previous.taskId && value.revision === previous.revision
+      && value.previous_world?.can_start === true && closedCancellation(execution?.cancel)
+      && execution.cancel.number === previous.cancel.number && execution.cancel_retry?.number === previous.cancelRetry?.number;
+  }
+
+  const sendOriginal = async (allowed = () => true) => {
+    let saved = original;
     const withdrawal = withdrawalRequested(saved);
+    const startingAfterCancellation = !withdrawal && saved.checkPreviousWorld;
+    if (startingAfterCancellation) {
+      const authorized = await recheckPreviousWorld(saved);
+      if (original !== saved || consoleChanged) return;
+      if (!authorized || document.hidden || !allowed()) {
+        await restorePreviousCancellation(saved);
+        display("The new simulation cannot start a skill yet.");
+        return;
+      }
+      // After sending, recovery must follow the original request even if the
+      // adopted skill has already taken Control out of Standby.
+      retain({ ...saved, checkPreviousWorld: false });
+      saved = original;
+    }
     const body = withdrawal ? saved.original : saved.request;
     const manualCancel = saved.action === "cancel" && saved.manual;
     const until = performance.now() + BROWSER_READ_TIMEOUT_MS;
@@ -1426,6 +1564,15 @@ if (element("walk-actions")) {
       return;
     }
     if (original !== saved || consoleChanged) return;
+    if (!withdrawal && result.status === 409 && result.value.disposition === "NotDispatched") {
+      if (startingAfterCancellation) {
+        await restorePreviousCancellation(saved);
+        display(result.value.detail);
+      } else {
+        settleNoTask(result.value.detail, undefined, true);
+      }
+      return;
+    }
     if (result.status === 200) {
       if (!withdrawal) {
         await findOriginal();
@@ -1462,6 +1609,11 @@ if (element("walk-actions")) {
       return;
     }
     if (original !== saved) return;
+    if (!stage.velocity && result.status === 409 && result.value.disposition === "NotDispatched") {
+      retry.hidden = !lease;
+      display(result.value.detail);
+      return;
+    }
     if (initialSpeedAttempt && stage.velocity && !stage.zero && result.status === 429
         && result.value?.disposition === "NotDispatched") {
       retain({ ...saved, manualStart: { ...stage, pending: false, disposition: "NotDispatched" } });
@@ -1518,7 +1670,8 @@ if (element("walk-actions")) {
       return;
     }
     const { original: id, request, manual: owned } = result.value;
-    retain({ original:id, request, action:"submit", pending:true, ...(owned ? { manual: true, skill } : {}) });
+    retain({ original:id, request, action:"submit", pending:true,
+      ...(previousWorldRun() ? { checkPreviousWorld: true } : {}), ...(owned ? { manual: true, skill } : {}) });
     if (owned) startHeartbeats(result.value);
     walkTask = undefined;
     updateWalkActions();
@@ -1548,7 +1701,7 @@ if (element("walk-actions")) {
       }
       return;
     }
-    if (!original || withdrawing) return;
+    if (!original || withdrawing || previousWorldRun()) return;
     withdrawing = true;
     if (lease) dropLease();
     retry.hidden = true;
@@ -1587,7 +1740,7 @@ if (element("walk-actions")) {
       preparing = { cancelled: false };
       updateWalkActions();
       try {
-        await requireTaskHandback();
+        await requireTaskHandback(true);
       } catch (error) {
         if (!preparing.cancelled) display(error.message);
         return;
@@ -1604,7 +1757,7 @@ if (element("walk-actions")) {
     return startMotion(async () => {
       if (!available()) return;
       cancelVoiceRelay = cancel;
-      retain({ turn, action: "prepare", pending: true });
+      retain({ turn, action: "prepare", pending: true, ...(previousWorldRun() ? { checkPreviousWorld: true } : {}) });
       walkTask = undefined;
       updateWalkActions();
       const intended = original;
@@ -1625,9 +1778,9 @@ if (element("walk-actions")) {
         display("The voice request is unconfirmed. Check the original request in Run details.", result?.value.detail);
         return;
       }
-      retain({ ...result.value, turn, action: "submit", pending: true });
+      retain({ ...result.value, turn, action: "submit", pending: true, checkPreviousWorld: intended.checkPreviousWorld });
       if (result.value.manual) startHeartbeats(result.value);
-      await sendOriginal();
+      await sendOriginal(available);
       if (result.value.manual && original?.turn === turn && original.action === "submit") {
         if (available()) await prepareStage(result.value.skill, available);
         else await withdraw("withdraw");
@@ -1716,6 +1869,7 @@ if (element("walk-actions")) {
     }
   })));
   if (original?.pending || pendingStart(original)) display("Check the original request in Run details.");
+  showPreviousCancellations();
   updateWalkActions();
   const unavailableSkills = "Skills are unavailable. Check the connection.";
   const loadActions = async () => {
@@ -1747,7 +1901,7 @@ if (element("walk-actions")) {
   walkReady = (async () => {
     await loadActions();
     if (restoreReleasedRun(original) || manualCancellationPending()
-        || (original && !settledOriginal(original) && (!original.pending || original.turn))) {
+        || (original && !settledOriginal(original) && (!original.pending || original.turn || original.checkPreviousWorld))) {
       await run(findOriginal);
     }
   })();

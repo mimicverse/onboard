@@ -303,11 +303,10 @@ def project_operator_joint(settings, control, actions, run, uid):
     from simulation.mujoco.scene_assets import read_simulation_settings
 
     if (not isinstance(settings, dict)
-            or settings.keys() != {"mode", "source", "idle_ms", "observation", "head_axes"}):
+            or settings.keys() != {"mode", "source", "observation", "head_axes"}):
         raise ValueError("Invalid simulation operator joint settings")
     if uid is None:
         raise ValueError("Joint control requires a separate Console service identity")
-    milliseconds(settings["idle_ms"])
     binding = control["control"]
     source, observation = settings["source"], settings["observation"]
     if (not isinstance(source, dict) or source.keys() != {"identity", "generation"}
@@ -359,7 +358,6 @@ def project_operator_joint(settings, control, actions, run, uid):
     binding["observation_readers"] = binding.get("observation_readers", 0) + 1
     pitch, yaw, roll = head_names
     return [
-        "--control-idle-ms", str(settings["idle_ms"]),
         "--control-scope", "joint", sockets["control"], binding["identity"], mode["name"],
         "--observation-socket", observation_socket,
         "--head-joints", yaw, pitch, roll,
@@ -1048,15 +1046,23 @@ def launch(profile):
         operator_argv = []
         if "operator_joint" in profile:
             operator_argv = project_operator_joint(profile["operator_joint"], control, actions, run, console_uid)
+        manual_actions = {action["contract_id"]: action["method_version"] for action in actions
+                          if action["command"]["kind"] in ("manual_walk", "manual_transition")}
+        console_control_argv = []
+        idle_ms = profile["console"].get("control_idle_ms")
+        if manual_actions or operator_argv:
+            if idle_ms is None:
+                raise ValueError("Console motion requires console.control_idle_ms")
+            milliseconds(idle_ms)
+            console_control_argv = ["--control-idle-ms", str(idle_ms), *operator_argv]
+        elif idle_ms is not None:
+            raise ValueError("Console control idle timeout requires a motion session or joint control")
+
         host = project_s2_host(profile, skill, run)
         control_path, bounded_motion = qualify_motion_evidence(
             profile, control, skill, actions, run, startup_timeout, env,
         )
         skill_path = write_json(run / "skill.json", skill)
-        manual_actions = {action["contract_id"]: action["method_version"] for action in actions
-                          if action["command"]["kind"] in ("manual_walk", "manual_transition")}
-        if manual_actions and not operator_argv:
-            raise ValueError("Manual motion requires the installed Console Control scope and idle timeout")
         if host is not None or bounded_motion or manual_actions or realtime is not None:
             skill_report = qualify_managed_configuration(
                 run, startup_timeout, [executables["skill"]], skill_path, "Skill Runtime",
@@ -1080,7 +1086,7 @@ def launch(profile):
         console_argv = [
             executables["console"], console_address, skill["socket_path"], str(profile["console"]["io_timeout_ms"]),
             "--http-workers", str(profile["console"]["workers"]),
-            *operator_argv,
+            *console_control_argv,
             "--motion-actions", motion_path,
             "--robot-preview", model_path, "--robot-pose-socket", pose_socket,
             *media_argv,
@@ -1099,7 +1105,7 @@ def launch(profile):
                 "--realtime-turns", relay_socket, str(relay_uid), turn_state,
                 str(realtime["retained_turns"]), str(realtime["retention_ms"]),
             ])
-        if operator_argv or media_argv or realtime is not None:
+        if console_control_argv or media_argv or realtime is not None:
             binary, *arguments = console_argv
             console = json.loads(check_configuration(
                 [binary, "check-config", *arguments], run, startup_timeout, "Console configuration",
