@@ -3,25 +3,24 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Software acceptance
+# Verify the Onboard applications
 
-Bind each run to the Application commit and lockfile, the provider's contract version, source commit and artifact digest, and the configuration used to start the processes. Record the commands and results with the candidate.
+Choose the check for the interface you changed. Test the Web Console, Task CLI or Recorder against its provider. Record the application commit and lockfile, the provider version and digest, the startup configuration and the result.
 
-The configured HTTP I/O timeout bounds the complete connection, including header reads and the response write. The Console reserves up to 25 milliseconds from that budget for local response writes, capped at one eighth of the configured timeout for shorter connections. Request bodies and upstream work share the earlier cutoff. Check that a stalled upstream returns a readable error within the configured total, and that a lost reply after an original request has been retained can be recovered by the same identity.
+## HTTP deadlines and lost replies
+
+The HTTP I/O timeout covers the entire connection, from reading headers to writing the response. The Console reserves the smaller of 25 ms or one eighth of that budget to send its reply. Request bodies and upstream work share the rest. Stall an upstream service and check that the Console returns a readable error before the deadline. Then drop a reply after the original request is saved and recover the outcome by its original ID.
 
 ## Task API and out-of-tree install
 
-The CLI uses Skill Execution's separately packaged Task API for preflight, submission, amendment, withdrawal, choice answers, task lookup, and original request recovery. The API supplies the request and reply types, original identity, admission window, versioned transport, and failure codes. The CLI also uses the matching Skill Execution SDK for child execution operations.
-
-1. Obtain the Skill Execution candidate's published Task API binding and matching Runtime. Verify the archive and Runtime digests and supported contract versions before building Application.
-2. In a fresh workspace outside the checkout, build the direct Task API consumer with `tests/sdk-consumer.sh --build-only <output-directory>`. Verify that the Task API is the sole first-party dependency in its locked graph. To exercise the script's paired mode, pass the matched Task API archive and the same fixture host and Wasm used by the [reference task client check](../README.md#reference-task-client).
-3. Start the matching Runtime using its published assembly input. Run the consumer through submit, query, amend and withdraw. Bind assertions to the Task API's accepted identity and revisions. Run the reference CLI through the application-driven two-step path on one task with separate execution IDs. Check stale revisions, original revision readback after reply loss, early and in-flight child cancellation, and capacity return through the authoritative API. Compare raw facts, sampled observation and verdicts on a refuted report. Exercise a pending choice through CLI and Console lookup, answer using the provider event ID and typed option, and compare the recovered receipt to the accepted revision and consumed event. Requery the task after completion to confirm the pending choice has cleared.
-4. Intercept the response after the real service has accepted a request. Restart the client and query with the original scope, operation and saved request ID. Verify that the authoritative task or execution matches the accepted one and that the dispatch count is one. Also drop a request before admission and query an expired identity. Display the provider's distinct dispositions for unaccepted, expired and pending reconciliation. If the service is unreachable, keep the original request available for the next query.
-5. Connect the same consumer binary to a service with an unsupported contract version and exercise the error through the public entry point. Preserve the configured provider endpoint and identity across reconnects. Exercise both caller-driven and executor-driven progression as their published contracts become available.
+1. Obtain the matching provider runtime, Task API and Skill SDK. Check the archive and executable digests before building.
+2. From `apps/`, run `tests/sdk-consumer.sh --build-only <output-directory>` for an out-of-tree consumer. Verify that the Task API is its only first-party dependency. For the paired check, use the SDK archive, fixture host and Wasm from the [reference task client check](../README.md#reference-task-client).
+3. Exercise preflight, submit, query, amend and withdraw on one task. For a two-step method, verify a separate execution ID for each step. Check choices, stale revisions, cancellation before and after admission, capacity return and report readback.
+4. Drop a reply after the provider accepts a request. Restart the client and look up the saved original ID. Verify one dispatch and the same task or execution. Also check pre-admission loss, expiry, an unavailable service and an unsupported protocol version.
 
 ## Telemetry projection
 
-Drive the Console's read-only view over the documented provider interface using controlled session changes and timestamps. Assert against rendered values and status.
+Feed the Console controlled session changes and timestamps through the documented provider interface. Check what the operator sees in the read-only view.
 
 | Input | Expected view |
 | --- | --- |
@@ -32,7 +31,7 @@ Drive the Console's read-only view over the documented provider interface using 
 | The current subscription receives a fresh sample | Show fresh data and the actual source identity and timestamp. |
 | The operator closes the Console | Confirm board processes and enabled collection through the provider's lifecycle and status interfaces. |
 
-Run the projection cases against each supported read-only capability when its fixed provider candidate is available. Use the Onboard manifest for the matching URDF, mesh and device configuration. Repeat the relevant cases with two valid configurations and an omitted required input through the assembly entry point.
+Run these cases for each supported read-only capability against the exact provider revision under test. Use the Onboard manifest for the matching URDF, mesh and device configuration. Repeat the relevant cases with two valid configurations and an omitted required input through the assembly entry point.
 
 ## Grant release
 
@@ -52,8 +51,7 @@ python3 -B tests/control-console.py "$CONTROL_EXECUTABLE" "$CONTROL_BUILD_RECORD
 
 Set `CONTROL_SERVICE_RUNNER` to the QEMU command and sysroot arguments when the supplied executable is ARM64 and the host is x86-64. The SDK peer runs on the host and connects to the managed service over its local socket.
 
-The check compares the exact browser reply and readback to the provider's original outcome. It covers lost HTTP replies, writes from a previous Console instance, missing control-session identifiers,
-an incorrect origin, and the full unsigned operation number. A second page cannot renew an existing control session or send with its identifier absent. When the heartbeat stops, the next page must open a new session. The old page's session identifier then fails while the original release remains queryable. A real negative handback remains unconfirmed. The fixture changes only its boolean to a string in the provider response and checks that both release and lookup reject it.
+Compare each browser reply with the provider’s record. Try a lost reply, a missing or stale session ID, the wrong origin and a full unsigned operation number. Open a second tab and verify that it gets its own session. After heartbeat expiry, look up the original release from a new tab. A failed handback must remain unconfirmed. Both submission and lookup must reject malformed handback values.
 
 Use the [ARM64 board build](#arm64-board-build) for the installed check.
 Launch the Console through Onboard's board installation and configure its provider socket. In a browser on another network endpoint, exercise grant
@@ -73,8 +71,14 @@ python3 -B tests/control-console.py "$CONTROL_EXECUTABLE" "$CONTROL_BUILD_RECORD
   "$OUTPUT_DIR/onboard-console" "$CHROME" "$OBSERVATION_EVIDENCE_DIR" --observations
 ```
 
-The check uses the provider's PTY fixture and the real Console executable. It runs with only the observation socket and with both sockets. It compares the displayed sample identity and source time with the API snapshot. It verifies expiry during an open connection, disconnection, a fresh subscription without inherited values, and release of the idle subscriber when the Console exits. It compares the observed release outcome against the same original numbered receipt through the control service. In the observation-only run, the provider fixture submits the release directly. The Console omits the grant release panel and returns HTTP 404 for release submission and lookup. Use the Recorder co-run to check simultaneous access separately.
+Run the real Console against the provider’s PTY fixture in two configurations.
 
+| Configuration | What to verify |
+| --- | --- |
+| Observation socket only | The grant panel is absent. Release submission and lookup return HTTP 404. Submit a release through the provider fixture and compare the observed result with the original numbered receipt. |
+| Observation and control sockets | Compare the displayed sample and timestamps with the API snapshot. Verify expiry on a quiet connection, immediate staleness after disconnect, a fresh subscription with no inherited values, and subscriber cleanup on exit. Check the release against the original Control receipt. |
+
+Use the Recorder co-run below to check simultaneous subscribers.
 
 ## Live Recorder inspection
 
@@ -100,6 +104,8 @@ build/arm64.sh task "$CROSS_GCC" "$ARM64_SYSROOT" "$OUTPUT/task"
 build/arm64.sh recorder "$CROSS_GCC" "$ARM64_SYSROOT" "$OUTPUT/recorder"
 ```
 
+### Verify the resulting binaries
+
 The build uses the verified archive directory as Cargo's registry source and remaps the path that Cargo passes to rustc. Its output includes the ELF requirements, link input paths and executable digest. Run the resulting ELF with the real AArch64 loader from the sysroot, verify its loaded library paths and exercise `tests/recorder.py` with the pinned Python reader. Run the live observation case with the chosen Robot Control package and the actual runtime libraries selected by Onboard. The Rocky loader check qualifies the 2.34 compatibility floor. The installed board configuration has its own runtime acceptance.
 
 ## Managed observation recording
@@ -110,11 +116,18 @@ Start the fixed Robot Control runtime with the assembly's effective profile. Giv
 "$ONBOARD_RECORDER" record "$RECORDER_SOCKET" 3000 "$ARCHIVE"
 ```
 
-While recording, submit known events through the authorized control client. Use the provider's `revoke-observation --config "$CONTROL_CONFIG" "$RECORDER_SOCKET"` command to close the capture. Verify Recorder exits and publishes the archive and that Console still receives the original numbered outcome. A new capture on the revoked socket must fail. In a fresh run, send SIGTERM to the Recorder while its authorized stream is idle. Verify the prefix seals with the recorder stop reason, the Console still receives control outcomes, and a new Recorder subscription on the same permitted socket is admitted. A silent observation endpoint must fail within the configured startup budget and leave no archive. Check the MCAP with `inspect` and an independent Protobuf reader. Read back the start frame, source times and transaction or operation identity, full sequence, recorded gaps, and unknown tail. Restrict the capture volume in a separate run to exercise write failure while the provider still settles the control operation.
+Submit known events through the authorized control client. Exercise each way capture can end.
+
+- **Permission withdrawn.** Run `revoke-observation --config "$CONTROL_CONFIG" "$RECORDER_SOCKET"` on the provider. Recorder must publish the archive and exit. The Console must still receive the original numbered outcome. A new capture on the revoked socket must fail.
+- **Recorder stopped.** In a fresh run, send SIGTERM while the authorized stream is idle. Check the sealed prefix for the Recorder stop reason. The Console must still receive control outcomes, and the same permitted socket must accept a new Recorder subscription.
+- **No data at startup.** A silent observation endpoint must time out within the configured startup budget and leave no archive.
+- **Disk write fails.** In a separate run, restrict the capture volume. The provider must still settle the control operation.
+
+Read the MCAP with both `inspect` and an independent Protobuf reader. Check the start frame, source times, original transaction or operation ID, full sequence, recorded gaps and unknown tail.
 
 ## Media archive and disclosure
 
-The formal MCAP check seals a synthetic NV12 stream alongside pose and verifies both with an independent Protobuf reader. It exercises `extract` on the pose topic, confirms the derived shard contains only its channel, and checks byte-for-byte reproduction with an equivalent chunked source. Corrupt, unfinished and ambiguous source archives fail without publishing a shard.
+Use a synthetic NV12 stream and pose recording for the MCAP format check. Verify both channels with an independent Protobuf reader. It exercises `extract` on the pose topic, confirms the derived shard contains only its channel, and checks byte-for-byte reproduction with an equivalent chunked source. Corrupt, unfinished and ambiguous source archives fail without publishing a shard.
 
 For live camera acceptance, subscribe through the camera producer's authorized endpoint configured by Onboard. Verify the source binding and generation, negotiated frame layout, original sequence, driver timestamp domain and capture gaps against the producer. Exercise stream interruption and bounded capture under Recorder backpressure. Keep the fixture results as evidence for the local format and writer.
 

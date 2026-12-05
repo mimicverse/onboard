@@ -3,102 +3,41 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Assistant voice in the Operator Console
+# Use Assistant voice in the Web Console
+
+Assistant voice connects the Web Console to a Realtime provider through a local relay. It needs a network connection and provider credentials. Keyboard and motion controls also work offline.
+
+<a id="use-assistant-voice"></a>
+
+## Microphone and playback
+
+1. Open the Console on loopback or at its configured HTTPS origin. Turn on **Voice**, allow microphone access and wait for **Listening**.
+2. Ask to run an available skill. During a walk, ask to change speed, check progress or cancel the run. **You** shows what the provider heard. **Assistant** shows its reply. Open **Voice details** to see which action ran.
+3. To hear replies, turn on **Monitor audio** in **Voice details**.
+
+Turning off **Monitor audio** silences playback and leaves the microphone active. Turning off **Voice** releases the microphone and withdraws a pending voice selection. To end an active skill, select **Cancel skill**.
+
+The provider detects when you finish speaking. The last exchange stays on screen until the next turn. Voice uses the installed skill and the current run. Robot Control checks the starting pose. A zero-speed command keeps the walk active. Check **Run details** for the outcome of a cancellation request.
+
+### What the camera shares
+
+A preview stays in the tab until you enable both voice and the Assistant camera. Look for **Camera sharing on**. During that turn, the relay can send microphone audio and up to one JPEG per second from the camera on screen. It sends audio first and discards stale frames. Turning either control off or losing the feed clears unsent images. Simulation sensor previews are separate.
 
 ## Build for your target
 
-- **Linux x86-64 MuJoCo.** Use the Console from the Linux runtime and build
-  its matching Relay with `build_application realtime-relay` in the
-  [Linux source build guide](../../docs/simulation.md#build-the-three-programs).
-  The simulation launcher takes the
-  [Realtime voice profile](../../docs/simulation.md#realtime-voice) and starts
-  the Relay under its assigned service identity.
-- **RK3576 ARM64 Board Runtime.** Build the Console and Relay with
-  `apps/build/arm64.sh` and the approved linker and sysroot used for the
-  other Board applications.
+- **Linux x86-64 simulator.** Build the relay from the Console’s source revision. In an extracted runtime, read `executables.console.source_commit` in `release.json`. For a new installation, use the revision on the [current Onboard release](https://github.com/mimicverse/onboard/releases/latest). Configure the [Realtime voice profile](../../docs/simulation.md#realtime-voice) so the launcher starts the relay under its assigned UID.
+- **RK3576 board.** Build `onboard-realtime-relay` with `apps/build/arm64.sh`, using the same linker and sysroot as the Console.
 
 ## Configure a directly managed relay
 
-Use the following configuration when launching the Relay through your own
-service manager.
+Run `onboard-realtime-relay serve --config <profile.json>` under its dedicated service UID. The version 1 profile requires `socket`, `console_uid`, `endpoint`, `model`, `voice`, `io_timeout_ms`, `turn_timeout_ms` and `max_turns`.
 
-Start the relay as its dedicated deployment identity using
-`onboard-realtime-relay serve --config <profile.json>`. The version 1
-profile supplies `socket`, `console_uid`, `endpoint`, `model`, `voice`,
-`io_timeout_ms`, `turn_timeout_ms`, and `max_turns`. The current deployment uses
-Alibaba Cloud Model Studio (Bailian), China (Beijing), with model
-`qwen3.8-omni-flash-realtime`. Use the approved workspace's WSS URL through
-`/api-ws/v1/realtime` and set the model separately. The service
-adds the model query parameter and verifies TLS with the deployment's trust
-store. Set `LoadCredential` for the service with the name `qwen-realtime`. The
-relay reads the model-scoped bearer token from that file under
-`$CREDENTIALS_DIRECTORY`. The profile, Console, and browser do not carry it. Use a service-owned runtime directory and a socket group that allows the
-Console to connect. The relay checks the Console's Unix peer UID on each
-connection. Have the service manager remove the old listener path during a
-stopped service's restart, before the new process binds it.
+For Alibaba Cloud Model Studio, supply the WSS endpoint approved for the workspace, including `/api-ws/v1/realtime`, and select the model separately. The relay appends the model query parameter and uses the deployment's TLS trust store. Provide the token through the service manager's `qwen-realtime` credential in `$CREDENTIALS_DIRECTORY`. Keep it out of the profile and browser.
 
-Run `onboard-realtime-relay check-config --config <profile.json> --service-uid
-<approved-uid>` to qualify the profile without opening a socket or reading the
-credential. The JSON report includes `config_sha256`, `socket_path` and
-`console_uid`. The relay checks that its effective UID differs from the Console
-UID at launch. The Console's `check-config` report includes `realtime_relay`
-with `socket_path`, `uid`, and `protocol` whenever realtime voice is enabled.
-Both reports identify the same private wire `protocol` before service startup.
+Keep the runtime directory private. Give the Console group access to the socket and have the service manager remove the old listener after shutdown. On connection, the Console and relay each verify the other’s UID.
 
-Enable the voice panel with `--motion-actions <absolute-profile>` and
-`--realtime-turns <absolute-relay-socket> <relay-uid> <absolute-state-directory>
-<retained-turns> <retention-ms>`. The Console verifies the relay peer UID. The
-state directory must already exist and be private to the Console identity.
-Set the retention window and capacity for original request recovery. A full
-directory refuses new preparations until an entry has aged and the relay
-confirms that the ticket cannot resolve again. Task Runtime still owns original
-dispositions and their query window. Older entries retain the exact Task request
-and do not use the relay during recovery.
+Before startup, run `onboard-realtime-relay check-config --config <profile.json> --service-uid <approved-uid>`. Record the relay’s `config_sha256`. Match its socket path and protocol to the Console’s `realtime_relay` settings. Verify that each service expects the other service’s UID and that the two UIDs are distinct. The offline check reads neither the socket nor the credential.
 
-## Use Assistant voice
+Enable the Console panel with `--motion-actions <absolute-profile>` and `--realtime-turns <absolute-relay-socket> <relay-uid> <absolute-state-directory> <retained-turns> <retention-ms>`. Give the Console a private, pre-existing state directory. Retained requests let it query the Task Runtime after a lost reply. Once capacity is exhausted, new preparations wait for an entry to age out and for the relay to confirm that its ticket can no longer resolve.
 
-Use a private loopback Console listener. For a remote browser, publish the
-Console and its configured media routes through the approved HTTPS ingress.
-Open the Console from that secure origin. In **Assistant**, **Voice** starts
-off. Turn it on, allow microphone access, then speak when the panel shows **Listening**.
-The configured Realtime provider detects sentence endings. The browser waits for
-the current reply before listening for the next sentence.
-Turning **Voice** off releases the microphone immediately and leaves the last
-captions visible. Beside **Voice**, **You** shows the provider's transcription
-of the microphone input and **Assistant** shows the reply text or audio transcript.
-The last pair stays visible while the browser listens for the next sentence,
-and the status identifies it as the previous turn. For the current turn, each
-caption stays empty until its text is available. Each sentence uses the existing
-bounded relay turn.
-
-The relay requires the provider to confirm voice activity detection and nested
-PCM settings for 16 kHz mono input and 24 kHz mono output before it accepts
-microphone audio. Missing or conflicting confirmations make the turn
-unavailable. The relay checks any output format reported at response creation
-and completion against the same PCM settings. In **Voice details**, turn on
-**Monitor audio** to hear the reply on this computer. The monitor defaults to
-off. Turning it off stops playback immediately while Voice continues to listen.
-
-Speak naturally about what you want the robot to do. Assistant uses the current
-target's installed capabilities, their operating conditions and the current run
-to choose a skill, ask for clarification or reply. The relay requires the
-current turn's final input transcription and validates the identity, supported
-operation and arguments of its single completed tool call. Control checks the
-actual start pose when it receives the action.
-
-**Voice details** links the model's action to its execution status. **Skills**
-shows the run result and **Run details** shows the original request. Turning
-**Voice** off prevents a pending selection from starting a run. While walking,
-ask Assistant to adjust speed, set the speed to zero, check progress or cancel.
-These operations use the current run. A zero speed retains the run for further
-adjustments, and cancel ends it through the original request.
-
-When **Voice** and the Assistant camera preview are both on, the page shows
-**Camera sharing on** while listening. It samples the visible **Laptop camera**
-or **Robot camera** at up to one JPEG per second and sends it with microphone
-audio to the configured Realtime turn. Camera preview alone stays in the tab.
-Turning either control off or losing the camera feed stops new image uploads
-and clears the current turn's unsent image. The separate simulation sensor
-previews do not feed the Assistant. The relay sends microphone audio before
-any image and skips stale frames or frames the connection cannot accept
-immediately.
+The provider must confirm voice activity detection and mono PCM at 16 kHz input and 24 kHz output. The relay checks the reported output format when the response starts and ends. Dispatch requires a final transcript and a single completed tool call with a supported operation and valid arguments.

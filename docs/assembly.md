@@ -5,16 +5,15 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Assemble and install Board Runtime
 
-This guide covers the RK3576 Board Runtime. For the Linux x86-64 host and
-MuJoCo 4.0.1 startup commands, use the [simulation guide](simulation.md).
-Both deployments use the same Web Console and Task API. Their Profiles bind
-different Hardware Interface implementations and qualification evidence.
+To install Board Runtime, you need an approved RK3576 board profile and the matching ARM64 service binaries. The board exposes the same Task API and Web Console as the simulator. Its device configuration and motion approvals are specific to the board.
 
-Build the ARM64 installer with the locked Rust toolchain and a linker for the
-selected glibc 2.34 ARM64 sysroot. The installer build applies the common
-Board Runtime ABI check before staging. The assembly command can run on a development host from the same
-fixed source. Stage the approved Board Control executables and other selected
-provider artifacts before running assembly.
+1. [Match the inputs to the profile](#locked-inputs-and-profile) and [install the sealed release](#install-from-the-release-files).
+2. [Launch the installed services](#launch-a-verified-installation) on the board.
+3. [Replay the installation checks](#replay-the-installed-board-runtime) on a development host.
+
+For Linux simulation, check [Onboard releases](https://github.com/mimicverse/onboard/releases/latest) for available files.
+
+Build the ARM64 installer with the locked Rust toolchain and a linker for the selected glibc 2.34 ARM64 sysroot. The build checks the Board Runtime ABI before staging. You can assemble on a development host using the same source revision. Stage the approved Board Control executables and selected providers before running the command.
 
 ```sh
 assembler_inputs=$(mktemp -d)
@@ -28,22 +27,13 @@ target/release/onboard assemble \
   --output release
 ```
 
-The installer passes the selected inputs and evidence to the matching Fleet
-Control for validation. The installer build record has empty `sdk_inputs`.
-
-<a id="接收板端-control-制品"></a>
+Fleet Control validates the selected inputs and their evidence. The installer itself has no SDK inputs, so its build record contains an empty `sdk_inputs` list.
 
 ## Supply the Board Control executables
 
-Use the Linux AArch64 `robot-control` and `gimbal-control` executables from
-the same pinned Robot Control main revision. Place the ELFs in the
-`--inputs` directory and pass the supplier's approved records through
-`--build-records` and `--build-records-sha256`. Each record contains
-`repository`, `source_commit`, `source_tree`, `version`, `contract_version`,
-`platform`, the artifact `sha256`, `evidence_sha256`, and `sdk_inputs`.
-Set `role` to the matching locked artifact ID, `robot-control` or
-`gimbal-control`, and use `contract_version` `1`. Both records share the
-commit, tree, and version. Each has its own executable digest.
+Use `robot-control` and `gimbal-control` for Linux AArch64 from the same pinned Robot Control `main` commit. Place both executables in `--inputs`. Pass the approved build records and their digest with `--build-records` and `--build-records-sha256`.
+
+Each record needs `repository`, `source_commit`, `source_tree`, `version`, `contract_version`, `platform`, `sha256`, `evidence_sha256` and `sdk_inputs`. Set `role` to the locked artifact ID (`robot-control` or `gimbal-control`) and `contract_version` to `1`. Both executables share a commit, tree and version. Each has its own digest.
 
 Both executables use the Board Runtime's locked Hardware Interface and
 Robot Control SDK archives. `robot-control` also uses the matching Skill
@@ -77,10 +67,7 @@ original provider build evidence SHA-256.
 
 ## Install from the release files
 
-On the board, use the trusted external `release.json`, `board-runtime.tar`,
-and the approved profile. Read the archive SHA-256 from `archive_sha256` and
-the installer SHA-256 from the `onboard` artifact's `build.sha256`. Verify
-both before executing the extracted installer.
+Start with the trusted external `release.json`, the matching `board-runtime.tar` and the approved board profile. Read the expected archive digest from `archive_sha256` and the installer digest from the `onboard` artifact's `build.sha256`. Verify the archive first and the extracted installer before executing it.
 
 ```sh
 set -eu
@@ -112,6 +99,8 @@ readelf --program-headers --dynamic --version-info --wide onboard
 
 ## Locked inputs and profile
 
+### Select artifacts and SDKs
+
 The schema 7 assembly lock supplies a release version, a robot identity, and
 `board_runtime.artifacts` in archive order. Each artifact entry supplies `id`,
 `build` (its SHA-256), `executable`, and `config_version`. Stage each build input
@@ -128,8 +117,7 @@ Each component supplies `asset` (its filename) and `build` (its SHA-256).
 Skill Execution supplies both the standalone Task API and the full Skill SDK.
 Supply the SDK files under
 `sdk-artifacts/<layer>/<asset>`, with hyphens in the layer directory names.
-The installed release reports its SDK pins. The matching SDK archives for
-this source tree are in [build/inputs](../build/inputs).
+Use the SDK archives selected by the assembly lock. Verify their digests against the SDK pins reported by the installation.
 
 Collect build records from the fixed provider outputs and verify them against
 the original build evidence. Pass the approved records file and its
@@ -139,9 +127,12 @@ independently approved SHA-256 to assembly. The schema 2 file has
 (or `null` for a platform-independent file), `evidence_sha256` (the original
 build evidence digest), and `sdk_inputs` (the SHA-256 of each direct SDK
 input). The standalone Task API is a same-layer input to the full Skill
-SDK. Build the three board applications with the
+SDK.
+
+Build the three board applications with the
 [board application build entry](../apps/README.md) from the same clean
 Onboard commit as the installer. Each application must be an ARM64 ELF.
+
 The Console record pins the Hardware Interface SDK, the Robot Control SDK,
 and both archives from the matching Skill Execution pair. The Recorder record
 pins the Hardware Interface and Robot Control SDK archives. The Task CLI
@@ -153,11 +144,13 @@ records without a selector. It checks each provider dependency against a
 selected component in the same or preceding layer and rejects a cycle between
 SDK components. Managed Skill Runtime artifacts come from Skill Execution and
 declare only the digest of the single Robot Control SDK pin.
+
 Board `robot-control` and `gimbal-control` use separate role records from
 the same Robot Control release. Their `sdk_inputs` pin the same Hardware
 Interface and Robot Control SDK archives. `robot-control` also pins the
 matching Skill SDK and Task API for read-only motion qualification. Use
 the same Robot Control SDK when selecting the Skill Runtime handoff.
+
 The external `release.json` carries the
 resolved build records, the approved records file SHA-256, and the Board
 Runtime archive SHA-256. Assembly checks SDK and payload bytes and computes
@@ -182,67 +175,30 @@ records the exact installed firmware and its pairing with this software
 release separately. Follow the firmware providers' installation and readback
 instructions for physical deployment.
 
-Pass an explicit schema 7 Board Runtime profile to the installer. Its
-`inputs` array supplies the artifact ID and configuration version for each
-configured provider outside Camera and Tactile. For a command-line provider
-in `inputs`, set `config` to `null` and supply its startup `arguments`.
+### Resolve the board profile
 
-Use the profile's `media` object to name Camera and Tactile instances. Each
-key is an instance ID unique among the installation's instance and artifact
-IDs. Its value supplies the `artifact` ID of the approved executable and the
-complete `arguments` for the instance. Several instances can select the same
-artifact. Supply literal arguments or shared profile values so cold
-qualification and startup receive the same values. To start a media instance,
-pass its instance ID to `onboard exec --artifact`.
+Supply the installer with a schema 7 profile. Select the artifact ID and configuration version for each provider in `inputs`. Use the entry appropriate to each provider:
 
-Before publishing an installation, the installer gives each provider
-configuration check 30 seconds.
-It terminates the check's process group before collecting the result. A check
-that exceeds the deadline fails the installation and removes the private staged
-image.
+| Provider | Profile entry and launch |
+| --- | --- |
+| Command-line provider | Set `config` to `null` and supply its startup `arguments`. |
+| Camera or Tactile | Define each instance in `media`. Its ID must be unique across artifacts and instances. Select the executable with `artifact` and supply the full argument list. Start it by instance ID with `onboard exec --artifact`. |
+| File-configured provider | Set `config_entry` in the assembly lock to `"native"` or a packaged entry such as `{"artifact": "s2-host-entry"}`. Supply `config.settings` and `config.assets`; omit `arguments`. The installer resolves assets and writes `config/<artifact-id>.json`. The launcher uses `serve --config` with the verified file. Relative settings paths resolve from the installation root. |
+| Skill Runtime with device access | Set `service_uid` and run the service under that UID. The installer compares its connection demand with the dedicated Control socket and passes the UID and device selections to Control for authorization. History-only connections require capacity but select no device for dispatch. |
 
-For a file-configured provider, set the artifact's `config_entry` in the
-assembly lock to `"native"` or to an entry point in the same package, such as
-`{"artifact": "s2-host-entry"}`. In the profile, supply `config.settings` and
-`config.assets` and omit `arguments`. The installer resolves asset references
-within the Board Runtime and writes `config/<artifact-id>.json`. The launcher
-uses the verified entry point, if present, followed by `serve --config` and the
-absolute path of that verified file. Provider field values and credential
-references come from the profile. Relative settings paths resolve from the
-installation root.
+Use the same media argument values for cold checks and service startup. Each provider configuration check has a 30-second limit. The installer terminates the check's process group before collecting the result. A timeout fails installation and removes the staged image.
 
-For a Skill Runtime with enabled device bindings, specify `service_uid` on
-its profile input and run the service under that effective Unix UID. Before
-publishing, the installer matches the Skill provider's connection demands to
-the dedicated Control socket and checks the reported capacity. It supplies
-the same approved UID and reported device selections to Control for dispatch
-qualification. The launcher verifies the effective UID before starting the
-Skill provider. History-only connections use the same capacity check and
-carry no current dispatch selection.
+### Bind motion and skill inputs
 
-For a profile with enabled motion entries, set `motion_scene` to the artifact
-ID of the approved scene for that installation. Include the released Skill
-Library, each enabled entry's verification report, and the evidence file
-identified by that report's `test_evidence_sha256`. Before publishing, the
-installer submits the installed Skill Runtime, Control SDK, method and
-binding, Fleet policy assets and tracking grid, and resolved observation basis
-to `robot-control check-motion-evidence` for comparison with that approval. The same approval binds the built Fleet Control target
-and artifact SHA-256 and the `motion_protection_sha256` of its selected loaded
-configuration. The protection digest covers the configured Control and hardware
-limits, policy mapping, locomotion bounds, and the SHA-256 of the loaded ONNX
-Runtime. Host paths, run identities, and the separately checked receipt capacity
-are excluded. The method must dispatch through the selected Fleet endpoint.
-The configured Fleet receipt capacity must cover one complete
-approved plan and its preceding `HoldAndEnable`. Fleet checks the remaining
-capacity against the live device ledger before admitting each plan.
-Skill and Fleet must agree on the current run binding. The evidence
-keeps the run binding of the verification execution. Use the software
-fixture's own scene and approvals for software acceptance. For deployment,
-select the approved M3.2 scene, observation calibration, and corresponding
-evidence. To replace a policy used by an enabled motion entry, approve a new
-installation with matching evidence.
+For a profile with motion enabled, set `motion_scene` to the approved scene’s artifact ID. Include the released Skill Library, each enabled entry’s verification report and the evidence file named by its `test_evidence_sha256`.
 
-The initial M3.2 release selects exactly these Skill IDs:
+Before publishing, the installer calls `robot-control check-motion-evidence`. It checks the installed Skill Runtime, Control SDK, method and binding, Fleet policy assets and tracking grid, and the resolved observation basis against the approval. The approval also binds the Fleet Control build target, artifact SHA-256 and loaded configuration’s `motion_protection_sha256`. That protection digest covers Control and hardware limits, policy mapping, locomotion bounds and the loaded ONNX Runtime digest. It excludes host paths, run identities and receipt capacity.
+
+The method must dispatch through the selected Fleet endpoint. Allow enough receipts for one complete approved plan and its preceding `HoldAndEnable`. Before each plan, Fleet checks remaining capacity in the live ledger. Skill Runtime and Fleet must share the current run binding. The evidence retains the binding from verification.
+
+Use the fixture’s scene and approvals for software checks. For deployment, use the approved M3.2 scene, observation calibration and matching evidence. To replace an enabled motion policy, approve a new installation with matching evidence.
+
+The M3.2 locomotion profile uses these Skill IDs:
 `bipedal_walk`, `quadrupedal_walk`, `bipedal_to_quadrupedal`, and
 `quadrupedal_to_bipedal`. Use the corresponding approved Library, entry
 artifacts, reports, evidence, models, and scene in the Release Lock.
@@ -292,14 +248,13 @@ same endpoint, their connection requirements count toward that same limit.
 
 ### Control modes and tracking policies
 
-Set `scope` on every Robot Control mode in the Board Runtime profile.
-Use `"fleet"` for whole-fleet operations, Walk, and Teaching playback. Use
-`"joint"` for a mode that admits one selected joint. Discrete modes omit
-`tracking`. Teaching capture uses the `teaching` scope object with explicit
-`period` and `read_budget` and omits `tracking`.
-Select the mode for each Control source in its existing `modes` list. Robot
-Control validates the scope and requested resources against the installed
-Fleet and the source's configured mode permissions.
+Declare each permitted mode in its Control source's `modes` list. Control verifies the requested resources against both the installed fleet and the source's permissions.
+
+| Mode | Scope and configuration |
+| --- | --- |
+| Whole fleet, Walk or teaching playback | Use `"fleet"`. Supply the tracking policy and budgets for the selected tracking mode. |
+| Single joint | Use `"joint"`. Discrete modes omit `tracking`. |
+| Teaching capture | Use a `teaching` scope with explicit `period` and `read_budget`. Omit `tracking`. |
 
 #### Walk
 
@@ -322,10 +277,13 @@ The installer gets the socket and provider UID from Fleet's
 `control.device.policy_setup.attitude` and the reader UID from the Fleet
 input's `service_uid`. When G474 uses body attitude, reference the same socket
 and provider UID in `hardware.body.attitude` through the profile's `values`.
-Give the G474 input a different `service_uid`. The installer derives one
+Give the G474 input a different `service_uid`.
+
+The installer derives one
 listener address and two authorized readers from those configurations.
 It checks the service's effective UID at startup. Leave the subcommand,
 `--socket`, and `--reader-uid` out of the supplied argument list.
+
 Installation runs `check-config`. Startup uses the same arguments through
 `onboard exec` to run `serve`. Select only the provider instances used on
 the target board.
@@ -340,10 +298,14 @@ modules provide `iio-trig-hrtimer` and both `conversion_capture` endpoints.
 Add the provider and Fleet to the system `policy_services.units`. Order the
 provider after the required devices and `sys-kernel-config.mount`. Add the
 provider to Fleet's `Wants=` and `After=`. If G474 reads body attitude, do the
-same for its unit. Use `SupplementaryGroups=onboard-attitude-readers` for
+same for its unit.
+
+Use `SupplementaryGroups=onboard-attitude-readers` for
 each reader. The provider creates the socket in this group and checks the
 peer UID against `--reader-uid` on each connection. Group members can
-traverse the directory and connect to the socket. Give the provider an
+traverse the directory and connect to the socket.
+
+Give the provider an
 account with access to both IIO devices, a dedicated `RuntimeDirectory`,
 `RuntimeDirectoryPreserve=no`, and `KillMode=control-group`. Use the same
 installed launcher and activation path for both commands. Substitute the
@@ -414,15 +376,18 @@ posture bindings. They cannot be installed as velocity Walk policies. See the
 [motion function matrix](simulation.md#m32-motion-functions) for the current
 inputs and qualification boundaries.
 
-Board Control verifies the Unix peer UID. The `onboard-body-attitude-v2`
+**Feedback identity and sample age.** Board Control verifies the Unix peer UID. The `onboard-body-attitude-v2`
 provider sends a little-endian `u32` length followed by at most 512 bytes of
 UTF-8 JSON. Valid frames contain `version: 2`, `boot_id`, `time_namespace`,
 a nonzero `source_generation`, `first_observed_ns`, `last_observed_ns`,
 `orientation_wxyz`, `angular_velocity_rad_per_s`, and `projected_gravity`.
 The timestamps describe the `CLOCK_MONOTONIC` conversion interval in the
 same boot and time namespace. Angular velocity and projected gravity use
-the configured body frame. The provider aligns samples and estimates
+the configured body frame.
+
+The provider aligns samples and estimates
 attitude. Fleet consumes the time interval and the two vectors.
+
 `null` or a disconnect withdraws the observation immediately. Drain
 Control and reconnect through the managed startup entry point. Input I/O
 runs outside the control period. Isolated software replay uses the same
@@ -477,10 +442,13 @@ the installed payload. It verifies the installed payload and configuration
 before replacing itself with the named executable. A command-line provider
 receives its startup arguments from the verified profile. Use an argument such as
 `{"artifact": "control-model"}` for a path to another installed
-artifact. The launcher passes its absolute installed path. Use literal
+artifact.
+
+The launcher passes its absolute installed path. Use literal
 arguments for provider-specific values and a profile value reference for a
 socket address shared with another provider.
 An artifact without a configuration version accepts arguments after `--`.
+
 For a notifying provider, use `Type=notify` and
 `NotifyAccess=main` so the service manager receives readiness from the
 provider process. Device ownership, readiness, and handoff are provider
@@ -526,9 +494,13 @@ Use installed manifest and profile pins for board services outside the target.
 The activation closes both policy service launch entries before it stops Skill
 or drains Fleet Control. It records the confirmed drain before stopping Control.
 Rollback closes the failed selection before checking whether its Control has
-stopped. The selected Control can start during validation. Skill can start
+stopped.
+
+The selected Control can start during validation. Skill can start
 after Control confirms the installed policy identity and the activation is
-committed. If a stopped Control may have run without a confirmed drain,
+committed.
+
+If a stopped Control may have run without a confirmed drain,
 deployment reopens that selection on its existing ledger in settlement-only
 mode. Control closes admission before it reports ready, while original receipt
 queries and management drain remain available. Repeat the mode, model and
@@ -546,33 +518,47 @@ different identities. An omitted account uses the deployment owner's
 identity. Authorize each account through the profile's existing provider
 permissions.
 
+#### Qualify the replacement
+
 The deployment reads the selected binding, mode and pinned asset paths from
 the installed Control provider. It uses that provider's read-only
 `query-mode` to confirm the loaded model under the approved operator account.
 Before changing either digest, it runs the installed Skill Runtime's
 read-only `check-config` against the same resolved
-configuration and verification material used at startup. An enabled motion
+configuration and verification material used at startup.
+
+An enabled motion
 entry bound to the selected mode blocks replacement. This covers Walk and
 posture transitions. Approve a new installation with matching Skill
 verification to change an approved motion policy. A failed qualification
-stops the change. When qualification permits replacement, the Control loader
+stops the change.
+
+#### Stage and activate the policy
+
+When qualification permits replacement, the Control loader
 qualifies the export before services are stopped. The probe stages the imported
 model and manifest with the pinned ONNX Runtime library reported by Control.
 The archive reads the remaining assets directly from the verified installation.
 Each imported asset has an explicit data role and a digest of its preflight
-receipt. Its record does not require a Git provenance claim. The new
+receipt. Its record does not require a Git provenance claim.
+
+The new
 installation reuses the pinned Board Runtime executables and retains the
 previously approved assets for providers that reference their installed paths.
 The original selection remains available until Control confirms drain and
 handback. During activation, the same selection file retains the previous
 installation pins until the candidate passes live readback. The confirmed
 selection is persisted before starting the configured Skill unit. Running
-the command again reconciles an interrupted selection. Before starting a
+the command again reconciles an interrupted selection.
+
+Before starting a
 provider from a pending selection, the launcher verifies the installed
 bytes and repeats the same `check-config` qualification. A failed Control
 startup rolls back after systemd confirms the candidate has stopped. A
 running candidate that needs reconciliation keeps its selection and any
-newly admitted work. On success the command reports the activated install and
+newly admitted work.
+
+On success the command reports the activated install and
 the model digest read from the live Control provider in Standby. Repeating a
 successful deployment of the same bytes reads back that installation.
 
@@ -580,10 +566,14 @@ successful deployment of the same bytes reads back that installation.
 
 Include the ARM64 Application `onboard-console`, `onboard-recorder` and
 `onboard-task` artifacts and the approved Robot 3D assets in the Board Runtime
-lock. Retain their actual build records and SDK inputs. Give the Console its own systemd
+lock. Retain their actual build records and SDK inputs.
+
+Give the Console its own systemd
 service and service account. Give Recorder its own service and account.
 Start Recorder after its observation provider. Start the Console once its
-required socket providers are available. For each application use
+required socket providers are available.
+
+For each application use
 `Type=exec` and the same verified installation selection as the other board
 services. Use the shared activation file in both service commands. The Task CLI
 runs on demand. An installer copies the Recorder executable into the package
@@ -614,8 +604,7 @@ only the IPC groups and peer permissions approved for those sources.
 
 ### Open the RK Console
 
-Give the Console service account its own runtime directory in the existing
-systemd unit. Use the installed `onboard exec` command.
+Start the Console with the installed `onboard exec` command. Give its service account a private runtime directory in the unit:
 
 ```ini
 [Service]
@@ -624,13 +613,7 @@ RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=no
 ```
 
-Bind the Console and its media listeners to the RK loopback address. The HTTPS
-proxy listens on the RK IP address and forwards to those listeners. Set
-`--public-origin` to the proxy's HTTPS origin and use a trusted certificate
-covering that IP address. Use the existing
-[Console HTTPS settings](../apps/README.md#operator-console).
-Open the configured HTTPS address from the operator network to reach the
-Console for that RK target.
+Bind the Console and its media lanes to loopback on the board. Terminate HTTPS on the board IP with a certificate valid for that IP. Set `--public-origin` to the proxy origin and route the reported lane prefixes to their private listeners. From the operator network, open that HTTPS origin. See [Console proxy settings](../apps/README.md#configure-https-and-http-workers).
 
 ### Configure the Realtime relay
 
@@ -665,12 +648,15 @@ Relay is already stopped.
 Select the independent Robot Control and Skill Execution provider artifacts
 as `robot-control` and `skill-runtime` in the Board Runtime. Configure their
 versioned inputs in the same profile. The profile supplies each provider's
-absolute socket path and durable state path. Give each service its own
+absolute socket path and durable state path.
+
+Give each service its own
 systemd `RuntimeDirectory` for sockets and `StateDirectory` for its durable
 store. The provider verifies the actual location of its own data file
 against its assigned state directory before opening it. Keep
 `RuntimeDirectoryPreserve=no` so systemd removes that service's stale
 socket paths on exit and recreates its directory for the next start.
+
 Run the two processes under their configured service accounts. Give Skill
 access to the Control directory and its Skill socket through the deployed
 IPC group. Set the directory and socket permissions for those accounts and
@@ -720,7 +706,9 @@ launches of the same units, and terminates the Skill service with SIGKILL.
 systemd removes the Skill runtime directory and starts the same service
 with a fresh invocation at its original socket path. Control retains its
 PID, invocation, socket, and original readback through both operations and
-the subsequent ordered stop. The output records the install identity,
+the subsequent ordered stop.
+
+The output records the install identity,
 manager observations and the Control provider's disposition. If control
 settlement is pending, the entry exits with status 2 and records the
 Control unit it kept available. After a completed stop, the check restarts
@@ -729,11 +717,7 @@ receipt. Device protection and task recovery have their own provider results.
 
 ## Replay the installed Board Runtime
 
-Run the repository's software replay from a Linux development host with
-user and network namespaces, binfmt registration, an ARM64 userspace,
-and the required test tools. Supply the directory containing the approved
-`release.json` and `board-runtime.tar`, the software fixture profile,
-and its separately pinned fixture input file.
+Run the replay on a Linux development host with user and network namespaces, binfmt registration, ARM64 userspace and the test tools. Supply the directory containing the verified archive and release manifest, the software fixture profile, and the matching input file and digest.
 
 ```sh
 QEMU_CPU=cortex-a72 bash tests/board_runtime/replay.sh \
@@ -762,7 +746,9 @@ The replay uses the archive's installer against a fresh destination and
 compares its receipt with installed `inspect`. It records the exercised
 profile after assigning isolated paths and loopback S2 endpoints. The
 installed services use verified `onboard exec`. Task requests use the
-installed CLI directly. The replay checks the Console from a separate
+installed CLI directly.
+
+The replay checks the Console from a separate
 network namespace, the Recorder and media lanes, both task progression
 modes, Recall, and Control drain. Keep the output directory as evidence,
 including the resulting profile, receipt, original operation responses

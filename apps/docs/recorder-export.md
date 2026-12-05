@@ -5,23 +5,29 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Recorder export v1
 
-`onboard-recorder export <profile.json> <input.mcap>` sends selected, sealed Protobuf MCAP channels over Unix domain sockets. Run it under the principal configured for these services. Assembly supplies an approved profile, a private staging directory and the services with their expected peer UIDs. The source archive remains subject to its own collection and retention rules.
+The Recorder exports selected Protobuf channels from a sealed recording to one authorized receiver for a specific purpose. The source’s collection and retention policy applies throughout the transfer.
+
+Set `PROFILE` to the export profile and `RECORDING` to the sealed MCAP file.
+
+```sh
+onboard-recorder export "$PROFILE" "$RECORDING"
+```
+
+The profile specifies the purpose, receiver, expected peer UIDs and private staging directory. The Recorder uses the configured principal to connect over Unix sockets.
 
 ## Profile
 
-| Field | Value |
-| --- | --- |
-| `scope` | `experience_id`, `source_sha256`, `destination` and `purpose`. The source SHA-256 binds the sealed archive to the experience named in all requests. |
-| `producers` | Map from exact MCAP topic to the endpoint of the producer that can authorize disclosure of the entire channel, including its schema, metadata, timing and payload. |
-| `asset_service` | Endpoint for the user trust domain. It is required when a producer identifies personal data in an allowed channel. |
-| `receiver` | Endpoint that owns durable active exports, complete shards and receipts for the configured destination. |
-| `staging_directory` | Absolute directory owned by the Recorder principal for temporary copies and the scope lock. |
-| `max_staging_bytes` | Positive limit for the source snapshot and all derived shards together. |
-| `io_timeout_ms` | Positive I/O deadline for each service connection. |
+- `scope` — `experience_id`, `source_sha256`, `destination` and `purpose`. The source SHA-256 binds the sealed archive to the experience named in all requests.
+- `producers` — Map from exact MCAP topic to the endpoint of the producer that can authorize disclosure of the entire channel, including its schema, metadata, timing and payload.
+- `asset_service` — Endpoint for the user trust domain. It is required when a producer identifies personal data in an allowed channel.
+- `receiver` — Endpoint that owns durable active exports, complete shards and receipts for the configured destination.
+- `staging_directory` — Absolute directory owned by the Recorder principal for temporary copies and the scope lock.
+- `max_staging_bytes` — Positive limit for the source snapshot and all derived shards together.
+- `io_timeout_ms` — Positive I/O deadline for each service connection.
 
-Each endpoint has an absolute `socket` and Linux `uid`. Recorder verifies the connected UID. Service owners authenticate clients and restrict socket access as part of assembly. Use distinct, dedicated endpoints for the authorities and receiver. There are no default endpoints. For narrower field permissions, the producer must publish a channel or an authorized projection whose complete contents fit the disclosure unit.
+Set a distinct absolute `socket` and Linux `uid` for each authority and the receiver. Recorder checks the peer UID. Service owners restrict socket access and authenticate clients. Disclosure applies to a whole channel, including metadata and timing. If only some fields may leave the device, publish an authorized projection first.
 
-Recorder validates and snapshots the source, then stages independent shards with the existing MCAP extractor. A shard is identified by `topic`, `sha256` and `bytes`. A manifest contains `scope` and the shards ordered by topic. Its identity is SHA-256 of compact UTF-8 JSON with recursively sorted object keys. SHA-256 values are lowercase hexadecimal.
+Recorder verifies the source, takes a snapshot and extracts one shard per selected channel. Each shard has a `topic`, SHA-256 and byte length. The manifest lists the scope and the shards in topic order. Hash its compact UTF-8 JSON with keys sorted recursively. Use lowercase hexadecimal for SHA-256.
 
 ## Service exchange
 
@@ -34,9 +40,11 @@ Each control message is UTF-8 JSON preceded by a little-endian 32-bit length in 
 | `put` | `transfer`, `manifest_sha256`, shard `sha256` | `ready` with the same three fields authorizes the byte stream for that transfer. After current disclosure is confirmed, exactly the declared shard bytes follow. `stored` echoes the same identity after complete length, digest and durable storage verification. |
 | `complete` | `transfer`, `manifest_sha256` | `complete` with a `receipt` after every shard in the manifest is verified and receipt storage is durable. |
 
-The receiver binds the complete receipt to `transfer`, `manifest_sha256` and `scope`. It returns the same receipt for an exact active manifest after a retry or restart. Activating a different manifest atomically retires the previous transfer for the scope. The old transfer identity must reject all further uploads. Activating an empty manifest retires prior work without issuing a receipt. The receiver can confirm complete shards by hash within the same scope. Byte prefixes convey no admission to a replacement manifest.
+### Resume an interrupted export
 
-Recorder queries the producer and applicable Asset service at initial selection, after a receiver accepts a shard upload and before committing or reporting a recovered receipt. Unavailable decisions pause sending and completion. If the receiver has confirmed a shard for the active manifest and the complete receipt is outstanding, Recorder returns `pending_reconciliation` with that manifest hash. A narrower result replaces the manifest with the remaining channels. The receiver has the durable state for reconciliation. Recorder keeps the invocation's staged bytes, its current receiver observations and a scope lock. Repeat the same command after an interrupted send, loss of permission availability or a lost reply.
+Run the same command with the same profile and recording. The receiver keeps the transfer state. On a retry it can return the existing receipt or reuse complete shards it verified for that scope. The receiver lists only complete, verified shards in `present`. Recorder sends an incomplete shard again from the beginning.
+
+Recorder checks permission when it selects channels, after the receiver accepts an upload and before it completes an export or returns a recovered receipt. If permission is unknown, the export pauses. If permission narrows, a new manifest retires the old transfer atomically. The receiver rejects uploads under the old ID. If no channels remain, it retires the transfer without issuing a receipt.
 
 | Exit | Result |
 | --- | --- |
@@ -46,4 +54,4 @@ Recorder queries the producer and applicable Asset service at initial selection,
 
 ## Software verification
 
-`tests/check.sh` runs the same CLI against independently running producer, Asset and receiver fixtures over real Unix sockets. The fixture receiver persists complete shards and receipts in its own SQLite store. The test exercises an incomplete image transfer, unavailable permission before and after storage, image withdrawal, rejection of the retired transfer, a new pose-only manifest, loss of a durable receipt and recovery after receiver restart. The test uses a synthetic MCAP. Production profiles require the authorities and receiver selected by Onboard.
+From `apps/`, run `tests/check.sh`. The checks exercise the CLI over Unix sockets using a synthetic MCAP and a receiver with persistent SQLite storage. They cover incomplete uploads, changing permissions, retired transfers and recovery of a lost receipt after restart. A deployed system uses the authorities and receiver in its own profile.

@@ -3,25 +3,31 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# MimicVerse Onboard
+# Onboard
 
-Onboard provides the M3.2 Web Console and the tools to assemble a Linux MuJoCo
-simulation or an RK3576 board runtime. The Console connects to one target at a time.
+<a id="m32-onboard"></a>
 
-[Build the Console and Task CLI](apps/README.md#reference-task-client) using the
-[SDK archives included in this repository](build/inputs). [Robot Control](https://github.com/mimicverse/onboard-robot-control)
-runs the policies and controls the joints. [Skill Execution](https://github.com/mimicverse/onboard-skill-execution)
-runs tasks and manages their lifecycle.
+Onboard assembles the runtime and applications of the Gorino Robotics Suite. A target profile binds Skill Execution and Robot Control to the device backend, permissions and sensors for a MuJoCo simulation or a physical robot. Applications use the same Task API across targets.
 
-To assemble a custom target, supply matching runtime executables, a deployment
-profile, a Skill Library, and the referenced models and geometry. See the
-[Linux simulation guide](docs/simulation.md) or the [RK3576 assembly guide](docs/assembly.md).
+<a id="linux-mujoco"></a>
 
-## Linux MuJoCo
+Check [Onboard releases](https://github.com/mimicverse/onboard/releases/latest) for available downloads. If you have the Linux runtime, [run a skill from the Web Console](docs/simulation.md#use-the-web-console).
 
-- [Run on Linux](https://github.com/mimicverse/onboard/releases/latest) to use the prebuilt x86-64 runtime with four start profiles and a local Web Console.
-- [Standalone models](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.1.0) for URDF, MJCF, and ONNX archives.
-- [Build from source](docs/simulation.md#build-from-source) to compile the matching programs and launch the simulator with approved inputs.
+<a id="working-on-m32"></a>
+
+## Where to work
+
+### Onboard
+
+The [Web Console, Task CLI and Recorder](apps/README.md) connect to the services selected for a target. Choose a [simulation profile](docs/simulation.md#simulation-profile) for MuJoCo or use the [board assembly guide](docs/assembly.md) with approved RK3576 inputs.
+
+### Robot Control
+
+Robot Control grants access to a device, enforces motion limits and deadlines, and records when the device is handed back. [Robot Control repository](https://github.com/mimicverse/onboard-robot-control)
+
+### Skill Execution
+
+Skill Execution owns tasks and their revisions. Each run records the program’s output and an independent verdict on its observed effect. [Skill Execution repository](https://github.com/mimicverse/onboard-skill-execution)
 
 Onboard is licensed under [GPL-3.0-only](LICENSE). The bundled SDK archives include
 their own licenses.

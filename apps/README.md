@@ -3,20 +3,15 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Onboard board applications
+# Onboard applications
 
-The Web Console, Task CLI, and Recorder ship in the ARM64 Board Runtime.
-The Console and Task CLI use Skill Execution's Task API directly. The
-Console uses the matching Skill Execution SDK for device handback lookup.
-The CLI uses it to dispatch and manage individual executions.
-The Console uses the pinned Hardware Interface SDK for camera and tactile
-inputs. The independently built Recorder service records authorized Robot
-Control observations. Its separate `record-camera` command uses the Hardware
-Interface camera contract.
+The **Web Console** and **Task CLI** use the same Task API. Skill Execution owns task state and Robot Control owns device grants. Both persist independently of a browser or shell session.
 
-Use the provider's `onboard-task-api` package in external clients. See
-[software acceptance](docs/software-acceptance.md) for the direct consumer
-and the installed application checks.
+The Web Console connects to the control, Assistant and observation services enabled for one target. Its browser title is **Operator Console**. The **Recorder** captures authorized observations in a separate process.
+
+- [Operate the Console](#operator-console) or [configure Assistant voice](docs/realtime-voice.md).
+- [Build and test a Task client](#reference-task-client).
+- [Record observations](#recorder-archives) or [export a recording](docs/recorder-export.md).
 
 ## Reference task client
 
@@ -24,35 +19,29 @@ For local verification, `tests/task-client.sh --build-only <output-directory>`
 builds the Task CLI and Console for the build host. Use the
 [ARM64 board build](docs/software-acceptance.md#arm64-board-build) for Board Runtime inputs.
 
-The Task CLI, Console and Recorder each own a Cargo manifest and lock in their
-source directory. Shared libraries are sibling path dependencies. The build
-entry points prepare the archives required by each executable's lock.
-The build stages the selected Cargo graph's local crates and its unchanged
-lock in a temporary workspace. This keeps relative crate identities stable
-across checkout paths and leaves the source checkout available during builds.
+Each application has its own Cargo manifest and lockfile. The build stages its locked dependencies and sibling libraries in a temporary workspace so that moving the checkout preserves crate identities.
+
+Set `RUNTIME_SOCKET` to the local Skill Runtime socket. To inspect an existing run, use the IDs returned by the runtime. The second argument is the I/O timeout in milliseconds.
 
 ```sh
-onboard-task /absolute/path/to/runtime.sock 3000 preflight 0
-onboard-task /absolute/path/to/runtime.sock 3000 query <task-id>
-onboard-task /absolute/path/to/runtime.sock 3000 query-execution <execution-id>
-onboard-task /absolute/path/to/runtime.sock 3000 query-report <execution-id> <revision>
-onboard-task /absolute/path/to/runtime.sock 3000 query-submission /absolute/path/to/original-request-id.pb
-onboard-task /absolute/path/to/runtime.sock 3000 query-amendment /absolute/path/to/amendment-request-id.pb
-onboard-task /absolute/path/to/runtime.sock 3000 submit submission.pb retained-submission.pb
-onboard-task /absolute/path/to/runtime.sock 3000 amend amendment.pb retained-amendment.pb
-onboard-task /absolute/path/to/runtime.sock 3000 answer-choice choice-answer.pb retained-choice-answer.pb
-onboard-task /absolute/path/to/runtime.sock 3000 start execution-start.pb retained-execution-start.pb
-onboard-task /absolute/path/to/runtime.sock 3000 revise revision.pb retained-revision.pb
-onboard-task /absolute/path/to/runtime.sock 3000 cancel-execution <execution-id>
-onboard-task /absolute/path/to/runtime.sock 3000 cancel-start retained-execution-start.pb
-onboard-task /absolute/path/to/runtime.sock 3000 recover-submission retained-submission.pb
-onboard-task /absolute/path/to/runtime.sock 3000 recover-amendment retained-amendment.pb
-onboard-task /absolute/path/to/runtime.sock 3000 recover-choice retained-choice-answer.pb
-onboard-task /absolute/path/to/runtime.sock 3000 recover-start retained-execution-start.pb
-onboard-task /absolute/path/to/runtime.sock 3000 recover-revision retained-revision.pb
+onboard-task "$RUNTIME_SOCKET" 3000 preflight 0
+onboard-task "$RUNTIME_SOCKET" 3000 query "$TASK_ID"
+onboard-task "$RUNTIME_SOCKET" 3000 query-execution "$EXECUTION_ID"
+onboard-task "$RUNTIME_SOCKET" 3000 query-report "$EXECUTION_ID" "$REVISION"
 ```
 
-Pass the endpoint and I/O timeout for the connected Runtime. A zero preflight deadline asks the Runtime for its configured window. Original-ID queries use the saved binary `RequestId` from the provider's public binding. `query-amendment` reads the recorded disposition of that amendment or withdrawal. Use `query` to read the current task revision and state. The CLI prints unsuccessful provider dispositions as JSON with their numeric code and exits 1.
+For the operations below, append the command and its arguments after `onboard-task "$RUNTIME_SOCKET" 3000`. Each row describes a separate operation.
+
+| Intent | Command and arguments |
+| --- | --- |
+| Read the original submission or amendment by ID | `query-submission request-id.pb` or `query-amendment amendment-id.pb` |
+| Submit or amend a task | `submit submission.pb retained-submission.pb` or `amend amendment.pb retained-amendment.pb` |
+| Answer a pending choice | `answer-choice choice-answer.pb retained-choice-answer.pb` |
+| Start or revise an execution | `start execution-start.pb retained-execution-start.pb` or `revise revision.pb retained-revision.pb` |
+| Request cancellation | `cancel-execution <execution-id>` or `cancel-start retained-execution-start.pb` |
+| Look up a mutation after a lost reply | Pass its retained file to `recover-submission`, `recover-amendment`, `recover-choice`, `recover-start` or `recover-revision`. |
+
+A preflight deadline of zero selects the configured window. Use the saved binary `RequestId` from the provider binding for original-ID queries. `query-amendment` reads the outcome of one amendment or withdrawal. `query` reads the current task revision and state. On an unsuccessful provider disposition, the CLI prints JSON with the numeric code and exits 1.
 
 Encode mutation inputs with the pinned SDK's `SubmitTask`, `AmendTask`, or `AnswerTaskChoice` type. To withdraw, use the provider's `Amendment::Withdraw(true)` variant with `amend`. For a choice answer, use the provider's disclosed event ID, execution binding and revisions, and one of its typed options. Each mutation publishes and synchronizes a new retained request file before contacting the Runtime. Select a new destination for each operation. After a lost reply, use the corresponding `recover-*` command with that retained file to query the original request.
 
@@ -67,10 +56,10 @@ For the paired software check, use `read_only_fixture_host` and
 The provider's [composition check](https://github.com/mimicverse/onboard-skill-execution/blob/main/ci/test_composition.sh)
 writes both files to its evidence directory when run through
 `ci/check.sh <evidence-directory>`. Place the matching Task API archive beside
-the SDK archive, then run this command from `apps/`.
+the SDK archive. Set the four variables to the SDK archive, fixture executable, fixture Wasm and output directory, then run this command from `apps/`.
 
 ```sh
-tests/task-client.sh <skill-sdk.crate> <read_only_fixture_host> <observation_skill_fixture.wasm> <output-directory>
+tests/task-client.sh "$SKILL_SDK" "$FIXTURE_HOST" "$FIXTURE_WASM" "$OUTPUT_DIR"
 ```
 
 Start the released Runtime with `serve --config <profile>` for installed
@@ -79,18 +68,24 @@ host. The check verifies both archives against the workspace lock and remaps bui
 
 ## Open a local simulation
 
-Use the Linux x86-64 computer that will run MuJoCo and display the Console.
-The runtime includes its Python dependencies and uses the host's CPython 3.12.
-To download, verify, and launch it, follow the [Linux quick start](../docs/simulation.md#run-on-linux).
-To compile and run the matching executables, follow the
-[source build guide](../docs/simulation.md#build-from-source).
+Check [Onboard releases](https://github.com/mimicverse/onboard/releases/latest) for available downloads. With a Linux runtime installed, [try your first walk](../docs/simulation.md#use-the-web-console).
 
-The launcher prints the local Console URL. Open it in your browser or let a
-configured desktop Profile open it. **Change target** selects one target at a
-time. Choose **Real robot** and enter the robot’s IP, or choose **Local MuJoCo**
-and enter the port printed by the running local launcher.
+Open the local URL the launcher prints, or let the desktop profile open it for you. To switch targets, select **Change target**. For **Real robot**, enter the robot’s IP address. For **Local MuJoCo**, enter the port printed by the local launcher.
 
-## Operator Console
+<a id="operator-console"></a>
+
+## Web Console
+
+### Run and cancel a skill
+
+Under **Skills**, choose an installed action and select **Run skill**. Use the controls below to change or end the run.
+
+| What you want to do | Console action |
+| --- | --- |
+| Adjust a walk | Use the speed sliders, or focus **Walk speed**. Up and down change forward speed. Left and right change turning speed. The readback shows the adopted command. |
+| Pause a walk | Select **Stop** or press **X**. This sets the speed to zero and keeps the walk active. Adjust the speed to move again. |
+| Change posture | Run the transition once. On completion it holds the resulting posture. Speed controls apply only to walking. |
+| End a run | Select **Cancel skill**. In simulation, this requests cancellation and a return to the starting stand. Check **Run details** for the original request and the device handback. After a fall or protective stop, the observed pose stays visible. |
 
 With `--motion-actions <profile>`, the Console validates the action file before
 opening its listeners and subscriptions. Run `onboard-console check-config
@@ -98,34 +93,18 @@ opening its listeners and subscriptions. Run `onboard-console check-config
 parsed file and its action IDs, names, and method versions. The running
 `GET /api/motion/actions` reports that same projection. Use the Task preflight separately to check Runtime reachability.
 
-In **Skills**, select one action and click **Run skill**. The assembled motion
-file records each action once, using its approved Skill method and object.
-For a manual method, use `manual_walk` with its installed initial target or
-`manual_transition`. Voice and text use the same method as the skill list.
+Walks use `manual_walk` with the installed target. Posture changes use `manual_transition`. The motion file names the approved method and object. The skill list, text and voice all call the same methods.
 
-For an active Walk, use the speed sliders or focus **Walk speed**. The up and
-down arrows change forward speed, and the left and right arrows change turn
-speed. **Stop** and **X** send zero speed on the same run so the robot keeps
-support and remains ready for speed changes. The readback shows the speed
-the device adopted. A transition executes once and holds the resulting
-posture. Its controls have no Walk speed input.
-
-**Cancel skill** withdraws the original run and requests its return to
-support. The page keeps the observed pose after a fall or protective stop
-and displays device release independently. Check the original run in **Run
-details**. Closing or hiding the tab requests protective settlement. If the
-heartbeat stops, the Console uses the configured Control idle interval to
-withdraw the original authorization through Skill and check device handback.
-A new tab can query original receipts. Set `--control-idle-ms <ms>` for
-manual motion using the Task socket. Configure a `--control-scope` only when
-the Console also opens a direct Control session.
+Closing or hiding the tab requests protective settlement. If its heartbeat stops, the Console withdraws the original authority through Skill Execution and checks handback. A new tab can look up the original receipts. Set `--control-idle-ms <ms>` for manual motion over the Task socket. Supply a `--control-scope` only for a direct Control session.
 
 For a dedicated loopback MuJoCo run started from protected main, pass the
 printed Console URL on stdin to the Chromium driver. Use a separate qualified
 start pose for each skill. Use `manual-walk` to check keyboard speed and both
 zero-speed controls, or `manual-transition` to check the original execution,
 subsequent support cycles, and absence of Walk speed controls. Both checks
-cancel the original run and confirm device handback. The normal Walk replay
+cancel the original run and confirm device handback.
+
+The normal Walk replay
 also dispatches `pagehide` while a new run is waiting on handback and checks
 that the browser sends no new Prepare request. It also holds a fixture voice
 Prepare reply across a tab hide and return. The browser withdraws that original
@@ -140,24 +119,13 @@ Append `expired-cancel` to a separate `manual-walk` run to drop the confirmed
 Cancel response and reproduce an expired Submit lookup. The browser waits for
 the same original execution's cancellation receipt before enabling another run.
 
-**Devices and sensors** lists the body pose, angular velocity, projected gravity,
-main camera, left and right tactile images, pressure, and contact for the
-current target. Configured rows show the source and reading or its current
-status. The **Camera** button beside **Voice** turns the preview on or off.
-It shows the configured main camera for the current target. In Local MuJoCo
-without a configured main camera, **Camera** opens this computer’s camera
-after you allow access. The main camera row shows its configured source and
-preview status. With **Voice** off, the preview stays in this tab. With
-**Voice** and **Camera** on, Assistant shares frames from the displayed camera
-in the current voice turn. Use **Start preview** in a tactile row to view its
-configured image stream. Body readings
-use the same observation frame as the 3D view when a world-pose source is
-configured. On the Board, enable `body_feedback: true` for the Console's
-Control observation socket to show angular velocity and projected gravity from
-the Fleet sample. The Board reports those values until the producer's stated
-expiry in the same boot clock. An invalidated or disconnected observation
-clears both values. A row marked **Not configured** has no source in the active Console
-configuration. Joint and gimbal feedback appear when their source is available.
+**Devices and sensors** shows readings for the current target. Each configured row names its source and shows a reading or status. **Not configured** means the active Console configuration has no source for that row.
+
+Select **Camera** beside **Voice** to preview the main camera. In Local MuJoCo, if the profile has no main camera, the Console asks permission to use this computer’s camera. With **Voice** off, the preview stays in the tab. With **Voice** and **Camera** on, Assistant can share frames from the displayed camera during the current voice turn. For the left or right tactile image, select **Start preview** in its row. Pressure and contact have their own readings.
+
+When a world-pose source is configured, body pose, angular velocity and projected gravity use the same observation frame as the 3D view. On the board, set `body_feedback: true` on the Console’s Control observation socket to display the Fleet sample’s angular velocity and projected gravity. The values expire on the producer’s boot clock. Disconnecting or invalidating the observation clears them. Joint and gimbal readings appear when their source is available.
+
+### Connect a board Console
 
 Start the installed ARM64 Console as `onboard exec --artifact onboard-console`
 with the verified installation selection under the configured Console UID.
@@ -173,14 +141,19 @@ with the board's concrete numeric address and a fixed TCP port. Omit the Task
 socket when running without task queries or motion. Motion and managed Task
 readiness require the Task socket. Set the
 `onboard-console` profile entry's `version` to `task-api-v1`, as recorded by
-the ARM64 build. Add
+the ARM64 build.
+
+Add
 `--http-lane-start-port <port>` after the worker count when the profile
 enables media or Recorder. The same board address serves those bounded lanes on
 consecutive ports starting at that value. Ports are allocated to Camera and
 Robot 3D together, each tactile camera in left/right order, each tactile
 snapshot stream in name order, and Recorder. Omitted lanes use no ports.
+
 Allow the control port and configured lane ports on the operator network.
 Use loopback with automatic ports for local software tests.
+
+### Configure HTTPS and HTTP workers
 
 To publish the Console through a TLS proxy, set `--public-origin <https-origin>`
 and fixed private ports. Run `onboard-console check-config --http-routes` with
@@ -201,46 +174,50 @@ restarted.
 Each connection has one request and response with a shared I/O deadline.
 Requests with a body use an explicit Content-Length. The worker count selects
 how many primary connections can be served at once. The host provides the
-primary TCP listen queue. Media and Recorder keep independent listeners.
+primary TCP listen queue.
+
+Media and Recorder keep independent listeners.
 Control scopes and Motion each require at least three primary workers.
 This lets a Task read and a Control request run while a separate worker
 handles control session close.
-Task reads and network writes do not hold the Control session lock. Task
+Task reads and network writes do not hold the Control session lock.
+
+Task
 requests and device handback reads have one provider exchange slot each.
 Both use the HTTP connection deadline. A handback read can overlap a
 withdrawal.
 Closing a control session withdraws its ability to submit and leaves the
 worker to settle any operation already sent.
 
-**Run history** uses the same lookup logic as the CLI for a run ID or a
-binary original request. The run record shows pending choices disclosed by
-the Runtime. After a failed
-connection check, the page marks the displayed result stale until a lookup
-succeeds.
+### Recover an original request
 
-To use text instead of the skill list, open **Run details**, enter a
-displayed skill name or its exact ID, and select **Run skill**. Use **Cancel skill**
-and **Check original request** to settle the same submission. If a device release
-or explicit cancellation is unconfirmed, open **Run details**. **Check device
-release** reads the receipts. When Skill Execution reports that recovery is ready,
-**Retry device release** retries the original execution. For explicit
-cancellation, each click uses the latest confirmed failure on that device
-generation. If a reply is lost, **Check device release** reads the existing
-receipts. **Run history** shows the original Release, ordinary recovery, explicit
-cancellation and each numbered cancellation retry separately. A new run requires
-confirmed settlement of the original run.
+In **Run history**, look up a run ID or the original binary request. The Console uses the same lookup as the CLI. The record shows pending choices the runtime has disclosed. If the connection check fails, the displayed result stays stale until a lookup succeeds.
+
+To start a skill by name, open **Run details**, enter the displayed name or exact ID and select **Run skill**. To cancel that run, select **Cancel skill**. Use **Check original request** to look up the submission.
+
+If handback is unconfirmed, select **Check device release** in **Run details**. If Skill Execution reports that recovery is ready, **Retry device release** retries handback for the original execution. For an explicit cancellation, each retry uses the latest confirmed failure in that device generation. If the reply is lost, use **Check device release** to read the existing receipts.
+
+**Run history** shows the original Release, ordinary recovery, explicit cancellation and each numbered cancellation retry separately. In the same world, wait for confirmed settlement before starting another run.
 
 Set `M3_CONSOLE_BROWSER` to a local Chrome executable when running `tests/task-client.sh` to also exercise the page in Chrome with Node.js. The browser check covers current and historical records, pending choice details and their removal after the provider consumes the events, a lost connection, and a fresh lookup after reconnection.
 
-Enable the grant release panel with `--control-idle-ms <ms> --control-scope joint /absolute/path/to/control.sock <binding> <mode>`. The Console opens the configured Robot Control socket using the pinned SDK. Run it under the UID assigned to the operator source by Robot Control. Open a control session in the browser, then enter the existing grant ID and a new release number from that source's operation namespace. The Console confirms the configured mode on the same provider connection when the browser opens a control session and on each heartbeat. A timely confirmation renews the configured idle period. The browser schedules heartbeats from the previous send time and keeps at most one heartbeat in flight. The HTTP I/O deadline still applies to each request. The provider connection closes when the idle period expires. To reconcile a lost response, enter the same number and choose **Look up release**. The provider returns the disposition, device generation and handback evidence. The Unix service owns source and grant checks. See the [fixed provider check](docs/software-acceptance.md#grant-release) for the software reproduction.
+Enable the grant release panel with `--control-idle-ms <ms> --control-scope joint /absolute/path/to/control.sock <binding> <mode>`. The Console connects to Robot Control with the pinned SDK. Run it under the UID configured for the operator source.
 
-Append `--observation-socket /absolute/path/to/observations.sock` to enable the observation panel. To enable both panels, supply `--control-scope` and `--observation-socket` with distinct paths. Robot Control authorizes the Console process on the observation socket. The process keeps one subscription for its browser sessions and reconnects after the configured I/O interval. The panel shows the provider binding and boot ID, source time, joint feedback, device generation, and the latest receipt. The sample age is unavailable by default. If Onboard places the two processes in the same monotonic clock domain, it can supply `--observation-local-max-age-ms <ms>`. The Console then uses the provider's finish time and checks the boot ID before comparing it with the local monotonic clock. On disconnect the panel reports unknown coverage and clears the disconnected stream's values. See the [observation check](docs/software-acceptance.md#robot-control-observations).
+Open a control session in the browser. Enter the existing grant ID and a new release number from that source’s operation namespace. The Console confirms the configured mode on the same provider connection when the session opens and on each heartbeat. A timely confirmation renews the idle period. The browser schedules heartbeats from the last send time, with at most one in flight. Each HTTP request has its own I/O deadline. When the idle period expires, the provider connection closes.
+
+If the reply is lost, enter the original number and select **Look up release**. The provider checks the source and grant, then returns the disposition, device generation and handback evidence. See the [grant release check](docs/software-acceptance.md#grant-release) to exercise this path.
+
+Append `--observation-socket /absolute/path/to/observations.sock` to enable the observation panel. To enable both panels, supply `--control-scope` and `--observation-socket` with distinct paths. Robot Control authorizes the Console process on the observation socket. The process keeps one subscription for its browser sessions and reconnects after the configured I/O interval.
+
+The panel shows the provider binding and boot ID, source time, joint feedback, device generation, and the latest receipt. The sample age is unavailable by default. If Onboard places the two processes in the same monotonic clock domain, it can supply `--observation-local-max-age-ms <ms>`. The Console then uses the provider's finish time and checks the boot ID before comparing it with the local monotonic clock.
+
+On disconnect the panel reports unknown coverage and clears the disconnected stream's values. See the [observation check](docs/software-acceptance.md#robot-control-observations).
 
 ### Camera and Robot 3D
 
 Onboard may add either preview after the task and control arguments.
 
-```sh
+```text
 --camera-preview <absolute-unix-socket> <stream> <sensor-entity> <max-frame-bytes>
 --robot-preview <absolute-model-manifest>
 ```
@@ -249,7 +226,9 @@ Camera preview uses the Hardware Interface camera provider's authorized
 `ONBCAM01` subscription. Onboard supplies the endpoint, reader credentials and
 expected binding. The provider can serve two separately authorized Linux UIDs
 from the same camera stream. Onboard assigns distinct reader UIDs to the
-Console and Recorder. A slow reader loses its own subscription. Start and stop
+Console and Recorder. A slow reader loses its own subscription.
+
+Start and stop
 preview from the browser. The Console
 drops the subscription after demand expires and clears the current frame on
 end of stream or read timeout. It uses local arrival time for display freshness
@@ -294,16 +273,28 @@ authorization.
 
 Build the board executables with `build/arm64.sh <console|task|recorder|realtime-relay> <cross-gcc> <sysroot> <output-directory>` and the [locked toolchain and sysroot](docs/software-acceptance.md#arm64-board-build).
 
-`onboard-recorder inspect-live <absolute-observation-socket> <io-timeout-ms>` checks an authorized Robot Control observation subscription. The I/O timeout bounds the wait for the first complete Started frame. The command reads one subscription until the provider closes it and emits JSON Lines with its source start, inclusive missing intervals, and final coverage counts. Provider sequence values remain unsigned 64-bit integers, including zero. The first and final records declare the tail unknown. A denied start exits with an error. The inspection ends when the source closes and each new subscription requires a new invocation. It emits coverage diagnostics to stdout. Archive sealing uses the producer's native Protobuf and its descriptor.
+`onboard-recorder inspect-live <absolute-observation-socket> <io-timeout-ms>` checks an authorized Robot Control observation subscription. The I/O timeout bounds the wait for the first complete Started frame. The command reads one subscription until the provider closes it and emits JSON Lines with its source start, inclusive missing intervals, and final coverage counts. Provider sequence values remain unsigned 64-bit integers, including zero. The first and final records declare the tail unknown.
 
-`onboard-recorder record <absolute-observation-socket> <io-timeout-ms> <output.mcap>` records one authorized Robot Control subscription to standard MCAP. It embeds the Protobuf descriptor and records the original SDK observation projected as JSON bytes, source time, full-width mixed stream sequence, inclusive gaps and unknown tail. The original frame retains the provider's source identity, sample and receipt details, and transaction or operation identity. The MCAP channel declares the robot-boot epoch and provider boot ID. Both MCAP time fields use source monotonic nanoseconds. The end record carries the last verified source time in its MCAP header. The MCAP header sequence is zero and the Protobuf field carries the full source sequence. Inspection, extraction and export use the Recorder archive reader to verify the recorded clock, sequence and gap fields against the stored source frames. Send SIGINT or SIGTERM to seal the accepted prefix and close the Recorder subscription. The provider can also close its capture permit with `revoke-observation`. The end record identifies the termination and marks the tail unknown in either case. The output is published atomically. A complete prefix from an interrupted process can be inspected with `inspect --prefix`. Disk writes and Protobuf encoding run in the Recorder process beyond the provider's bounded observation queue. Disclosure permissions are resolved separately.
+A denied start exits with an error. The inspection ends when the source closes and each new subscription requires a new invocation. It emits coverage diagnostics to stdout. Archive sealing uses the producer's native Protobuf and its descriptor.
+
+Run `onboard-recorder record <absolute-observation-socket> <io-timeout-ms> <output.mcap>` to record one authorized Robot Control subscription. Recorder writes standard MCAP with an embedded Protobuf descriptor. Each record preserves the original SDK observation as JSON bytes, including the source identity, sample and receipt details, and device transaction or operation ID.
+
+The channel identifies the robot-boot epoch and provider boot ID. Both MCAP time fields use source monotonic nanoseconds. The end record uses the last verified source time. The MCAP header sequence is zero. The Protobuf field holds the full mixed-stream sequence. The archive records inclusive gaps and marks an unknown tail. Inspection, extraction and export verify the recorded clock, sequence and gaps against the stored source frames.
+
+Send SIGINT or SIGTERM to seal the accepted prefix and close the subscription. The provider can also close its permit with `revoke-observation`. In either case, the end record identifies how capture ended and marks the tail unknown. Recorder publishes the file atomically. After a process interruption, use `inspect --prefix` to inspect a complete prefix.
+
+Recorder encodes Protobuf and writes to disk on its side of the provider’s bounded queue. Export requires separate disclosure permission.
 
 
 An authorized `BodyFeedback` sample retains its observation interval and validity deadline. A withdrawal retains its stream sequence and a null sample. It has no `source_time_ns`, and its required MCAP header times repeat the last verified source time for indexing.
 
 If Robot Control closes the connection mid-frame after a valid start, `record` publishes the verified prefix with end reason `source_incomplete` and exits with an error. The partial frame is excluded. An incomplete start or invalid complete frame fails without publishing.
 
-Robot Control emits torque-off `TeachingFeedback` and a final `TeachingEnded` on an authorized observation subscription. The Recorder preserves their original bytes. Run `onboard-recorder playback-input <input.mcap> <binding> <teaching-grant> <first-sequence> <last-sequence> <max-bytes>` to convert an inclusive range into the JSON waypoints accepted by Robot Control Playback. The strict archive reader requires a successful Recorder stop, the provider end for the selected binding and grant, and every zero-based sample index up to the provider's required count. The selected sequences must be contiguous and the teaching grant must have a stable joint layout. Times are relative to the first selected batch finish time. Set the byte limit according to the receiving operation budget and reserve space for its request fields. Playback requires a separate grant and Robot Control applies the configured joint limits, retiming and handoff.
+Robot Control emits torque-off `TeachingFeedback` and a final `TeachingEnded` on an authorized observation subscription. The Recorder preserves their original bytes.
+
+Run `onboard-recorder playback-input <input.mcap> <binding> <teaching-grant> <first-sequence> <last-sequence> <max-bytes>` to convert an inclusive range into the JSON waypoints accepted by Robot Control Playback. The strict archive reader requires a successful Recorder stop, the provider end for the selected binding and grant, and every zero-based sample index up to the provider's required count. The selected sequences must be contiguous and the teaching grant must have a stable joint layout. Times are relative to the first selected batch finish time.
+
+Set the byte limit according to the receiving operation budget and reserve space for its request fields. Playback requires a separate grant and Robot Control applies the configured joint limits, retiming and handoff.
 
 `onboard-recorder seal <manifest.json> <output.mcap>` seals locally collected Protobuf payloads. The manifest contains a `channels` list and an ordered `messages` list. Each channel defines a unique `topic`, a fully qualified `message_type`, the path to a complete Protobuf `descriptor_set`, and string-to-string `metadata`. Each message contains its `topic`, original `sequence`, `log_time_ns`, `publish_time_ns` and `payload` path. Relative paths resolve against the manifest directory. The command validates each payload against its declared message type and writes the original bytes as uncompressed MCAP. It publishes the destination after the writer finishes and flushes. An existing destination is preserved.
 
@@ -323,8 +314,7 @@ The MCAP channel records the negotiated layout, frame interval, stream, sensor, 
 
 Run `tests/check.sh` from this directory on the build host. It builds a
 direct Task API consumer outside the checkout and verifies the Console,
-Task CLI, and Recorder. The fixed Skill Execution and Hardware Interface
-archives, source records, and ARM64 link input lock are in `inputs/`.
+Task CLI, and Recorder. Application builds read the SDK archives and source records from `build/inputs/` at the repository root. The ARM64 build verifies the cross-linker and sysroot against [its own input lock](inputs/arm64-link-inputs.sha256).
 Set `CARGO_ARCHIVES_FETCH=1`
 to fetch checksum-locked public archives when populating the cache.
 Set `APPLICATION_CHECK_OUTPUT` to retain the output. Provide
@@ -336,15 +326,23 @@ python3.12 -m venv /tmp/onboard-recorder-reader
 CARGO_ARCHIVES_FETCH=1 RECORDER_CHECK_PYTHON=/tmp/onboard-recorder-reader/bin/python tests/check.sh
 ```
 
-Licensed under [GPL-3.0-only](../LICENSE).
+### Recorder service
 
 Onboard can run `onboard-recorder serve` as the owner of a private archive directory. The configured Unix socket admits the assigned peer UID. Start and stop accept an opaque numeric recording ID. Inspection reads the actual sealed MCAP for that ID. Waypoint lookup uses the recording ID and original teaching binding and grant to read the entire checked trajectory within the configured byte budget. The service accepts one versioned request per connection and keeps one active capture. A repeated Start for the same ID reads back its current disposition. Configure the Console with `--recorder-control <absolute-socket>` to open the recording panel.
 
-Place the socket in the Recorder service's private, non-preserved Onboard runtime directory and place the archives in its separate durable directory. The Recorder syncs the archive root when reserving a new recording ID and syncs the output file and its parent when sealing without replacement. On restart the service binds a freshly created runtime path and reads existing archives in place. The archive reader verifies the sealed file and syncs both directories before returning an archive result, including when a final file survived a failed directory sync. A directory sync failure rejects that lookup and allows the same ID to be checked again. The Recorder indexes teaching end numbers only after their original frames are written and flushed. The active index is bounded by the control response budget expressed in grant numbers. A repeated teaching stop checks the sealed MCAP for the original binding and grant's provider end frame. Ordinary stop remains available at the index limit, and Playback checks coverage in the sealed archive itself. Sealed archive reads and their responses use one worker and one waiting slot, leaving the capture controls available during a slow archive read.
+Place the socket in the Recorder service's private, non-preserved Onboard runtime directory and place the archives in its separate durable directory. The Recorder syncs the archive root when reserving a new recording ID and syncs the output file and its parent when sealing without replacement. On restart the service binds a freshly created runtime path and reads existing archives in place.
+
+The archive reader verifies the sealed file and syncs both directories before returning an archive result, including when a final file survived a failed directory sync. A directory sync failure rejects that lookup and allows the same ID to be checked again.
+
+The Recorder indexes teaching end numbers only after their original frames are written and flushed. The active index is bounded by the control response budget expressed in grant numbers. A repeated teaching stop checks the sealed MCAP for the original binding and grant's provider end frame. Ordinary stop remains available at the index limit, and Playback checks coverage in the sealed archive itself.
+
+Sealed archive reads and their responses use one worker and one waiting slot, leaving the capture controls available during a slow archive read.
 
 The Console sends recording requests through a dedicated listener. The listener checks the Console origin and requires the current Console instance for writes. It handles one bounded response per connection and keeps Recorder waits outside the task and control listener.
 
-Onboard can supply separate control entries to one Console with repeated `--control-scope <joint|gimbal|teaching|playback> <absolute-socket> <binding> <mode>` arguments. The page selects a configured entry. Each browser control token applies to its original entry. If the Console sent a complete Acquire request and its outcome is still unknown, the Console uses `QueryAcquire` on the original provider before opening another session. A durable denial or confirmed handback permits the switch. For an absent request, the Console sends the exact original request once the original board deadline has elapsed or the provider reports a different boot. It then reads the original number again to obtain the provider's durable disposition.
+Onboard can supply separate control entries to one Console with repeated `--control-scope <joint|gimbal|teaching|playback> <absolute-socket> <binding> <mode>` arguments. The page selects a configured entry. Each browser control token applies to its original entry.
+
+If the Console sent a complete Acquire request and its outcome is still unknown, the Console uses `QueryAcquire` on the original provider before opening another session. A durable denial or confirmed handback permits the switch. For an absent request, the Console sends the exact original request once the original board deadline has elapsed or the provider reports a different boot. It then reads the original number again to obtain the provider's durable disposition.
 
 When the Console also has a Control connection for the teaching binding, enter the original release number to save teaching or check Playback input. The Recorder listener reads the provider's original reply and uses its confirmed grant for the Recorder request. The panel displays handback and sample coverage separately.
 
@@ -357,3 +355,5 @@ the observation stream against the expected binding. It keeps the source timesta
 Use `--tactile-preview <left|right> <socket> <stream> <max-frame-bytes>` for an approved UVC MJPEG provider. Use `--tactile-state <pressure|touch> <socket> <stream> <i2c-bus> <i2c-address>` for an approved tactile snapshot provider. Both arguments can be repeated for distinct sources. The Console verifies the declared source against the provider binding and releases failed subscriptions. Each source uses its own response and deadline on the same page. The pressure panel reports raw counts, millivolts, calibration revision, and optional newtons. The contact panel preserves unknown state, lost events, the original time domains, and the independent strength status.
 
 Pressure and contact panels use the configured stream name as their identity. To display a subset of a contact stream, repeat `--tactile-electrode <stream> <index> <point>` with the configured physical indices and labels. The Console checks the indices when opening the stream and displays each key code from the provider's scan map. Without a selection, the panel displays every physical electrode.
+
+Licensed under [GPL-3.0-only](../LICENSE).

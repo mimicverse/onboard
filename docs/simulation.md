@@ -3,84 +3,36 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Run the M3.2 simulation
+# M3.2 Linux simulation
 
-Onboard runs the M3.2 robot in MuJoCo 4.0.1 on Linux x86-64. Control the
-simulated robot from the local Web Console.
-
-<a id="安装-linux-桌面发行包"></a>
+<a id="standalone-models"></a>
 
 ## Run on Linux
 
-Use an x86-64 Linux host with glibc 2.35 or later, CPython 3.12 with
-`libpython3.12.so.1.0`, a browser, and `sudo` access. The runtime includes
-the Python dependencies, four start profiles, the scene, and the matching
-Skill Libraries. It runs offline after download.
+Find available files and version-specific launch instructions on [Onboard releases](https://github.com/mimicverse/onboard/releases/latest). Once the Linux x86-64 runtime is running, open the address marked `Console origin` in a browser on the same computer.
 
-Download `mujoco-runtime.tar.gz` from the
-[Onboard releases](https://github.com/mimicverse/onboard/releases) page. Use the
-SHA-256 shown in the notes for the release you downloaded. In the download
-directory, replace the placeholder below with that value. Keep the short
-installation path so the Unix socket names fit.
+### Use the Web Console
 
-```sh
-archive_sha256='<SHA-256 from the release notes>'
-printf '%s  %s\n' "$archive_sha256" mujoco-runtime.tar.gz | sha256sum --check --strict &&
-install_parent=$(mktemp -d /var/tmp/m3.XXXXXX) &&
-chmod 0755 "$install_parent" &&
-tar -xzf mujoco-runtime.tar.gz -C "$install_parent" &&
-cd "$install_parent/onboard-simulation"
-```
-
-From the extracted `onboard-simulation` directory, verify its files against the
-bundled `SHA256SUMS` and start the simulator:
-
-```sh
-sha256sum --check --strict SHA256SUMS &&
-install -d -m 0711 runtime &&
-python_bin=$(command -v python3.12) &&
-sudo -- "$python_bin" -I -S -B simulation/launch.pyc --profile profile.json
-```
-
-Open the URL printed as `Console origin` in your browser. Press Ctrl+C in the
-launch terminal to stop the simulator. The bundled profiles use separate
-service identities, so `sudo` runs the supervisor while Control and Console
-run under their assigned accounts.
-
-Run the launcher directly as the current user with a custom profile that
-uses a single service identity. A custom `browser` command opens the console
-automatically. Set `browser_uid` to the desktop user when running with separate
-service identities, and preserve the desktop session's display and runtime
-environment. Closing the browser process started by the launcher ends that
-run. To open the URL yourself, omit `browser` and `browser_uid`.
-
-<a id="选择起姿"></a>
+1. With the default profile, choose **Bipedal Walk** under **Skills** and select **Run skill**.
+2. Adjust **Walk speed**. Select **Stop** to set the speed to zero. The walk stays active, so you can adjust the speed again to resume.
+3. Select **Cancel skill** to request cancellation and a return to the starting stand. Open **Run details** to check whether the return was confirmed. If the result is pending, check the original request there.
+4. Press Ctrl+C in the launch terminal to shut down. See [shutdown and settlement](#stop-and-read-back-settlement) for service logs and stored results.
 
 ### Choose a start pose
 
-The default `profile.json` starts the robot on two legs. Stop the simulator
-before choosing a different profile. From the extraction directory, use the
-corresponding path with `--profile`.
+Choose a starting pose to match the skill you want to run. The default profile starts M3.2 on two legs. To switch poses, shut down the simulator and restart it from the extraction directory with `--profile` and the path below.
 
-| Skill | Profile |
+| Skill in the Web Console | Start profile |
 | --- | --- |
 | Bipedal Walk | `profile.json` |
 | Quadrupedal Walk | `payload/start-profiles/quadrupedal-home/profile.json` |
-| Bipedal to Quadrupedal | `payload/start-profiles/standing-measured/profile.json` |
-| Quadrupedal to Bipedal | `payload/start-profiles/gorilla-measured/profile.json` |
+| Bipedal to Quadrupedal Transition | `payload/start-profiles/standing-measured/profile.json` |
+| Quadrupedal to Bipedal Transition | `payload/start-profiles/gorilla-measured/profile.json` |
 
-For example, to start on all fours:
+The bundled profiles use paths relative to the extraction directory.
 
-```sh
-python_bin=$(command -v python3.12) &&
-sudo -- "$python_bin" -I -S -B simulation/launch.pyc \
-  --profile payload/start-profiles/quadrupedal-home/profile.json
-```
-
-The bundled profiles use paths relative to the extraction directory. A custom
+A custom
 profile resolves relative paths from its own directory.
-
-<a id="可选-assistant-语音"></a>
 
 ### Optional Assistant voice
 
@@ -91,211 +43,13 @@ model, voice, dedicated relay UID, and private `qwen-realtime` credential.
 Pass the new profile to `--profile`. See [Realtime voice](#realtime-voice)
 for configuration and service requirements.
 
-## Standalone models
-
-Download the URDF, MJCF, or ONNX archives from the
-[M3 Robot Models v0.1.0 release](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.1.0).
-For a ready-to-run installation, use the Linux runtime above.
-
-<a id="准备宿主和供件"></a>
-<a id="从固定源码构建并运行"></a>
+<a id="get-the-release-inputs"></a><a id="build-the-three-programs"></a><a id="run-the-programs-you-built"></a>
 
 ## Build from source
 
-The instructions below cover the published Linux v0.2.0 build. For another
-release, use its build inputs and the source revisions in its `release.json`.
+Use the source revisions and approved inputs for the same release. Build the Web Console, Robot Control and Skill Runtime, then assemble the three programs with the matching profile, models and skills. [Onboard releases](https://github.com/mimicverse/onboard/releases/latest)
 
-Install Git, Bash, rustup, a C compiler and linker, GNU binutils, system
-development headers, and CPython 3.12 with pip, venv, and a shared library.
-Make sure `cargo` and `rustc` are on your PATH before changing `CARGO_HOME`.
-The v0.2.0 byte-for-byte Control build used Rust/Cargo 1.93.1,
-CPython 3.12.14, GCC 15.2.0, GNU ld 2.46, and glibc 2.43.
-
-<a id="取得同版输入"></a>
-
-### Get the release inputs
-
-Use the `executables.console`, `executables.control`, and `executables.skill`
-records in the archive's `release.json` to match each repository, commit,
-and source tree. Linux v0.2.0 uses these revisions.
-
-| Component | Source revision |
-| --- | --- |
-| Onboard | [50bff0a6433785c2af10e901e117deb0e059b8a0](https://github.com/mimicverse/onboard/tree/50bff0a6433785c2af10e901e117deb0e059b8a0) |
-| Robot Control | [9feb21eeadd52b0a23caafe955162fe11961e683](https://github.com/mimicverse/onboard-robot-control/tree/9feb21eeadd52b0a23caafe955162fe11961e683) |
-| Skill Execution | [2f64e322c9d5c0d63b749c0deedee0d52c65eabe](https://github.com/mimicverse/onboard-skill-execution/tree/2f64e322c9d5c0d63b749c0deedee0d52c65eabe) |
-
-For each checkout, set `SOURCE_REPOSITORY`, `SOURCE_COMMIT`, `SOURCE_TREE`, and
-`SOURCE_DIR` from the release record and run:
-
-```sh
-git clone "https://github.com/$SOURCE_REPOSITORY.git" "$SOURCE_DIR" &&
-git -C "$SOURCE_DIR" switch --detach "$SOURCE_COMMIT" &&
-test "$(git -C "$SOURCE_DIR" rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
-```
-
-Use the [v0.2.0 build inputs](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.2.0)
-for `build-fixed-root.sh`, `actuator_model-1.4.0.tar.gz`, the corresponding Wasm
-source, `export-materials.json`, and their `SHA256SUMS`. Verify these files
-with that checksum list. The release notes also list the corresponding source
-and license information. The runtime carries `LICENSE`, `payload/NOTICE.txt`,
-and `payload/THIRD-PARTY-RUST-LICENSES.txt`.
-
-Use the tracked SDK archives in the three checkouts. For Control, take the
-exact `build/inputs/onboard-robot-control-sdk-0.1.0.crate` from the matching
-Onboard checkout. The Python wheel lock is
-[requirements-linux-x86_64-cp312.txt](https://github.com/mimicverse/onboard-robot-control/blob/9feb21eeadd52b0a23caafe955162fe11961e683/simulation/mujoco/requirements-linux-x86_64-cp312.txt).
-Get MuJoCo Core and NumPy from PyPI with the hashes in that lock. Use the
-release's Actuator Model source archive to build the locked wheel. See the
-[Robot Control build guide](https://github.com/mimicverse/onboard-robot-control/blob/28333a15b2e056790b1a86721ae2eca7ff2e36a3/README.md#linux-simulation-provider)
-for the original wheel and SDK preparation commands.
-
-<a id="从源码构建三个程序"></a>
-
-### Build the three programs
-
-In one Bash session, set `ONBOARD_SRC`, `CONTROL_SRC`, and `SKILL_SRC` to the
-absolute paths of the three clean checkouts. Set `RELEASE_INPUTS` to the
-directory containing the four build inputs and their checksum file. Set
-`CPYTHON_ROOT` to the absolute path of the CPython 3.12.14 installation with
-shared libraries. Set `INSTALL_ROOT` to the absolute path of the verified
-runtime extraction directory if you plan to reuse its approved data.
-
-Prepare the inputs with registry access:
-
-```bash
-set -e
-BUILD_ROOT=$(mktemp -d /var/tmp/m3src.XXXXXX)
-chmod 0755 "$BUILD_ROOT"
-export CARGO_HOME="$BUILD_ROOT/cargo"
-BUILD_INPUTS="$BUILD_ROOT/inputs"
-SIM_WHEELHOUSE="$BUILD_INPUTS/wheelhouse"
-CONTROL_WORK="$BUILD_ROOT/control"
-SIM_VENV="$BUILD_ROOT/venv"
-CPYTHON="$CPYTHON_ROOT/bin/python3.12"
-mkdir -p "$CARGO_HOME" "$SIM_WHEELHOUSE" "$CONTROL_WORK"
-"$CPYTHON" -m venv "$SIM_VENV"
-
-(cd "$RELEASE_INPUTS" && sha256sum --check --strict SHA256SUMS)
-install -m 0644 "$ONBOARD_SRC/build/inputs/onboard-robot-control-sdk-0.1.0.crate" "$BUILD_INPUTS/"
-public_requirements=$(mktemp)
-sed '/^actuator-model==/d' \
-  "$CONTROL_SRC/simulation/mujoco/requirements-linux-x86_64-cp312.txt" > "$public_requirements"
-"$SIM_VENV/bin/python" -m pip --isolated download --index-url https://pypi.org/simple \
-  --only-binary=:all: --require-hashes -r "$public_requirements" -d "$SIM_WHEELHOUSE"
-rm "$public_requirements"
-
-ACTUATOR_BUILD_DIR="$BUILD_ROOT/actuator-build"
-"$CPYTHON" -m venv "$ACTUATOR_BUILD_DIR"
-"$ACTUATOR_BUILD_DIR/bin/python" -m pip --isolated install \
-  --index-url https://pypi.org/simple setuptools==84.2.1
-TZ=UTC SOURCE_DATE_EPOCH=1796366605 "$ACTUATOR_BUILD_DIR/bin/python" -m pip --isolated wheel \
-  --no-index --no-build-isolation --no-deps -w "$SIM_WHEELHOUSE" \
-  "$RELEASE_INPUTS/actuator_model-1.4.0.tar.gz"
-
-(
-  cd "$CONTROL_SRC"
-  ci/prepare.sh --all
-  cargo fetch --locked --manifest-path simulation/control/Cargo.toml \
-    --target x86_64-unknown-linux-gnu
-)
-(
-  cd "$SKILL_SRC"
-  "$CPYTHON" -B ci/prepare.py
-  cargo fetch --locked --manifest-path runtime/Cargo.toml --target x86_64-unknown-linux-gnu
-)
-```
-
-Use the released `build-fixed-root.sh` on a host that permits user, mount,
-and network namespaces. The script recreates the paths used to build the Linux
-v0.2.0 Control executable. Building from another path can change the digest
-even with the same source revision. The script calls the normal
-`ci/build_simulation.py` supplier entry point.
-
-```bash
-unshare -Urnm -- bash "$RELEASE_INPUTS/build-fixed-root.sh" \
-  "$CONTROL_SRC" "$CONTROL_WORK" "$CARGO_HOME" "$BUILD_INPUTS" "$CPYTHON_ROOT"
-SIM_CONTROL_SUPPLY="$CONTROL_WORK/output/native"
-(cd "$SIM_CONTROL_SUPPLY" && sha256sum --check --strict SHA256SUMS)
-```
-
-Build Skill Runtime and the Console using their locked inputs. The application
-preparation step downloads any missing locked registry archives before the
-offline build.
-
-```bash
-(
-  cd "$SKILL_SRC"
-  CARGO_TARGET_DIR="$BUILD_ROOT/skill-target" ci/build_runtime.sh
-)
-
-build_application() (
-  cd "$ONBOARD_SRC"
-  source apps/build/application.sh
-  select_application "$1"
-  stage="$BUILD_ROOT/$1"
-  mkdir "$stage"
-  CARGO_ARCHIVES_FETCH=1 prepare_application "$stage"
-  export CARGO_TARGET_DIR="$stage/target"
-  CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${app_remap[*]}")
-  export CARGO_ENCODED_RUSTFLAGS
-  application_cargo --config "$stage/cargo.toml" build --release --locked --offline -p "$app_package"
-)
-build_application console
-```
-
-Run `build_application realtime-relay` in the same shell if you want the
-matching Relay for Assistant voice.
-
-<a id="用源码构建的程序启动"></a>
-
-### Run the programs you built
-
-Use the verified extraction directory for the approved profiles, models,
-runtime libraries, Skill Libraries, and qualification reports and evidence.
-Before reusing them, compare the rebuilt Control and Skill Runtime hashes
-with `release.json`. If either differs, obtain matching qualification
-reports, evidence, and a Skill Library before starting. The example below
-uses the default profile and writes the absolute paths of all three rebuilt
-programs to a new profile.
-
-```bash
-"$SIM_VENV/bin/python" -m pip --isolated install --no-index \
-  --find-links "$SIM_CONTROL_SUPPLY/wheelhouse" --only-binary=:all: --require-hashes \
-  -r "$SIM_CONTROL_SUPPLY/simulation/mujoco/requirements-linux-x86_64-cp312.txt"
-
-"$SIM_VENV/bin/python" -B - "$INSTALL_ROOT" "$BUILD_ROOT" "$SIM_CONTROL_SUPPLY" <<'PY'
-import hashlib
-import json
-from pathlib import Path
-import sys
-
-installed, build, control = (Path(path).resolve(strict=True) for path in sys.argv[1:])
-release = json.loads((installed / "release.json").read_bytes())
-profile = json.loads((installed / "profile.json").read_bytes())
-rebuilt = {
-    "console": build / "console/target/release/onboard-console",
-    "control": control / "bin/onboard-simulation-control",
-    "skill": build / "skill-target/release/onboard-skill-execution-runtime",
-}
-for role, path in rebuilt.items():
-    with path.open("rb") as binary:
-        digest = hashlib.file_digest(binary, "sha256").hexdigest()
-    print(f"{role} {digest} {path}")
-    if role in {"control", "skill"} and digest != release["executables"][role]["sha256"]:
-        raise SystemExit(f"{role} differs from the approved release")
-    profile["executables"][role] = str(path)
-with (installed / "profile-from-source.json").open("x", encoding="utf-8") as output:
-    output.write(json.dumps(profile, indent=2) + "\n")
-PY
-
-install -d -m 0711 "$INSTALL_ROOT/runtime"
-cd "$ONBOARD_SRC"
-sudo -- "$SIM_VENV/bin/python" -B simulation/launch.py \
-  --profile "$INSTALL_ROOT/profile-from-source.json"
-```
-
-<a id="从已批准输入导出完整发行包"></a>
+To match an existing runtime, find `executables.console.source_commit`, `executables.control.source_commit` and `executables.skill.source_commit` in its `release.json`.
 
 ### Export a complete runtime from approved inputs
 
@@ -317,7 +71,7 @@ camera executables need their matching build records. The released
 `export-materials.json` describes the exact released inputs. Use a matching
 manifest and approval if you substitute files or change the profile.
 
-Run the exporter from a clean Onboard checkout with the locked wheelhouse:
+For the example below, set `ONBOARD_SRC` to the clean checkout, `SIM_VENV` to the Python build environment, `SIM_CONTROL_SUPPLY` to the Control build output and `BUILD_ROOT` to your output directory. Use the wheelhouse from the same Control build.
 
 ```bash
 cd "$ONBOARD_SRC"
@@ -334,26 +88,9 @@ profile's `description/manifest.json` digest. The exporter checks the scene
 against the Control supplier's scene loader and packages the verified runtime
 files, bytecode, private Python dependencies, and licenses.
 
-<a id="操作-web-console"></a>
-
-## Use the Web Console
-
-The launcher verifies and stages the approved profile and prints the loopback
-URL. It also opens the configured desktop browser when requested.
-Select a configured skill under **Skills** to submit a Task. The Console
-can look up the task by task ID or by the original submission ID. Its withdrawal
-action uses that same original submission ID. Withdrawal can prevent admission
-or cancel an admitted task. Use **Check device handback** to read the original
-Control receipts. The Task state, the original Release, and the later Acquire
-settlement have separate readbacks. A ready Console with a rendered robot model
-establishes startup and preview. Motion and safe handback require execution
-receipts and separate physical evidence.
-
 ## Simulation Profile
 
-The simulation launcher accepts JSON `schema_version: 1`. Build the Profile
-from the reviewed M3.2 inputs and versioned Control and Skill configurations.
-Concurrent instances require separate state directories and loopback ports.
+The launcher reads a JSON profile with `schema_version: 1`. Build it from the reviewed M3.2 inputs and the matching Robot Control and Skill Execution configurations. Give each concurrent instance its own state directory and loopback port.
 
 | Field | Contract |
 | --- | --- |
@@ -362,8 +99,8 @@ Concurrent instances require separate state directories and loopback ports.
 | `cpu_affinity` | Optional, disjoint nonempty `control` and `services` Linux CPU lists within the launcher's current mask. Control, policy inference, and the plant use `control`. The launcher, UI, services, and Rust snapshot and motion observers use `services`. |
 | `executables` | Absolute or Profile-relative paths for bundled `control`, `skill`, and `console`. Set `realtime_relay` for Realtime voice. Use an absolute path for `s2_node` when configured. |
 | `browser` | Optional. Supply an argument array starting with the browser's absolute executable path. The launcher expands `{profile}` to a separate browser directory and appends the loopback URL. |
-| `console` | Loopback `port`, HTTP `workers`, and `io_timeout_ms`. A Motion Console needs at least three HTTP workers for regular requests, withdrawal, and device readback. |
-| `console.media` | Optional. Give each Console media option and its arguments as one string array. Use `--camera-preview` for the main image, `--tactile-preview` for each tactile image, `--tactile-state` for pressure and contact, and `--tactile-electrode` for electrode labels. Use absolute socket paths accessible to the Console. See the [Console guide](https://github.com/mimicverse/onboard/blob/3d8233be1bae9b62717796fc97ac7b80788cab43/apps/README.md) for argument order and units. |
+| `console` | Loopback `port`, HTTP `workers`, and `io_timeout_ms`. A Web Console configured for motion needs at least three HTTP workers for regular requests, withdrawal, and device readback. |
+| `console.media` | Optional. Give each Console media option and its arguments as one string array. Use `--camera-preview` for the main image, `--tactile-preview` for each tactile image, `--tactile-state` for pressure and contact, and `--tactile-electrode` for electrode labels. Use absolute socket paths accessible to the Console. From the extracted runtime directory, run `bin/onboard-console --help` for argument order and units. |
 | `camera_provider` | Optional. Set `config` to a locked camera configuration under `payload/` and assign a dedicated service `uid`. Point `executables.camera_provider` to the matching `onboard-simulation-camera`. The launcher supplies the main image stream. Use `console.media` for other streams. |
 | `services` | Supply `control_uid`, `console_uid`, and the shared `service_gid` for joint control or Realtime. Set a distinct non-root `browser_uid` when this Profile starts a desktop browser with separate service identities. Run the supervising launcher with effective UID 0 when using separate identities. |
 | `payload` | Source `directory` and `sha256` map keyed by relative member path. Include the approved digest for `scene/scene.json`. The scene manifest inventories its own assets. Each configured model, manifest, and transition reference is referenced under `payload/`. |
@@ -375,6 +112,8 @@ Concurrent instances require separate state directories and loopback ports.
 | `s2_host` | Required for configured S2 methods. `entry` names a locked `payload/` member. `settings` follow S2 Host schema 1 and include the frame limit, authority module, and credential file. |
 | `control_observation` | Required for configured Skill Runtime joint observations. Supply the Robot Control permit's `capacity` and `check_period`. |
 | `operator_joint` | Optional. Enable single-joint control under `services.console_uid`. Set the shared `idle_ms`, a dedicated `source`, a read-only `observation`, a `joint` `mode` without policy tracking, and locked `head_axes` settings under `payload/`. Voice has its own configuration. |
+
+### Joint mapping and head actuators
 
 In all four bundled profiles, `tracking.policy.joints` maps the policy's
 `left_elbow_pitch_joint` and `right_elbow_pitch_joint` to the Fleet's
@@ -391,9 +130,8 @@ Each axis has `home_rad`, `range_rad`, `max_speed_rad_s`, `max_torque_nm`,
 `passive_damping_nm_s_per_rad`. After a single-joint stop, MuJoCo continues
 the passive response while Control checks velocity and torque for handback.
 
-When assembling a Linux runtime, copy the locked
-[`head-actuators-with-passive.json`](https://github.com/mimicverse/onboard/blob/3d8233be1bae9b62717796fc97ac7b80788cab43/simulation/inputs/head-actuators-with-passive.json)
-to `payload/gimbal/head-actuators-with-passive.json`. Set
+When building from source, copy the selected checkout’s
+`simulation/inputs/head-actuators-with-passive.json` to `payload/gimbal/head-actuators-with-passive.json`. Set
 `operator_joint.head_axes` to that path and record its SHA-256 in each
 profile's `payload.sha256`. If the settings change, qualify each affected start
 pose again before exporting. The settings contribute to the calibration and
@@ -407,15 +145,20 @@ binds the scene digest, initial pose digest, selected scenario,
 and any configured transition ground geometry. Each
 Control mode reports the exact digest of its own loaded model.
 
+### Skill admission
+
 Before starting services, the launcher checks the installed Skill Library,
 report and evidence digests. Qualification binds the selected Skill method,
 binding, Control materials, control grid, scene, motion source and calibration.
 Every installed Task method that references a motion Entry must match its
-approved direct method and binding. Control cold-loads each selected policy
+approved direct method and binding.
+
+Control cold-loads each selected policy
 and reports its tracking grid, Fleet receipt capacity, and any transition
 schedule. The tracking grid must cover the approved plan. The configured
 Fleet receipt capacity must also include the preceding `HoldAndEnable`
 receipt. Fleet checks the remaining capacity again when admitting a plan.
+
 Each new execution retains its own run binding in device receipts.
 
 Bounded simulation evidence binds each selected skill and its approved
@@ -439,8 +182,6 @@ providers' `check-config` reports before startup. The Host reads its own
 `credential_file` and completes its readiness barrier before Skill Runtime
 starts. Production Assistant voice and field Recall require their own confirmed
 inputs and acceptance evidence.
-
-<a id="仿真主图"></a>
 
 ### Simulated camera
 
@@ -511,36 +252,12 @@ clear voice command through the same Task Runtime as the Skills panel.
 
 ## M3.2 motion functions
 
-A Linux v0.2.0 installation includes the deployed policy models, transition
-reference, four qualified start profiles, and their matching Skill Libraries.
-The runtime stores the models and manifests under `payload/models/`.
-The [standalone model release](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.1.0)
-provides the same deployed ONNX models, manifests, and shared transition
-reference in `m3-onnx.tar.gz`. Its `corresponding-source/` directory contains the
-source archive for those exports, including the input models, projection
-scripts, and reconstruction instructions. Use the runtime's locked deployment
-models to run the simulator. The source files serve to inspect or reproduce
-the exports.
+A motion profile selects the ONNX model and manifest for each action under
+`payload/models/` and a shared reference for posture transitions.
 
-A simulation launch opens one world from the frozen initial pose and
-qualifies every configured locomotion model. Each mode retains its own
-observation binding, command limits, and model identity.
-The launcher projects authorized motion actions from the Profile to the
-Console. Both command families use the same Task API and original submission
-identity. A single provider supplies Walk motion and transition posture
-evidence from the original Control grids in the same world. Use the same
-directional ID for a transition's action contract, verified Skill entry,
-Control mode, and `tracking.policy.transition.direction`. Rust Control
-qualifies the actual model and reference for that direction. The provider
-reports the last adopted physics step, its sample time,
-the height above the configured ground plane, and body-frame gravity.
-Both Walk modes declare
-`mg_command_semantics=forward_m_per_s,lateral_m_per_s,yaw_rad_per_s`.
-For each Walk mode, provide `tracking.policy.entry` with the approved
-`projected_gravity`, `gravity_error_rad`, `joint_error_rad`, and
-`angular_speed_rad_per_s`. Control checks the current feedback against that
-window and the loaded model's HOME before enabling the mode. The initial pose
-selection does not authorize motion.
+A launch creates one world at the selected pose. For each action, the Console, direct Skill method and Control mode use the same action ID. A transition also sets that ID in `tracking.policy.transition.direction`. Control qualifies the model, reference and live entry conditions before enabling motion.
+
+Both walking modes declare `mg_command_semantics=forward_m_per_s,lateral_m_per_s,yaw_rad_per_s`. Under `tracking.policy.entry`, supply `projected_gravity`, `gravity_error_rad`, `joint_error_rad` and `angular_speed_rad_per_s`. Control compares current feedback with this envelope and the model's HOME. For transitions, the motion provider reports the last adopted physics step, sample time, height above the configured ground plane and body-frame gravity.
 
 A frozen `initial_pose` JSON file declares `joint_positions_rad` keyed by
 scene joint name, `root_position_m` with three values, and
@@ -550,15 +267,14 @@ the qualified Walk HOME during input preparation. Record the source asset
 and digest alongside the generated pose digest. Rust Control separately
 loads and qualifies each ONNX model and manifest.
 
-For a new deployment or a change to the approved inputs, use the following
-qualification checks.
+Qualify each action on the target profile whenever its approved inputs change.
 
 | Skill ID | Display name | Configuration | Qualification checks |
 | --- | --- | --- | --- |
-| `bipedal_walk` | Bipedal Walk | Supply the command-qualified ONNX, manifest, and matching one-step task binding. The policy derivative records the source model's HOME as the explicit action offset while preserving its graph. The Rust Walk loader, MuJoCo world, and Console support the configured mode and task. | Complete nominal motion and continuous unpowered handback for the approved M3.2 limits and final Profile. |
-| `quadrupedal_walk` | Quadrupedal Walk | Supply the command-qualified ONNX, manifest, independent joint order, HOME, and root pose. The same loader, world, and Console support the configured mode and task. Record any simulation target-limit derivative separately from its source bytes. | Close the approved limit binding, nominal handback, and end-to-end timing under the final Profile. |
-| `bipedal_to_quadrupedal` | Bipedal to Quadrupedal Transition | Configure the forward direction, locked reference, and entry and tracking limits under `tracking.policy.transition`. Bind the verified transition method and terminal posture source. | Qualify the complete transition and the subsequent Quadrupedal Walk using actual feedback from the same world. |
-| `quadrupedal_to_bipedal` | Quadrupedal to Bipedal Transition | Configure the reverse direction, locked reference, and entry and tracking limits under `tracking.policy.transition`. Bind the verified transition method and terminal posture source. | Qualify the complete transition and the subsequent Bipedal Walk using actual feedback from the same world. |
+| `bipedal_walk` | Bipedal Walk | Supply the command-qualified ONNX, manifest, and matching one-step task binding. The policy derivative records the source model's HOME as the explicit action offset while preserving its graph. The Rust Walk loader, MuJoCo world, and Console support the configured mode and task. | Verify commanded motion within the configured limits and use continuous feedback to confirm unpowered handback. |
+| `quadrupedal_walk` | Quadrupedal Walk | Supply the command-qualified ONNX, manifest, independent joint order, HOME, and root pose. The same loader, world, and Console support the configured mode and task. Record any simulation target-limit derivative separately from its source bytes. | Confirm that the profile applies the approved limits. Verify handback and measure end-to-end command timing. |
+| `bipedal_to_quadrupedal` | Bipedal to Quadrupedal Transition | Configure the forward direction, locked reference, and entry and tracking limits under `tracking.policy.transition`. Bind the verified transition method and terminal posture source. | Use feedback from the same world to verify the completed transition and handover to quadrupedal walking. |
+| `quadrupedal_to_bipedal` | Quadrupedal to Bipedal Transition | Configure the reverse direction, locked reference, and entry and tracking limits under `tracking.policy.transition`. Bind the verified transition method and terminal posture source. | Use feedback from the same world to verify the completed transition and handover to bipedal walking. |
 
 Record the source model, deployed model, and manifest SHA-256 values in the
 artifact and profile records. Both deployed Walk models carry the command
@@ -572,13 +288,7 @@ and handback require separate evidence. Use the approved Board Profile on RK3576
 
 ## Stop and read back settlement
 
-Use Ctrl+C or send SIGTERM to stop the simulator. Closing a browser started
-by the launcher also ends that session. The launcher stops services in reverse
-startup order. In the default runtime it stops Console, then drains Skill
-Runtime and Control. If configured, the Realtime relay stops before Skill
-Runtime, and the S2 Host stops before Control. A required service that fails
-to drain makes the launcher exit with an error. Original requests, unresolved
-device receipts, and logs remain in `state_directory`.
+Press Ctrl+C in the launch terminal or send SIGTERM to the launcher. Closing a browser started by the launcher also ends that session. The launcher shuts down in reverse startup order. In the default configuration it stops Console, then drains Skill Runtime and Control. If enabled, the Realtime relay stops before Skill Runtime and the S2 Host stops before Control. If a required service fails to drain, the launcher exits with an error. Logs and original receipts remain in `state_directory`.
 
 During a Walk slot, the device write, physics steps, and feedback sampling
 share the original Control deadline. Joint feedback and inertial feedback are
@@ -603,15 +313,9 @@ once and holds its final posture. Falls leave the robot in the simulated
 posture. A lost connection, invalid feedback, or a protection stop follows
 the normal Control stop and handback procedure.
 
-To return the robot to this session's initial stand, choose **Cancel skill**
-on the original run. Control fences that run's writer and checks that no
-newer writer has taken over. It then disables torque, restores and verifies
-the initial stand pose in the same world, and confirms handback on the
-original numbered release. The physics clock and step count continue.
-A protected or already handed-back run can still be cancelled while that
-original generation remains eligible. A pending receipt or `Closed(false)`
-leaves the return unconfirmed. Use the original request number to read the
-outcome.
+To request a return to the starting stand, select **Cancel skill** on the original run. Robot Control fences that run’s writer and checks that no newer writer has taken over. It disables torque, restores and verifies the starting pose in the same world, then confirms handback on the original numbered release. The physics clock and step count continue.
+
+You can still cancel a protected run or one that has already handed back control while its original generation remains eligible. A pending receipt or `Closed(false)` leaves the return unconfirmed. Look up the original request number for its outcome.
 
 A new launch creates
 a new world and run binding. The existing ledger retains prior Task and Control
