@@ -299,6 +299,13 @@ sudo -- "$SIM_VENV/bin/python" -B simulation/launch.py \
 
 ### Export a complete runtime from approved inputs
 
+Keep the approved Profile and its referenced files together. A release that
+supports rebuilding without the prebuilt runtime needs a public input set with
+the Profile, its payload, the Skill Library, and the verification files it
+references. List the exact releases or source revisions and digests for these
+inputs in the Onboard Release. Link to the same inputs from other repositories
+and the project site. Keep the runtime archive as the single ready-to-run download.
+
 Set `SIMULATION_PROFILE` to the approved profile and
 `SIMULATION_RELEASE_MATERIALS` to the matching `export-materials.json`.
 Set `APPROVED_SIMULATION_RELEASE_MATERIALS_SHA256` to the manifest's verified,
@@ -324,8 +331,17 @@ cd "$ONBOARD_SRC"
 "$SIM_VENV/bin/python" simulation/export_release.py \
   --profile "$SIMULATION_PROFILE" --materials "$SIMULATION_RELEASE_MATERIALS" \
   --materials-sha256 "$APPROVED_SIMULATION_RELEASE_MATERIALS_SHA256" \
+  --executable console "$BUILD_ROOT/console/target/release/onboard-console" \
+  --executable control "$SIM_CONTROL_SUPPLY/bin/onboard-simulation-control" \
+  --executable skill "$BUILD_ROOT/skill-target/release/onboard-skill-execution-runtime" \
   --wheelhouse "$SIM_CONTROL_SUPPLY/wheelhouse" --output "$BUILD_ROOT/mujoco-runtime.tar.gz"
 ```
+
+The executable paths are local to this build. The exporter reads the approved
+Profile unchanged, checks the executable digests and the Control build record,
+then writes portable executable paths into the output. Omit an override when
+the Profile already points to the correct executable. Reuse the same source
+and input digests when verifying the archive in a fresh directory.
 
 When sourcing geometry from a separate Description projection, also pass
 `--description` with its `runtime-geometry/` directory and

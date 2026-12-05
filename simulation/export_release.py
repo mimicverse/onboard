@@ -105,7 +105,7 @@ def download_wheels(root, wheelhouse, destination):
     ], check=True, stdout=sys.stderr, env=os.environ | {"PIP_CONFIG_FILE": os.devnull})
 
 
-def stage_binaries(root, profile, expected, *, identity=None):
+def stage_binaries(root, profile, expected, *, identity=None, executable_paths=()):
     active = BINARIES.copy()
     if profile.get("realtime") is None:
         del active["realtime_relay"]
@@ -114,6 +114,13 @@ def stage_binaries(root, profile, expected, *, identity=None):
     if not isinstance(expected, dict) or expected.keys() != active.keys():
         raise ValueError("Simulation materials must identify exactly the configured Linux executables")
     executables = profile["executables"]
+    overrides = {}
+    for role, path in executable_paths:
+        if role not in active or role not in executables:
+            raise ValueError(f"Cannot set the build path of an unconfigured simulation executable: {role}")
+        if role in overrides:
+            raise ValueError(f"Duplicate simulation executable build path: {role}")
+        overrides[role] = Path(path).resolve(strict=True)
     artifacts = {}
     for key, name in active.items():
         record = expected[key]
@@ -125,13 +132,14 @@ def stage_binaries(root, profile, expected, *, identity=None):
                 or not hex_digest(record["source_commit"], 40) or not hex_digest(record["source_tree"], 40)
                 or not hex_digest(record["sha256"], 64)):
             raise ValueError(f"Invalid simulation build identity: {key}")
-        data = read_locked(Path(executables[key]), record["sha256"])
+        executable = overrides.get(key, Path(executables[key]))
+        data = read_locked(executable, record["sha256"])
         if not is_linux_x86_64_elf(data):
             raise ValueError(f"Simulation release executable must be a Linux x86-64 ELF: {key}")
         member = f"bin/{name}"
         stage_file(root, member, data).chmod(0o755)
         if key == "control":
-            build_path = Path(executables[key]).with_name("build.json")
+            build_path = executable.with_name("build.json")
             if build_path.parent.name != "bin":
                 raise ValueError("Simulation Control supplier must place its executable and build record under bin/")
             build_bytes = build_path.read_bytes()
@@ -140,7 +148,7 @@ def stage_binaries(root, profile, expected, *, identity=None):
             stage_file(root, "bin/build.json", build_bytes)
             stage_control_runtime(supplier, root, build)
         elif key == "camera_provider":
-            build_path = Path(executables[key]).with_name(CAMERA_BUILD_RECORD)
+            build_path = executable.with_name(CAMERA_BUILD_RECORD)
             build_bytes = build_path.read_bytes()
             read_camera_build(build_bytes, record, identity or checkout_identity())
             stage_file(root, f"bin/{CAMERA_BUILD_RECORD}", build_bytes)
@@ -315,7 +323,8 @@ def export(args):
         root = Path(temporary) / ARCHIVE_ROOT
         root.mkdir()
         stage_code(root)
-        artifacts = stage_binaries(root, profile, materials["executables"], identity=(commit, tree))
+        artifacts = stage_binaries(root, profile, materials["executables"], identity=(commit, tree),
+                                   executable_paths=args.executable)
         wheels = root.parent / "wheels"
         download_wheels(root, args.wheelhouse, wheels)
         build = json_object((root / "bin/build.json").read_bytes())
@@ -361,6 +370,8 @@ if __name__ == "__main__":
     for name in ("profile", "materials", "wheelhouse", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--materials-sha256", required=True)
+    parser.add_argument("--executable", action="append", default=[], nargs=2, metavar=("ROLE", "PATH"),
+                        help="Read a rebuilt executable from PATH without changing the approved Profile. Repeat per role.")
     parser.add_argument("--description", type=Path, help="Extracted runtime_geometry projection directory")
     parser.add_argument("--description-sha256", help="Approved SHA-256 of the Description projection manifest")
     try:

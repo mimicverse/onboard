@@ -71,6 +71,24 @@ class SupplierRuntimeTests(unittest.TestCase):
             self.assertFalse((package / f"bin/{CAMERA_EXECUTABLE}").exists())
             self.assertFalse((package / f"bin/{CAMERA_BUILD_RECORD}").exists())
 
+            portable = {"executables": {role: f"bin/{BINARIES[role]}" for role in roles}}
+            rebuilt = root / "rebuilt"
+            stage_binaries(rebuilt, portable, roles, executable_paths=executables.items())
+            for path in package.rglob("*"):
+                if path.is_file():
+                    self.assertEqual((rebuilt / path.relative_to(package)).read_bytes(), path.read_bytes())
+            self.assertEqual(portable["executables"], {role: f"bin/{BINARIES[role]}" for role in roles})
+
+            with self.assertRaisesRegex(ValueError, "unconfigured.*camera_provider"):
+                stage_binaries(root / "unconfigured", portable, roles,
+                               executable_paths=[("camera_provider", executable)])
+            with self.assertRaisesRegex(ValueError, "Duplicate.*control"):
+                stage_binaries(root / "duplicate-executable", portable, roles,
+                               executable_paths=[("control", executable)] * 2)
+            with self.assertRaisesRegex(ValueError, "digest differs"):
+                stage_binaries(root / "wrong-executable", portable, roles,
+                               executable_paths=[("control", executables["console"])])
+
             identity = control["source_commit"], control["source_tree"]
             camera = supplier / "bin" / CAMERA_EXECUTABLE
             camera.write_bytes(header + b"camera")
