@@ -25,3 +25,7 @@ profile, a Skill Library, and the referenced models and geometry. See the
 
 Onboard is licensed under [GPL-3.0-only](LICENSE). The bundled SDK archives include
 their own licenses.
+
+## Contributing
+
+[Contribution guide](CONTRIBUTING.md)
