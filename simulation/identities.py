@@ -120,7 +120,7 @@ def service_directory(path: Path, identity: dict | None, mode: int, *, exist_ok:
         if not exist_ok or path.is_symlink() or not path.is_dir():
             raise
         if identity and path.stat().st_uid != identity["user"]:
-            raise ValueError(f"Persistent service directory has an unexpected owner: {path}")
+            raise ValueError(f"Persistent service directory has an unexpected owner: {path}") from None
     else:
         if identity:
             os.chown(path, identity["user"], identity["group"])

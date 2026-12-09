@@ -40,7 +40,6 @@ export class ControlStore {
       teachingAcquire: element("teaching-acquire"),
       gimbalAcquire: element("gimbal-acquire"),
       headAxes,
-      headJoints: headAxes ? (JSON.parse(headAxes.dataset.axes) ?? []) : [],
       headButtons: headAxes ? [...headAxes.querySelectorAll("button")] : [],
     };
   }
@@ -174,6 +173,7 @@ export function createSessionController(store, callbacks) {
       current.pulse = consoleFetch("/api/control/session/pulse", {
         method: "POST",
         headers: store.sessionHeaders(current),
+        signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
       });
       const reply = await current.pulse;
       if (!reply.ok && reply.status !== 429) throw new Error("Control session expired");
@@ -251,7 +251,6 @@ export function createSessionController(store, callbacks) {
   }
 
   return {
-    forgetControl,
     updateGrant,
     closeControl,
     afterPulse,

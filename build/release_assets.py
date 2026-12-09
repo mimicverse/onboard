@@ -524,11 +524,22 @@ def seal(args):
     )
 
     prefix = 'onboard-simulation/'
+    root_dir = prefix.rstrip('/')
     with tarfile.open(native_archive, 'r:gz') as native:
         check_archive(native)
+        members = native.getmembers()
+        outside = [
+            item.name
+            for item in members
+            if item.name != root_dir and not item.name.startswith(prefix)
+        ]
+        require(not outside, f'Native archive contains members outside {prefix}: {outside[:5]}')
+        for item in members:
+            if item.name == root_dir:
+                require(item.isdir(), f'Native archive root member must be a directory: {root_dir}')
         native_files = {
             item.name.removeprefix(prefix)
-            for item in native.getmembers()
+            for item in members
             if item.isfile() and item.name.startswith(prefix)
         }
         require(

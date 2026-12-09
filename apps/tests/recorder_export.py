@@ -163,7 +163,7 @@ def serve(role, endpoint, state, database):
 @contextmanager
 def service(role, endpoint, state, result):
     with (result / f"{role}.log").open("ab") as log, subprocess.Popen(
-        [sys.executable, __file__, "--serve", role, endpoint, state, result / "receiver.sqlite"],
+        [sys.executable, "-B", __file__, "--serve", role, endpoint, state, result / "receiver.sqlite"],
         stderr=log,
     ) as child:
         try:
@@ -174,7 +174,11 @@ def service(role, endpoint, state, result):
             yield
         finally:
             child.terminate()
-            child.wait(timeout=3)
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=3)
             endpoint.unlink(missing_ok=True)
 
 

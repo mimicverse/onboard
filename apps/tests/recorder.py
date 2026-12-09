@@ -102,7 +102,7 @@ def check_recorder(executable: Path, directory: Path) -> None:
     archive = directory / "recording.mcap"
 
     def invoke(*args, error=None):
-        result = subprocess.run([executable, *args], capture_output=True, text=True)
+        result = subprocess.run([executable, *args], capture_output=True, text=True, timeout=30)
         if error is None:
             assert result.returncode == 0, result.stderr
         else:
@@ -114,7 +114,7 @@ def check_recorder(executable: Path, directory: Path) -> None:
     check_torn_observation(invoke, directory, executable)
     check_media_extraction(invoke, directory)
     subprocess.run(
-        [sys.executable, Path(__file__).with_name("recorder_export.py"), executable, directory / "capture"],
+        [sys.executable, "-B", Path(__file__).with_name("recorder_export.py"), executable, directory / "capture"],
         check=True,
     )
     summary = json.loads(invoke("inspect", archive))

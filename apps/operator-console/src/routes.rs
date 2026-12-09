@@ -98,14 +98,29 @@ const STATIC_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../web/js/control/session.js"),
     ),
     (
+        "/js/skill/execution.js",
+        JS,
+        include_str!("../web/js/skill/execution.js"),
+    ),
+    (
         "/js/skill/handback.js",
         JS,
         include_str!("../web/js/skill/handback.js"),
     ),
     (
+        "/js/skill/lifecycle.js",
+        JS,
+        include_str!("../web/js/skill/lifecycle.js"),
+    ),
+    (
         "/js/skill/panel.js",
         JS,
         include_str!("../web/js/skill/panel.js"),
+    ),
+    (
+        "/js/skill/renderer.js",
+        JS,
+        include_str!("../web/js/skill/renderer.js"),
     ),
     (
         "/js/skill/speed.js",
@@ -121,6 +136,11 @@ const STATIC_ASSETS: &[(&str, &str, &str)] = &[
         "/js/skill/switching.js",
         JS,
         include_str!("../web/js/skill/switching.js"),
+    ),
+    (
+        "/js/skill/voice-bridge.js",
+        JS,
+        include_str!("../web/js/skill/voice-bridge.js"),
     ),
 ];
 
@@ -545,24 +565,23 @@ fn handle_control(
         };
         return control_release(request, path, origin, operator, deadline);
     }
-    if let Some(category) = [
-        ("jog", "joint"),
-        ("gimbal", "gimbal"),
-        ("teaching", "teaching"),
-        ("playback", "playback"),
-    ]
-    .into_iter()
-    .find(|(route, _)| {
-        request
-            .path
-            .strip_prefix("/api/control/")
-            .and_then(|path| path.split_once('/'))
-            .is_some_and(|(category, _)| category == *route)
-    }) {
+    if let Some((route, tail)) = request
+        .path
+        .strip_prefix("/api/control/")
+        .and_then(|path| path.split_once('/'))
+        && let Some(&category) = [
+            ("jog", "joint"),
+            ("gimbal", "gimbal"),
+            ("teaching", "teaching"),
+            ("playback", "playback"),
+        ]
+        .iter()
+        .find(|&&(name, _)| name == route)
+    {
         let Some(operator) = control else {
             return problem(404, "Robot Control is unavailable in this console.");
         };
-        return control_operation(request, origin, operator, category, deadline);
+        return control_operation(request, origin, operator, category, tail, deadline);
     }
     problem(404, "This console route is unavailable.")
 }
@@ -944,6 +963,7 @@ fn control_operation(
     origin: &str,
     operator: &Control<'_>,
     (route, expected_scope): (&str, &str),
+    path: &str,
     deadline: Instant,
 ) -> HttpResponse {
     let Some(scope) = operator.scope(request.header("X-Control-Scope")) else {
@@ -952,7 +972,6 @@ fn control_operation(
     if scope.name != expected_scope {
         return problem(400, "The operation requires its configured control scope.");
     }
-    let path = &request.path["/api/control/".len() + route.len() + 1..];
     let Some((action_name, number)) = path
         .split_once('/')
         .and_then(|(action, number)| Some((action, operation_number(number)?)))

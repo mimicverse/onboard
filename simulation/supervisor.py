@@ -3,7 +3,7 @@
 
 """Process supervision, authenticated sd_notify sockets, and graceful service drain."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
 import select
@@ -172,27 +172,33 @@ class Runtime:
         return process
 
     def _drain_service(self, name: str, process: subprocess.Popen, timeout: float) -> str | None:
-        live = process.poll() is None
-        if live and name == "browser":
-            os.killpg(process.pid, signal.SIGTERM)
-        elif live:
-            process.terminate()
         try:
-            result = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            if name in self.optional_services:
-                self.report_optional_exit(name, -signal.SIGKILL, detail=f"{name} did not drain")
-                return None
-            return f"{name} did not drain"
-        expected = (0, -signal.SIGTERM) if name in self.SIGTERM_EXPECTED else (0,)
-        if result not in expected:
-            if name in self.optional_services:
-                self.report_optional_exit(name, result)
-                return None
-            return self.exit_message(name, result)
-        return None
+            live = process.poll() is None
+            if live and name == "browser":
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+            elif live:
+                process.terminate()
+            try:
+                result = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if name in self.optional_services:
+                    self.report_optional_exit(name, -signal.SIGKILL, detail=f"{name} did not drain")
+                    return None
+                return f"{name} did not drain"
+            expected = (0, -signal.SIGTERM) if name in self.SIGTERM_EXPECTED else (0,)
+            if result not in expected:
+                if name in self.optional_services:
+                    self.report_optional_exit(name, result)
+                    return None
+                return self.exit_message(name, result)
+            return None
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
 
     def stop(self, *, start: int = 0) -> None:
         failures = []

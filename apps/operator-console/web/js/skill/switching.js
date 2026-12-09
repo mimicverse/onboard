@@ -207,7 +207,7 @@ export function createSwitchController(store, callbacks) {
       return result.value;
     };
 
-    intent.dispatch = (async () => {
+    try {
       if (!current()) return;
       if (!intent.next) {
         intent.next = requireOK(
@@ -251,10 +251,6 @@ export function createSwitchController(store, callbacks) {
           from,
         ),
       );
-    })();
-
-    try {
-      await intent.dispatch;
       while (current()) {
         if (await observeSwitch(intent)) return;
         await new Promise((resolve) => setTimeout(resolve, 150));

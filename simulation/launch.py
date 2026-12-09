@@ -24,7 +24,7 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(CHECKOUT))
 
-from build.integrity import is_linux_x86_64_elf, sha256_bytes
+from build.integrity import sha256_bytes
 from build.locked_json import json_object
 from simulation.control_supply import PYTHON_DIRECTORY, stage_installed_control_runtime
 from simulation.identities import (
@@ -38,7 +38,6 @@ from simulation.identities import (
     simulation_identities,
 )
 from simulation.profiles import (
-    DEFAULT_POSE,
     RELAY_MEMBER,
     address,
     available_poses,
@@ -47,14 +46,10 @@ from simulation.profiles import (
     desktop_browser,
     head_asset,
     load_profile_document as _load_profile_document,
-    merge_profile_overlay,
     milliseconds,
     packaged_realtime_relay,
-    payload_members,
     realtime_credentials,
     realtime_settings,
-    require_deployment_voice,
-    resolve_extends_path,
     resolve_pose_profile,
     resolve_profile_paths,
     stage_payload,
@@ -211,14 +206,14 @@ def prepare_device_projection(
         context.observer_cpus,
         **project_kwargs,
     )
-    head = project_head_axes(control, run) if "head_axes" in control["hardware"] else None
+    if "head_axes" in control["hardware"]:
+        project_head_axes(control, run)
     operator = profile.get("operator_joint")
     operator_argv = (
         project_operator_joint(
             operator,
             control,
             context.console_uid,
-            head,
             allow_shared_role_uid=context.allow_shared_role_uid,
         )
         if operator is not None
@@ -792,8 +787,12 @@ def _start_and_supervise(
     if not independent_operator:
         start_skill_services()
     console = runtime.start("console", console_argv, pipe=True, identity=ids.console)
-    runtime.wait(lambda: select.select([console.stdout], [], [], 0)[0], "Console")
-    if console.stdout.readline().decode().strip() != console_origin:
+    try:
+        runtime.wait(lambda: select.select([console.stdout], [], [], 0)[0], "Console")
+        reported_origin = console.stdout.readline().decode().strip()
+    finally:
+        console.stdout.close()
+    if reported_origin != console_origin:
         raise RuntimeError("Console did not report its configured loopback origin")
     if camera_plan is not None:
         camera_binary, camera_path, camera_socket, _ = camera_plan

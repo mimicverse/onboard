@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 archives=()
 if [[ $# == 2 && $1 == --build-only ]]; then
     output=$(realpath -m -- "$2")
@@ -16,7 +17,7 @@ else
     exit 1
 fi
 mkdir -- "$output"
-cd -- "$(dirname -- "$0")/.."
+cd -- "$(dirname -- "$0")/.." || exit 1
 stage=$(realpath "$(mktemp -d "${TMPDIR:-/tmp}/onboard-sdk.XXXXXX")")
 host=
 cleanup() {
@@ -28,14 +29,15 @@ cleanup() {
 }
 trap cleanup EXIT
 fixture=tests/sdk-consumer
-python3 ../build/archives.py prepare "$fixture/Cargo.lock" "$stage" "${archives[@]}"
+python3 -B ../build/archives.py prepare "$fixture/Cargo.lock" "$stage" "${archives[@]}"
 cargo_cmd=(cargo --config "$stage/cargo.toml")
 mkdir -- "$stage/consumer"
 cp -R -- "$fixture"/{Cargo.toml,Cargo.lock,src} "$stage/consumer/"
 cp -- ../rust-toolchain.toml "$stage/consumer/"
-cd -- "$stage/consumer"
+cd -- "$stage/consumer" || exit 1
 "${cargo_cmd[@]}" tree --locked --offline --prefix none > "$output/dependencies.txt"
 [[ $(awk '$1 ~ /^onboard-/ {print $1}' "$output/dependencies.txt" | sort -u) == onboard-task-api ]]
+cargo clippy --config "$stage/cargo.toml" --offline --locked --all-targets --target-dir "$stage/consumer-target" -- -D warnings
 "${cargo_cmd[@]}" build --release --offline --locked --target-dir "$stage/consumer-target"
 cp -- Cargo.lock "$output/consumer-Cargo.lock"
 cp -- "$stage/provider.sha256" "$output/SHA256SUMS"
@@ -46,7 +48,10 @@ if [[ ${#archives[@]} != 0 ]]; then
     host=$!
     for ((attempt=0; attempt < 100; attempt++)); do
         if [[ -S $socket ]]; then break; fi
-        kill -0 "$host"
+        if ! kill -0 "$host" 2>/dev/null; then
+            cat "$output/runtime.log" >&2
+            exit 1
+        fi
         sleep 0.02
     done
     test -S "$socket"

@@ -11,7 +11,7 @@ import {
   readHandback,
   recoveryStatusText,
   recoveryText,
-  returnedToStand,
+  returnedToInitialPose,
   showEarlierCancellationReceipts,
   transferText,
 } from "../runtime.js";
@@ -112,7 +112,7 @@ export function createHandbackController(store, callbacks) {
     if (!runEnded(task.state) || !store.isLinkedRun(task)) {
       handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
       delete handback.dataset.state;
-      delete handback.dataset.returnedToStand;
+      delete handback.dataset.returnedToInitialPose;
       return;
     }
     const matches = (other) =>
@@ -356,10 +356,10 @@ export function createHandbackController(store, callbacks) {
         } else {
           handback.dataset.state = "unconfirmed";
         }
-        if (settled && explicitCancel && [cancellation, cancelRetry].some(returnedToStand)) {
-          handback.dataset.returnedToStand = "true";
+        if (settled && explicitCancel && [cancellation, cancelRetry].some(returnedToInitialPose)) {
+          handback.dataset.returnedToInitialPose = "true";
         } else {
-          delete handback.dataset.returnedToStand;
+          delete handback.dataset.returnedToInitialPose;
         }
         checkHandback.hidden = !needsRecovery;
         callbacks.updateUI();
@@ -389,7 +389,7 @@ export function createHandbackController(store, callbacks) {
         if (stillCurrent()) {
           if (store.previousWorldRun()) store.previousWorld.canStart = false;
           delete handback.dataset.state;
-          delete handback.dataset.returnedToStand;
+          delete handback.dataset.returnedToInitialPose;
           handback.textContent = "Device release could not be checked.";
           if (typeof readFailure === "string" && readFailure) {
             handback.append(document.createElement("br"), readFailure);

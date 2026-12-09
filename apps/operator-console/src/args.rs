@@ -36,7 +36,6 @@ pub(super) struct HttpConfig<'a> {
 pub(super) struct ControlConfig<'a> {
     pub scopes: Vec<Scope<'a>>,
     pub idle_timeout: Option<Duration>,
-    pub head_axes: Option<[&'a str; 3]>,
     pub simulation_reset: bool,
 }
 
@@ -91,7 +90,6 @@ struct ParsedPrefix<'a> {
 struct ProfileOptions<'a> {
     media: MediaConfig<'a>,
     simulation_reset: bool,
-    head_axes: Option<[&'a str; 3]>,
     motion_actions: Option<&'a Path>,
     assistant_descriptions: Option<&'a Path>,
     activation_readiness: Option<&'a Path>,
@@ -111,7 +109,6 @@ pub(super) fn parse(args: &[OsString]) -> Result<Configuration<'_>> {
     )?;
     let profile = parse_profile_options(
         prefix.profile,
-        &scopes,
         prefix.task_endpoint,
         prefix.http_workers,
         prefix.timeout,
@@ -137,7 +134,6 @@ pub(super) fn parse(args: &[OsString]) -> Result<Configuration<'_>> {
         control: ControlConfig {
             scopes,
             idle_timeout: prefix.idle_timeout,
-            head_axes: profile.head_axes,
             simulation_reset: profile.simulation_reset,
         },
         observation,
@@ -214,7 +210,6 @@ fn is_profile_flag(arg: &OsString) -> bool {
                 | "--local-camera-preview"
                 | "--disable-robot-target"
                 | "--recorder-control"
-                | "--head-axes"
                 | "--assistant-descriptions"
                 | "--motion-actions"
                 | "--realtime-turns"
@@ -342,7 +337,6 @@ fn validate_control_and_observations(
 
 fn parse_profile_options<'a>(
     mut rest: &'a [OsString],
-    scopes: &[Scope<'a>],
     task_endpoint: Option<&'a Path>,
     http_workers: NonZeroUsize,
     timeout: Duration,
@@ -487,12 +481,6 @@ fn parse_profile_options<'a>(
                 profile.activation_readiness = Some(path);
                 next
             }
-            [flag, yaw, pitch, roll, next @ ..]
-                if flag == "--head-axes" && profile.head_axes.is_none() =>
-            {
-                profile.head_axes = Some(parse_head_axes(scopes, yaw, pitch, roll)?);
-                next
-            }
             [flag, path, next @ ..]
                 if flag == "--motion-actions" && profile.motion_actions.is_none() =>
             {
@@ -616,27 +604,6 @@ fn parse_tactile_state<'a>(
     let address_number: u16 = parse_text(address, "tactile I2C address")?;
     let config = TactileConfig::new(Path::new(socket), kind, stream, bus_number, address_number)?;
     Ok((stream, (kind, config)))
-}
-
-fn parse_head_axes<'a>(
-    scopes: &[Scope<'a>],
-    yaw: &'a OsString,
-    pitch: &'a OsString,
-    roll: &'a OsString,
-) -> Result<[&'a str; 3]> {
-    scopes
-        .iter()
-        .find(|scope| scope.name == "joint")
-        .context("Head axes require a configured joint scope")?;
-    let joints = [yaw, pitch, roll].map(|joint| joint.to_str().unwrap_or_default());
-    ensure!(
-        joints.iter().all(|name| !name.trim().is_empty())
-            && joints[0] != joints[1]
-            && joints[0] != joints[2]
-            && joints[1] != joints[2],
-        "Head axes require three distinct joint names"
-    );
-    Ok(joints)
 }
 
 fn parse_realtime_turns<'a>(
@@ -858,4 +825,4 @@ fn valid_https_origin(origin: &str) -> bool {
         .is_ok_and(|number| number != 0 && number != 443 && number.to_string() == port)
 }
 
-pub(super) const USAGE: &str = "Usage: onboard-console <http-address> [<runtime-socket>] <io-timeout-ms> --http-workers <count> [--http-lane-start-port <port>] [--control-idle-ms <ms>] [--control-scope <name> <socket> <binding> <mode> ...] [--observation-socket <absolute-path> [--observation-local-max-age-ms <ms>]] [--gimbal-observation-socket <absolute-path> [<binding>]] [--head-axes <yaw-joint> <pitch-joint> <roll-joint>] [--camera-preview <socket> <stream> <sensor> <max-frame-bytes>] [--tactile-preview <left|right> <socket> <stream> <max-frame-bytes>]... [--tactile-state <pressure|touch> <socket> <stream> <i2c-bus> <i2c-address>]... [--tactile-electrode <stream> <index> <point>]... [--robot-preview <absolute-model-manifest> [--robot-pose-socket <absolute-socket>]] [--simulation-reset] [--backend-label <label>] [--camera-label <label>] [--local-camera-preview] [--disable-robot-target] [--recorder-control <absolute-socket>] [--motion-actions <absolute-profile>] [--realtime-turns <absolute-relay-socket> <relay-uid> [<absolute-state-directory> <retained-turns> <retention-ms>] [--assistant-descriptions <absolute-path>]] [--public-origin <https-origin>] [--activation-readiness <absolute-socket>]";
+pub(super) const USAGE: &str = "Usage: onboard-console <http-address> [<runtime-socket>] <io-timeout-ms> --http-workers <count> [--http-lane-start-port <port>] [--control-idle-ms <ms>] [--control-scope <name> <socket> <binding> <mode> ...] [--observation-socket <absolute-path> [--observation-local-max-age-ms <ms>]] [--gimbal-observation-socket <absolute-path> [<binding>]] [--camera-preview <socket> <stream> <sensor> <max-frame-bytes>] [--tactile-preview <left|right> <socket> <stream> <max-frame-bytes>]... [--tactile-state <pressure|touch> <socket> <stream> <i2c-bus> <i2c-address>]... [--tactile-electrode <stream> <index> <point>]... [--robot-preview <absolute-model-manifest> [--robot-pose-socket <absolute-socket>]] [--simulation-reset] [--backend-label <label>] [--camera-label <label>] [--local-camera-preview] [--disable-robot-target] [--recorder-control <absolute-socket>] [--motion-actions <absolute-profile>] [--realtime-turns <absolute-relay-socket> <relay-uid> [<absolute-state-directory> <retained-turns> <retention-ms>] [--assistant-descriptions <absolute-path>]] [--public-origin <https-origin>] [--activation-readiness <absolute-socket>]";

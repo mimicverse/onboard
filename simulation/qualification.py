@@ -25,14 +25,17 @@ def check_configuration(command, run, timeout, description, **options):
 
 
 def check_configuration_captured(argv, run, timeout, label, *, env=None):
-    result = subprocess.run(
-        argv,
-        cwd=run,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=run,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{label} check exceeded the startup timeout") from error
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace").strip() or f"exit status {result.returncode}"
         raise RuntimeError(f"{label} check failed: {detail}")

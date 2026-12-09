@@ -75,7 +75,7 @@ export async function installScenarioPreloads(session, { scenario, parameters, s
                   cancel: phase === "wrong-number" ? { number: "9", state: "confirmed" }
                     : phase === "older-read" ? null : firstPending
                     ? { number: "4", state, accepted: phase === "pending",
-                        returned_to_starting_stand: phase === "confirmed" && testReply === "auto-first-ack-lost" } : first,
+                        returned_to_initial_pose: phase === "confirmed" && testReply === "auto-first-ack-lost" } : first,
                   cancel_retry: firstPending || phase === "awaiting-registration" ? null : { number: "5", state },
                   handback_recovery_status: canRecover ? "ready" : null, recover_execution: canRecover ? "1" : null,
                   after_cancel_release: canRecover ? phase === "unconfirmed" ? "5" : "4" : null },

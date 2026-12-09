@@ -97,7 +97,10 @@ impl Observations {
                         &observer_boot,
                         &shared,
                     );
-                    *shared.lock().unwrap() = None;
+                    *shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                    shared.clear_poison();
                     if let Err(error) = result {
                         eprintln!("Robot Control observations: {error:#}");
                     }
@@ -113,7 +116,10 @@ impl Observations {
     }
 
     pub fn snapshot(&self) -> io::Result<Value> {
-        let latest = self.latest.lock().unwrap();
+        let latest = self
+            .latest
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?;
         let Some(stream) = latest.as_ref() else {
             return Ok(json!({"connected": false}));
         };
@@ -263,7 +269,9 @@ fn consume(
     );
     let started_at = started.clock().ns;
     let same_boot = started.clock().boot == local_boot;
-    *latest.lock().unwrap() = Some(Stream {
+    *latest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Stream {
         started: observation_payload(started.observation())?,
         boot: started.clock().boot.clone(),
         feedback: None,
@@ -273,8 +281,11 @@ fn consume(
         receipt: None,
         last_gap: None,
     });
+    latest.clear_poison();
     while let Some(event) = watch.next_event()? {
-        let mut latest = latest.lock().unwrap();
+        let mut latest = latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let stream = latest.as_mut().expect("Current observation stream");
         if event.missing.is_some() {
             stream.last_gap = event.missing;

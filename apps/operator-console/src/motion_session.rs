@@ -175,7 +175,7 @@ impl Owner {
         let mut random = [0u8; 32];
         getrandom::fill(&mut random)
             .map_err(|error| anyhow!("Generate motion session: {error}"))?;
-        let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = onboard_operator_client::hex_lower(&random);
         let owner = self.clone();
         let watch_token = token.clone();
         thread::Builder::new()
@@ -230,6 +230,29 @@ impl Owner {
             .then(|| (next.run.original.clone(), next.run.skill.clone()))
     }
 
+    pub fn authorize_run(
+        &self,
+        token: Option<&str>,
+        predecessor: Option<u64>,
+        allow_successor: bool,
+    ) -> Option<(RequestId, String)> {
+        let token = token?;
+        let held = self.state.0.lock().expect("motion owner");
+        let lease = held.as_ref().filter(|lease| lease.accepts(token))?;
+        match predecessor {
+            Some(from) if allow_successor => {
+                let next = lease.next.as_ref()?;
+                (next.predecessor == from && !next.run.closing)
+                    .then(|| (next.run.original.clone(), next.run.skill.clone()))
+            }
+            None if lease.next.is_none() => {
+                Some((lease.current.original.clone(), lease.current.skill.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn switching(&self) -> bool {
         self.state
             .0

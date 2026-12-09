@@ -3,7 +3,7 @@
 
 """Regression tests for the current simulation payload boundary."""
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -303,7 +303,7 @@ class SimulationStartupTests(unittest.TestCase):
         }
         run = Path("/run/simulation")
         control, skill, actions = launch.project(profile, run, run, 2001, enable_skill=False)
-        argv = launch.project_operator_joint(profile["operator_joint"], control, 2003, ("pitch", "yaw", "roll"))
+        argv = launch.project_operator_joint(profile["operator_joint"], control, 2003)
         binding = control["control"]
         self.assertIsNone(skill)
         self.assertEqual(actions, [])
@@ -311,7 +311,7 @@ class SimulationStartupTests(unittest.TestCase):
             {"identity": "console", "generation": 1, "uid": 2003, "role": "independent",
              "modes": ["single_joint"]},
         ])
-        self.assertEqual(argv[-4:], ["--head-axes", "yaw", "pitch", "roll"])
+        self.assertNotIn("--head-axes", argv)
         self.assertEqual(binding["modes"], [{"name": "single_joint", "scope": "joint"}])
         self.assertNotIn("policy_setup", binding["device"])
         self.assertFalse(binding["device"]["locomotion_session"])
@@ -707,7 +707,7 @@ class DesktopExperienceTests(unittest.TestCase):
     def test_pose_selector_lists_and_resolves_bundled_start_poses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "profile.json").write_text("{}")
+            (root / "profile.json").write_text('{"pose_name": "bipedal-home"}')
             for name in ("quadrupedal-home", "bipedal-transition"):
                 path = root / "payload/start-profiles" / name / "profile.json"
                 path.parent.mkdir(parents=True)
@@ -725,6 +725,12 @@ class DesktopExperienceTests(unittest.TestCase):
                 launch.resolve_pose_profile(root / "profile.json", "../escape")
             with self.assertRaisesRegex(ValueError, "bipedal-home, bipedal-transition, quadrupedal-home"):
                 launch.resolve_pose_profile(root / "profile.json", "missing-pose")
+            (root / "profile.json").write_text("{}")
+            self.assertEqual(launch.available_poses(root), ["bipedal-transition", "default", "quadrupedal-home"])
+            self.assertEqual(
+                launch.resolve_pose_profile(root / "profile.json", "default"),
+                root / "profile.json",
+            )
 
     def test_long_runtime_directory_uses_short_ephemeral_socket_root(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -798,10 +804,10 @@ class DesktopExperienceTests(unittest.TestCase):
 
         # Strict multi-UID mode rejects shared UID with skill_runtime.
         with self.assertRaisesRegex(ValueError, "independent Console source"):
-            launch.project_operator_joint(profile["operator_joint"], control, uid, None, allow_shared_role_uid=False)
+            launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=False)
 
         # Single-user desktop mode permits independent + skill_runtime on the same UID with distinct identities.
-        argv = launch.project_operator_joint(profile["operator_joint"], control, uid, None, allow_shared_role_uid=True)
+        argv = launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=True)
         self.assertEqual(argv[2], str(sock / "control" / "control.sock"))
         self.assertEqual(len(control["control"]["sources"]), 2)
         self.assertEqual({s["role"] for s in control["control"]["sources"]}, {"skill_runtime", "independent"})

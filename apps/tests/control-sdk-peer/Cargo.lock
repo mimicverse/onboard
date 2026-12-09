@@ -52,9 +52,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "onboard-robot-control-sdk"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f192c666cea7b72b5b6a4c86402fd08475e36495f9f7a5a75ec793f1e3d7773f"
+checksum = "aaa7e2de94df4fcba6a2fb31e76610a7213ab215a29f5afba197c1f05a3797df"
 dependencies = [
  "rustix",
  "serde",

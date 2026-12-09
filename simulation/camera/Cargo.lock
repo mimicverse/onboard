@@ -104,9 +104,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "onboard-hardware-sdk"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2574f3e8449dc3898398f46866f5848e04875b5ba71df858e68082a3c353ccf1"
+checksum = "b68cb1fc91033e8239818113f57b8b03d4bea7869ea78e7b40faa8129099e45b"
 
 [[package]]
 name = "onboard-simulation-camera"

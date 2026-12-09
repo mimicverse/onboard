@@ -41,7 +41,6 @@ export function initControlPanel() {
     teachingAcquire,
     gimbalAcquire,
     headAxes,
-    headJoints,
     headButtons,
   } = store.dom;
 
@@ -93,17 +92,11 @@ export function initControlPanel() {
     const gimbalMode = scope.value === "gimbal";
     const bodyMode = gimbalMode && Boolean(controlSession?.gimbal_control?.roll_deg);
     const bodyFrame = store.boundGimbal(controlSession);
-    if (headAxes) headAxes.hidden = !(bodyMode || (jointScope && headJoints.length));
+    if (headAxes) headAxes.hidden = !bodyMode;
     headButtons.forEach((button, axis) => {
-      if (bodyMode) {
-        button.disabled =
-          store.busy || !bodyFrame || !store.gimbalRange(controlSession, GIMBAL_AXES[axis]);
-        button.setAttribute("aria-pressed", GIMBAL_AXES[axis] === store.headAxis);
-      } else {
-        const joint = headJoints[axis];
-        button.disabled = jogJoint.disabled || !store.jointLimit(store.jointMode, joint);
-        button.setAttribute("aria-pressed", Boolean(joint && jogJoint.value === joint));
-      }
+      button.disabled =
+        store.busy || !bodyFrame || !store.gimbalRange(controlSession, GIMBAL_AXES[axis]);
+      button.setAttribute("aria-pressed", String(GIMBAL_AXES[axis] === store.headAxis));
     });
     jogPosition.disabled = bodyMode
       ? store.busy ||
@@ -190,7 +183,9 @@ export function initControlPanel() {
       retryLoad = code === 408 || code === 429 || code >= 500;
       if (code !== 200 || !Array.isArray(value)) throw Error(SCOPE_LOAD_ERROR);
       const selected = scope.value;
-      scope.replaceChildren(...value.map((name) => new Option(SCOPE_DESCRIPTIONS[name], name)));
+      scope.replaceChildren(
+        ...value.map((name) => new Option(SCOPE_DESCRIPTIONS[name] ?? name, name)),
+      );
       if (value.includes(selected)) scope.value = selected;
       else if (value.includes("joint")) scope.value = "joint";
       scope.closest("label").hidden = value.length === 1 && scope.value === "joint";

@@ -11,6 +11,7 @@ import {
   consoleFetch,
   element,
   formatMeasurement,
+  isConsoleChanged,
   mediaOrigin,
 } from "./api.js";
 import { services } from "./bus.js";
@@ -764,9 +765,13 @@ export function initRobot() {
         motionSource.textContent = "Robot pose feed";
         setMotionStatus(state, label);
       }
+      let refreshTimer;
+      let refreshInFlight = false;
       async function refresh() {
+        if (refreshInFlight || document.hidden || isConsoleChanged()) return;
+        refreshTimer = undefined;
+        refreshInFlight = true;
         try {
-          if (document.hidden) return;
           const result = await call(root + "pose", {
             signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
           });
@@ -800,7 +805,9 @@ export function initRobot() {
               cameraCenter = frameCenter.slice();
             }
             const height = element("robot-height");
-            if (height) height.textContent = `Base height · ${frame.root_position_m[2].toFixed(3)} m`;
+            if (height) {
+              height.textContent = `Base height · ${formatMeasurement(frame.root_position_m[2], " m")}`;
+            }
             lastSample = sample;
             draw();
             const base = element("robot-base");
@@ -826,9 +833,24 @@ export function initRobot() {
               : "Last world pose · source unavailable",
           );
         } finally {
-          setTimeout(refresh, FEEDBACK_REFRESH_MS);
+          refreshInFlight = false;
+          if (!isConsoleChanged() && !document.hidden) {
+            refreshTimer = setTimeout(refresh, FEEDBACK_REFRESH_MS);
+          } else {
+            refreshTimer = undefined;
+          }
         }
       }
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          if (refreshTimer !== undefined) {
+            clearTimeout(refreshTimer);
+            refreshTimer = undefined;
+          }
+        } else if (!isConsoleChanged() && !refreshInFlight && refreshTimer === undefined) {
+          void refresh();
+        }
+      });
       status.textContent = "Reference pose · awaiting world pose";
       void refresh();
     } else {

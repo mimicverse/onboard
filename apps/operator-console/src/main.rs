@@ -65,7 +65,6 @@ struct PageContext<'a> {
     sensor_sources_configured: bool,
     task: &'a TaskHttp<'a>,
     control: Option<&'a Control<'a>>,
-    head_axes: Option<[&'a str; 3]>,
     simulation_reset: bool,
     observations: &'a Sources,
     has_relay: bool,
@@ -388,7 +387,6 @@ fn serve_console(
         sensor_sources_configured,
         task: &task,
         control: control.as_ref(),
-        head_axes: control_cfg.head_axes,
         simulation_reset: control_cfg.simulation_reset,
         observations: &observations,
         has_relay: relay.is_some(),
@@ -598,7 +596,7 @@ fn start_aux_lanes(inputs: AuxLaneInputs<'_, '_>) -> Result<ActiveLanes> {
             Kind::Pressure => (&mut pressure_rows, "Pressure"),
             Kind::Touch => (&mut contact_rows, "Contact"),
         };
-        let dom_id: String = stream.bytes().map(|byte| format!("{byte:02x}")).collect();
+        let dom_id = onboard_operator_client::hex_lower(stream.as_bytes());
         rows.push_str(&tactile::panel(
             &format!("tactile-state-{dom_id}"),
             &format!("{label} · {stream}"),
@@ -678,7 +676,7 @@ fn render_page(ctx: &PageContext<'_>) -> String {
     } else {
         "Target"
     }));
-    let controls = render_controls(ctx.control, ctx.head_axes);
+    let controls = render_controls(ctx.control);
     let reset_panel = if ctx.simulation_reset && ctx.task.motion.is_none() {
         ctx.control
             .and_then(|c| c.scope(Some("joint")))
@@ -841,21 +839,16 @@ fn render_body_rows(world_pose_feed: bool, has_body_observation: bool) -> String
     }
 }
 
-fn render_controls(control: Option<&Control<'_>>, head_axes: Option<[&str; 3]>) -> String {
+fn render_controls(control: Option<&Control<'_>>) -> String {
     let Some(control) = control else {
         return String::new();
     };
-    let gimbal = control.scope_names().any(|name| name == "gimbal");
-    let head = if head_axes.is_some() || gimbal {
-        let configuration = serde_json::json!(head_axes);
-        include_str!("../web/head-axes.html").replace(
-            "<!-- head-axes-data -->",
-            &escape_html(&configuration.to_string()),
-        )
+    let head = if control.scope_names().any(|name| name == "gimbal") {
+        include_str!("../web/head-axes.html")
     } else {
-        String::new()
+        ""
     };
-    include_str!("../web/control.html").replace("<!-- head-axes -->", &head)
+    include_str!("../web/control.html").replace("<!-- head-axes -->", head)
 }
 
 fn bool_attr(value: bool) -> &'static str {

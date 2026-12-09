@@ -22,9 +22,6 @@ use serde_json::{Value, json};
 
 use crate::model::Model;
 
-const VERIFIED_SIMULATION_RESET: &str =
-    "simulation writer fenced, torque off and initial stand pose verified";
-
 pub(super) fn handbacks(
     client: &Client,
     task_id: u64,
@@ -376,11 +373,12 @@ fn project_cancel_receipt(
     dispatched_by_owner: bool,
 ) -> Result<(Value, Option<u64>)> {
     let reply = outcome(receipt.receipt.as_ref())?;
-    let (state, evidence, failed) = match reply.as_ref() {
+    let (state, evidence, failed, world_reset_verified) = match reply.as_ref() {
         Some(Outcome::Closed {
             grant,
             device_generation: Some(generation),
             handed_back,
+            world_reset_verified,
             evidence,
         }) if original == Some((*grant, *generation)) => (
             if *handed_back {
@@ -390,9 +388,10 @@ fn project_cancel_receipt(
             },
             Some(evidence.as_str()),
             (!*handed_back && receipt.operation > 0).then_some(receipt.operation),
+            *world_reset_verified,
         ),
-        Some(Outcome::Denied(reason)) => ("unconfirmed", Some(reason.as_str()), None),
-        _ => ("pending", None, None),
+        Some(Outcome::Denied(reason)) => ("unconfirmed", Some(reason.as_str()), None, false),
+        _ => ("pending", None, None, false),
     };
     let mut value = json!({
         "number": receipt.operation.to_string(), "state": state, "evidence": evidence,
@@ -400,11 +399,8 @@ fn project_cancel_receipt(
     if original.is_some() && receipt.operation != 0 && matches!(reply, Some(Outcome::Denied(_))) {
         value["denied"] = json!(true);
     }
-    // The pinned Control provider reports verified reset as a specific outcome
-    // in the explicit Cancel receipt's evidence. A normal release is insufficient.
-    if receipt.operation != 0 && state == "confirmed" && evidence == Some(VERIFIED_SIMULATION_RESET)
-    {
-        value["returned_to_starting_stand"] = json!(true);
+    if receipt.operation != 0 && state == "confirmed" && world_reset_verified {
+        value["returned_to_initial_pose"] = json!(true);
     }
     if receipt.operation != 0
         && original.is_some()
@@ -895,11 +891,21 @@ mod tests {
     }
 
     fn closure(generation: u64, handed_back: bool, evidence: &str) -> DeviceReceipt {
+        closure_with_reset(generation, handed_back, false, evidence)
+    }
+
+    fn closure_with_reset(
+        generation: u64,
+        handed_back: bool,
+        world_reset_verified: bool,
+        evidence: &str,
+    ) -> DeviceReceipt {
         DeviceReceipt {
             outcome: serde_json::to_vec(&Outcome::Closed {
                 grant: 8,
                 device_generation: Some(generation),
                 handed_back,
+                world_reset_verified,
                 evidence: evidence.into(),
             })
             .unwrap(),
@@ -1112,21 +1118,26 @@ mod tests {
     }
 
     #[test]
-    fn only_an_original_confirmed_simulation_cancel_proves_return_to_stand() {
-        for (generation, operation, handed_back, evidence, expected) in [
-            (17, 4, true, VERIFIED_SIMULATION_RESET, true),
-            (18, 4, true, VERIFIED_SIMULATION_RESET, false),
-            (17, 4, false, VERIFIED_SIMULATION_RESET, false),
-            (17, 0, true, VERIFIED_SIMULATION_RESET, false),
-            (17, 4, true, "Normal device release", false),
+    fn only_an_original_confirmed_simulation_cancel_proves_return_to_initial_pose() {
+        for (generation, operation, handed_back, world_reset_verified, expected) in [
+            (17, 4, true, true, true),
+            (18, 4, true, true, false),
+            (17, 4, false, true, false),
+            (17, 0, true, true, false),
+            (17, 4, true, false, false),
         ] {
             let receipt = DeviceSubmission {
                 operation,
-                receipt: Some(closure(generation, handed_back, evidence)),
+                receipt: Some(closure_with_reset(
+                    generation,
+                    handed_back,
+                    world_reset_verified,
+                    "provider receipt",
+                )),
             };
             let (value, _) = project_cancel_receipt(&receipt, Some((8, 17)), false).unwrap();
             assert_eq!(
-                value["returned_to_starting_stand"].as_bool(),
+                value["returned_to_initial_pose"].as_bool(),
                 expected.then_some(true)
             );
         }
@@ -1391,6 +1402,7 @@ mod tests {
                         grant,
                         device_generation: generation,
                         handed_back,
+                        world_reset_verified: false,
                         evidence: "Another release".into(),
                     })
                     .unwrap(),
@@ -1405,6 +1417,7 @@ mod tests {
                             grant,
                             device_generation: generation,
                             handed_back: true,
+                            world_reset_verified: false,
                             evidence: "Another recovery".into(),
                         })
                         .unwrap(),
@@ -1423,7 +1436,7 @@ mod tests {
         assert!(settled);
         assert_eq!(returned["acquisition"]["handed_back"], true);
         assert_eq!(returned["cancel"], waiting["cancel"]);
-        assert!(returned["cancel"]["returned_to_starting_stand"].is_null());
+        assert!(returned["cancel"]["returned_to_initial_pose"].is_null());
         assert_eq!(returned["recover_after_denied_cancel"], false);
     }
 

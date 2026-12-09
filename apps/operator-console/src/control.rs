@@ -479,7 +479,7 @@ impl<'a> Control<'a> {
         let mut entropy = [0_u8; 32];
         getrandom::fill(&mut entropy)
             .map_err(|error| anyhow!("Create control session: {error}"))?;
-        let token: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = onboard_operator_client::hex_lower(&entropy);
         let original = Arc::default();
         let idle_timeout = self.idle_timeout;
         let Outcome::Mode {
@@ -962,6 +962,7 @@ mod tests {
             grant,
             device_generation: Some(1),
             handed_back,
+            world_reset_verified: false,
             evidence: "provider receipt".into(),
         };
         for outcome in [

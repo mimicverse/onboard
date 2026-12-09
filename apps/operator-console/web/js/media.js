@@ -21,11 +21,12 @@ function showPreviewState(status, text, state) {
   status.hidden = !text;
 }
 
-function initRemoteCameras() {
+function initRemoteCameras(cameraStoppers) {
   for (const source of document.querySelectorAll("[data-preview-origin]")) {
     const panel = source.dataset.previewPanel ? element(source.dataset.previewPanel) : source;
     const mirroredStatus = panel !== source ? element("camera-source-status") : undefined;
     let worker;
+    const pendingSamples = new Set();
     const cameraToggle = panel.querySelector("button");
     const status = panel.querySelector('[role="status"]');
     const sample = source.querySelector('[id$="-sample"]');
@@ -45,6 +46,7 @@ function initRemoteCameras() {
     }
 
     function stopPreview(text = mirroredStatus ? "" : "Stopped", state = "checking") {
+      for (const finish of [...pendingSamples]) finish(undefined);
       if (worker) {
         worker.terminate();
         worker = undefined;
@@ -60,19 +62,21 @@ function initRemoteCameras() {
       showState(text, state);
       showEnabled(false);
     }
+    cameraStoppers.push(stopPreview);
 
     if (mirroredStatus) {
-      services.stopMainCamera = stopPreview;
       services.sampleRobotCamera = (previousFrame, signal) => {
         if (!worker || panel.querySelector("canvas").hidden || signal.aborted) return undefined;
         return new Promise((resolve) => {
           const { port1, port2 } = new MessageChannel();
           const finish = (image) => {
+            if (!pendingSamples.delete(finish)) return;
             signal.removeEventListener("abort", abort);
             port1.close();
             resolve(image);
           };
-          const abort = () => finish();
+          const abort = () => finish(undefined);
+          pendingSamples.add(finish);
           signal.addEventListener("abort", abort, { once: true });
           port1.onmessage = ({ data }) => finish(data);
           worker.postMessage({ previousFrame, reply: port2 }, [port2]);
@@ -126,7 +130,7 @@ function initRemoteCameras() {
   }
 }
 
-function initLocalCamera() {
+function initLocalCamera(cameraStoppers) {
   const localCamera = element("camera-local");
   if (!localCamera) return;
 
@@ -145,7 +149,7 @@ function initLocalCamera() {
     toggle.setAttribute("aria-pressed", "false");
     showPreviewState(status, text, state);
   };
-  services.stopMainCamera = stopLocal;
+  cameraStoppers.push(stopLocal);
 
   toggle.addEventListener("click", async () => {
     if (preview || isConsoleChanged()) {
@@ -331,7 +335,7 @@ function initTactilePanels() {
         sampleDetails.hidden = true;
         samples.replaceChildren();
       } finally {
-        setTimeout(refresh, FEEDBACK_REFRESH_MS);
+        if (!isConsoleChanged()) setTimeout(refresh, FEEDBACK_REFRESH_MS);
       }
     };
     void refresh();
@@ -339,8 +343,12 @@ function initTactilePanels() {
 }
 
 export function initMedia() {
-  initRemoteCameras();
-  initLocalCamera();
+  const cameraStoppers = [];
+  initRemoteCameras(cameraStoppers);
+  initLocalCamera(cameraStoppers);
+  services.stopMainCamera = (text, state) => {
+    for (const stop of cameraStoppers) stop(text, state);
+  };
   window.addEventListener("pagehide", () => services.stopMainCamera());
   initTactilePanels();
 }

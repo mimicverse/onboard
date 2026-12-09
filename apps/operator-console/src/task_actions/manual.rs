@@ -257,10 +257,8 @@ impl MotionActions {
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|id| *id > 0);
         let authorized = match (source, predecessor) {
-            (Some(_), Some(from)) if simulation.is_some() => {
-                owner.successor(token.unwrap_or_default(), from)
-            }
-            (None, None) if !owner.switching() => owner.authorize(token, false),
+            (Some(_), Some(from)) => owner.authorize_run(token, Some(from), simulation.is_some()),
+            (None, None) => owner.authorize_run(token, None, simulation.is_some()),
             _ => None,
         };
         let Some((id, skill)) = authorized else {
@@ -411,11 +409,7 @@ impl MotionActions {
                 "The Start does not match this original run and skill.",
             ));
         }
-        let current = match run.predecessor {
-            Some(from) => owner.successor(run.token.unwrap_or_default(), from),
-            None if !owner.switching() => owner.authorize(run.token, false),
-            None => None,
-        };
+        let current = owner.authorize_run(run.token, run.predecessor, simulation.is_some());
         if !current.is_some_and(|(current, _)| current == run.id) {
             return Ok(problem(409, "The original run closed before Start."));
         }

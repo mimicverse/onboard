@@ -3,8 +3,8 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 */
 
-export const JPEG_MAX_WIDTH = 854;
-export const JPEG_MAX_HEIGHT = 480;
+const JPEG_MAX_WIDTH = 854;
+const JPEG_MAX_HEIGHT = 480;
 export const JPEG_QUALITY = 0.7;
 
 export function scaledFrameSize(sourceWidth, sourceHeight) {

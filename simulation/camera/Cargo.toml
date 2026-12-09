@@ -14,7 +14,7 @@ resolver = "3"
 
 [dependencies]
 anyhow = "1"
-onboard-hardware-sdk = "=0.12.1"
+onboard-hardware-sdk = "=0.12.2"
 pyo3 = { version = "=0.30.1", default-features = false, features = ["auto-initialize"] }
 rustix = { version = "1", features = ["net", "time"] }
 serde = { version = "1", features = ["derive"] }

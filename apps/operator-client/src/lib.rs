@@ -508,6 +508,16 @@ impl Write for SocketIo<'_> {
     }
 }
 
+/// Format `bytes` as lowercase hexadecimal without per-byte allocations.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    text
+}
+
 /// Validate the clock and sequence of a frame against the subscribed source.
 pub fn observation_gap(
     boot_id: &str,

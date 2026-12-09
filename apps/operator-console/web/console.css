@@ -165,8 +165,12 @@ button:disabled { color: #756a73; background: #efebe9; border-color: #d8cfd3; cu
 :focus-visible { outline: 3px solid #9b4d86; outline-offset: 2px; }
 .viewport :focus-visible, #target-picker > summary:focus-visible { outline-color: #ffca61; }
 .action-row { display: flex; flex-wrap: wrap; gap: 0 .45rem; }
-.skill-actions { margin-top: .55rem; gap: .4rem; }
-.skill-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.skill-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: .55rem;
+  gap: .4rem;
+}
 .skill-actions button { width: 100%; margin: 0; padding-inline: .25rem; }
 .skill-actions #walk-speed-zero:not(:disabled) { color: #78322e; border-color: #b48179; }
 @media (max-width: 22rem) {
@@ -174,8 +178,6 @@ button:disabled { color: #756a73; background: #efebe9; border-color: #d8cfd3; cu
 }
 #skill-start:not(:disabled) { color: #351a24; background: #ff9d86; border-color: #d88471; }
 #skill-start:hover:not(:disabled) { background: #ffad99; }
-button.stop-primary:not(:disabled) { color: #fff; background: #923d37; border-color: #923d37; }
-button.stop-primary:hover:not(:disabled) { background: #78322e; }
 .run-status {
   border-inline-start: 3px solid var(--line);
   padding: .5rem .65rem;
@@ -228,7 +230,7 @@ dt { font-size: .8rem; color: var(--muted); }
 dd { font-size: .84rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .result dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .6rem; }
 .goal { font-weight: 650; margin-top: .5rem; }
-#empty, #reason, #control-mode-identity { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+#reason, #control-mode-identity { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 
 .choice { border: 1px solid var(--line); border-radius: .45rem; margin-top: .5rem; padding: .6rem; }
 .choice h4 { margin: 0; }

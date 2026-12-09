@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
-        fd::{AsRawFd, BorrowedFd},
+        fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -92,8 +92,7 @@ impl Config {
             .context("Camera timeout out of range")?;
         let mut socket =
             unix_socket::connect(&self.socket).context("Connect to camera provider")?;
-        socket
-            .write_all(wire::VERSION)
+        unix_socket::write_until(&mut socket, deadline, wire::VERSION)
             .context("Request camera subscription")?;
         let mut input = Input { socket, stop };
         let mut response = [0; STREAM_PREFIX_BYTES];
@@ -236,12 +235,7 @@ fn binding(header: wire::Header<'_>, config: &Config) -> Result<(Binding, usize)
             mapping_error: header.binding.clock_error_ns,
             stream: header.stream.to_owned(),
             sensor: header.source.to_owned(),
-            binding_id: header
-                .binding
-                .id
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            binding_id: crate::hex_lower(&header.binding.id),
         },
         min_frame,
     ))
@@ -273,37 +267,8 @@ impl Input<'_> {
     fn read(&mut self, buffer: &mut [u8], deadline: Option<Instant>) -> Result<InputRead> {
         let mut count = 0;
         while count < buffer.len() {
-            let timeout = match deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    ensure!(!remaining.is_zero(), "Camera read timed out");
-                    i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX)
-                }
-                None => -1,
-            };
-            let mut descriptors = [
-                self.socket.as_raw_fd(),
-                self.stop.map_or(-1, |fd| fd.as_raw_fd()),
-            ]
-            .map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            // SAFETY: poll borrows this initialized array for the call.
-            let ready =
-                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
-            if ready == 0 {
-                continue;
-            }
-            if ready < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            if descriptors[1].revents != 0 {
+            let timeout = unix_socket::remaining_ms(deadline, "Camera read timed out")?;
+            if unix_socket::poll_stream(self.socket.as_fd(), libc::POLLIN, self.stop, timeout)? {
                 return Ok(InputRead::End(ObservationEnd::RecorderStopped));
             }
             match self.socket.read(&mut buffer[count..]) {

@@ -55,7 +55,9 @@ self.onmessage = ({ data: { canvas, consoleInstance, mediaOrigin } }) => {
         return;
       }
       const pixels = new Uint8Array(await response.arrayBuffer());
-      if (!width || !height || pixels.length < stride * height * 1.5) throw new Error("Invalid NV12 frame");
+      if (!width || !height || !stride || stride < width || pixels.length < stride * height * 1.5) {
+        throw new Error("Invalid NV12 frame");
+      }
       if (!rgba || canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;

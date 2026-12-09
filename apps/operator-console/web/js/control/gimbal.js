@@ -66,10 +66,11 @@ export function createGimbalAndReleaseController(store, sessionCtrl, jogCtrl, ca
     status.textContent = releasing
       ? "Requesting grant release…"
       : "Looking up the original release…";
+    let pending;
     try {
       const stillActive = await sessionCtrl.afterPulse(current);
       if (releasing && !stillActive) return false;
-      const pending = releasing
+      pending = releasing
         ? consoleFetch(`${path}/${requestedGrant}`, {
             method: "POST",
             headers: store.sessionHeaders(current),
@@ -80,6 +81,7 @@ export function createGimbalAndReleaseController(store, sessionCtrl, jogCtrl, ca
               stillActive && current
                 ? store.sessionHeaders(current)
                 : { "X-Control-Scope": requestedScope },
+            signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
           });
       if (releasing) current.writing = pending;
       const reply = await pending;
@@ -121,7 +123,7 @@ export function createGimbalAndReleaseController(store, sessionCtrl, jogCtrl, ca
           : "Could not reach the console service.";
       }
     } finally {
-      if (releasing) current.writing = undefined;
+      if (releasing && pending && current.writing === pending) current.writing = undefined;
       store.busy = false;
       query.disabled = number.disabled = grant.disabled = false;
       callbacks.redraw();
@@ -216,6 +218,7 @@ export function createGimbalAndReleaseController(store, sessionCtrl, jogCtrl, ca
           stillActive && current?.scope === lookupScope
             ? store.sessionHeaders(current)
             : { "X-Control-Scope": lookupScope },
+        signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
       });
       if (!matchesQuery()) return;
       sessionCtrl.updateGrant(current, grant, response.headers);

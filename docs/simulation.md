@@ -52,7 +52,7 @@ In the **Skill** panel, **Reset** uses the starting pose declared for the select
 
 | Skill in the Web Console | `--pose` name | Start profile |
 | --- | --- | --- |
-| Bipedal Walk | *(default)* | `profile.json` |
+| Bipedal Walk | `bipedal-home` *(default)* | `profile.json` |
 | Quadrupedal Walk | `quadrupedal-home` | `payload/start-profiles/quadrupedal-home/profile.json` |
 | Bipedal to Quadrupedal Transition | `bipedal-transition` | `payload/start-profiles/bipedal-transition/profile.json` |
 | Quadrupedal to Bipedal Transition | `quadrupedal-transition` | `payload/start-profiles/quadrupedal-transition/profile.json` |
@@ -102,12 +102,13 @@ the projection directory and manifest digest using `--description` and
 ## Build from source
 
 Open **Build from source** on the matching [Onboard Release](https://github.com/mimicverse/onboard/releases).
-Use its `release-inputs.json` and guides to obtain the three source revisions,
-build environment, four versioned SDK archives and approved runtime inputs.
-Follow those guides to build the Web Console, Realtime relay, Robot Control and Skill Runtime
-and assemble them with the matching profiles, models and skills.
+Use `release-inputs.json` to obtain the exact source commits for `onboard-robot-control`,
+`onboard-skill-execution`, and `onboard`, the four versioned SDK `.crate` archives, and the
+published geometry and policy inputs, then follow the commands listed in that release note to
+build the four Linux executables (`onboard-console`, `onboard-realtime-relay`,
+`onboard-simulation-control`, and `onboard-skill-execution-runtime`) from source.
 
-To match an existing runtime, use the per-program source commits and binary digests in `release.json`. The Console and the relay build from the same Onboard revision. To verify and seal a desktop simulation release archive, run `python3 -m build.release_assets seal`. Note that repository PR checks validate Rust SDK contracts (`ci/consumer`) and compile application binaries (`apps/tests/check.sh` uses `--build-only` unless `ONBOARD_TASK_RUNTIME` is supplied); full end-to-end locomotion execution is verified against the assembled simulation release archive.
+To match an existing runtime, use the per-program source commits and binary digests in `release.json`. The Console and the relay build from the same Onboard revision. To verify and seal a desktop simulation release archive, run `python3 -m build.release_assets seal`. Repository CI verifies Rust SDK contracts (`ci/consumer`) and runs paired Task API host/Wasm integration checks (`ONBOARD_TASK_RUNTIME` + `ONBOARD_TASK_FIXTURE_WASM`); local `apps/tests/check.sh` falls back to `--build-only` when those variables are unset. Full end-to-end locomotion execution is verified against the assembled simulation release archive.
 
 ## Simulation Profile
 
@@ -200,7 +201,7 @@ measured state settles. `receiver_handoff` blends the Quadrupedal to Bipedal
 Transition policy into zero-command Bipedal Walk once the measured state
 settles. Both rules require `settling` limits for duration, timeout, gravity,
 angular speed, and sample continuity. `receiver_handoff` also requires
-`receiver_mode`, `duration`, and `standing_joint_error_rad`, and uses the
+`receiver_mode`, `duration`, and `bipedal_joint_error_rad`, and uses the
 receiving mode's posture envelope during the blend. Control records completion when
 the device adopts the corresponding command. A finite plan can use
 `fixed_pose` with a receiving mode, a duration, and a compensation factor.
@@ -461,7 +462,7 @@ If a skill still controls the robot, the Console requests its release before res
 
 You can still cancel a protected run or one that has already handed back
 control while its original generation remains eligible. A pending receipt
-or `Closed(false)` leaves handback unconfirmed.
+or `Outcome::Closed { handed_back: false, .. }` leaves handback unconfirmed.
 
 After a browser reload in the same simulation, open **Run details**. If the
 Console reconnects to the original run, **Check device release** reads its
