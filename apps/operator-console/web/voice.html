@@ -1,0 +1,25 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<div class="assistant-voice assistant-channel">
+  <button id="voice-open" data-context-limit="<!-- voice-context-limit -->" {{voice-disabled}} class="secondary assistant-toggle" type="button" aria-pressed="false">Voice</button>
+  <p id="voice-setup" class="source-detail" {{setup-hidden}}>{{setup-message}}</p>
+  <div {{controls-hidden}}>
+    <dl id="voice-transcript" aria-live="polite">
+      <div><dt>You</dt><dd id="voice-you"></dd></div>
+      <div><dt>Assistant</dt><dd id="voice-assistant"></dd></div>
+    </dl>
+    <p id="voice-status" class="source-detail" role="status" hidden></p>
+    <p id="voice-camera-sharing" class="source-detail" role="status" data-image-limit="<!-- image-limit -->" hidden>Camera sharing on</p>
+    <details class="panel-details">
+      <summary>Voice details</summary>
+      <button id="voice-monitor" class="secondary assistant-toggle" type="button" aria-pressed="false">Monitor audio</button>
+      <p id="voice-monitor-status" class="source-detail" role="status" hidden></p>
+      <dl class="source-detail" aria-live="polite">
+        <div hidden><dt>Model action</dt><dd id="voice-action"></dd></div>
+        <div hidden><dt>Execution feedback</dt><dd id="voice-execution"></dd></div>
+      </dl>
+    </details>
+  </div>
+</div>

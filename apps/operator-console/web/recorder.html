@@ -1,0 +1,25 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<section id="recorder" class="panel result" aria-labelledby="recorder-title">
+  <h2 id="recorder-title">Teaching recordings</h2>
+  <form id="recorder-form">
+    <label for="recording-id">Recording ID</label>
+    <input id="recording-id" type="text" autocomplete="off" inputmode="numeric" pattern="[0-9]+" maxlength="20">
+    <button id="recording-start" type="submit">Start recording</button>
+    <button id="recording-stop" type="submit" class="secondary">Seal recorded prefix</button>
+    <button id="recording-inspect" type="submit" class="secondary">Inspect recording</button>
+    <fieldset id="recording-teaching" hidden>
+      <legend>Teaching handback</legend>
+      <label for="recording-release-number">Original release number</label>
+      <input id="recording-release-number" type="text" autocomplete="off" inputmode="numeric" pattern="[0-9]+" maxlength="20">
+      <button id="recording-teaching-save" type="submit">Save teaching</button>
+      <button id="recording-playback-check" type="submit" class="secondary">Check Playback input</button>
+      <button id="recording-playback" type="submit" hidden>Play recording</button>
+    </fieldset>
+  </form>
+  <p id="recording-state" role="status"></p>
+  <pre id="recording-release-receipt" hidden></pre>
+  <pre id="recording-summary" hidden></pre>
+</section>

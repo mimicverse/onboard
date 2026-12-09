@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: Onboard
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_release_tag:
+        description: Onboard release tag supplying the four locked SDK archives
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check hardware-neutral disclosure hygiene
+        run: python3 -B ci/check_disclosure.py --repo .
+      - name: Lint shell scripts, web ES modules, and Python syntax
+        run: |
+          shellcheck apps/build/application.sh apps/tests/*.sh
+          find apps/operator-console/web apps/tests -type f \( -name '*.js' -o -name '*.mjs' \) -print0 \
+            | xargs -0 -n1 node --check
+          find build ci simulation tests apps/tests -type f -name '*.py' -print0 \
+            | xargs -0 python3 -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), p) for p in sys.argv[1:]]'
+      - name: Fetch the locked SDK archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.0' }}
+        run: |
+          sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
+          gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
+            --pattern 'onboard-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
+          printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
+      - name: Prepare Recorder verification Python environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3.12-venv
+          python3.12 -m venv "$RUNNER_TEMP/recorder-venv"
+          "$RUNNER_TEMP/recorder-venv/bin/pip" install --only-binary=:all: --require-hashes -r apps/tests/reader-requirements.txt
+          printf 'RECORDER_CHECK_PYTHON=%s\n' "$RUNNER_TEMP/recorder-venv/bin/python" >> "$GITHUB_ENV"
+      - name: Verify paired applications and SDK peer
+        env:
+          CARGO_ARCHIVES_FETCH: "1"
+        run: |
+          rustup show active-toolchain
+          apps/tests/check.sh
+          stage=$(mktemp -d)
+          trap 'rm -rf -- "$stage"' EXIT
+          bash -euo pipefail -c '
+            source apps/build/application.sh
+            select_application console
+            prepare_application "$1"
+            export CARGO_TARGET_DIR="$1/target"
+            application_cargo clippy --config "$1/cargo.toml" --locked --offline --all-targets -- -D warnings
+            application_cargo --config "$1/cargo.toml" test --locked --offline --all-targets
+          ' _ "$stage"
+          apps/tests/control-sdk-peer.sh "$RUNNER_TEMP/control-sdk-peer"
+      - name: Verify simulation launcher and release tooling tests
+        run: |
+          python3 -B -m unittest tests/test_simulation_launch.py tests/test_simulation_export.py tests/test_release_assets.py

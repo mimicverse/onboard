@@ -1,0 +1,19 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<div class="view-footer">
+  <p id="view-help">Drag to orbit · Scroll to zoom</p>
+  <div class="view-tools" role="group" aria-label="Model camera">
+    <button id="robot-zoom-out" type="button" class="secondary" aria-label="Zoom out" disabled>−</button>
+    <button id="robot-zoom-in" type="button" class="secondary" aria-label="Zoom in" disabled>+</button>
+    <button id="robot-turn" type="button" class="secondary" disabled>Rotate</button>
+    <button id="robot-follow" type="button" class="secondary" aria-pressed="true" title="Follow robot position" hidden>Follow</button>
+    <button id="robot-fit" type="button" class="secondary" aria-label="Reset model view" disabled>Reset view</button>
+  </div>
+</div>
+<details class="view-details" id="robot-pose-details" hidden>
+  <summary>Pose details</summary>
+  <p id="robot-base" hidden></p>
+  <p id="robot-sample"></p>
+</details>

@@ -1,0 +1,75 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<section id="control" class="panel" aria-labelledby="control-title">
+  <h2 id="control-title">Single motor control</h2>
+  <div class="control-access">
+    <label for="control-scope" hidden>Control mode<select id="control-scope" disabled></select></label>
+    <button id="control-connect" type="button" class="secondary" disabled>Open control session</button>
+  </div>
+  <!-- head-axes -->
+  <div id="joint-control" hidden>
+    <div id="jog-joint-selection">
+      <label for="jog-joint">Motor</label>
+      <select id="jog-joint" disabled><option value="">Loading motors…</option></select>
+    </div>
+    <dl class="motor-readings">
+      <div><dt>Measured position</dt><dd id="jog-measured">—</dd></div>
+      <div><dt>Configured range</dt><dd id="jog-range">—</dd></div>
+    </dl>
+    <label class="target-label" for="jog-position"><span id="jog-target-label">Target (rad)</span> <output id="jog-target" for="jog-position">—</output></label>
+    <input id="jog-position" type="range" step="any" disabled>
+  </div>
+  <fieldset id="gimbal-control" hidden>
+    <legend>Gimbal control</legend>
+    <button id="gimbal-acquire" type="button">Acquire gimbal</button>
+    <details class="panel-details" id="gimbal-settings" open>
+      <summary>Calibration and relative control</summary>
+      <p id="gimbal-resource"></p>
+      <button id="gimbal-calibrate" type="button" class="secondary" disabled>Calibrate</button>
+      <button id="gimbal-home" type="button" class="secondary" disabled>Home</button>
+      <label for="gimbal-yaw">Relative yaw (°)</label>
+      <input id="gimbal-yaw" type="number" step="any" required disabled>
+      <label for="gimbal-pitch">Relative pitch (°)</label>
+      <input id="gimbal-pitch" type="number" step="any" required disabled>
+      <button id="gimbal-relative" type="button" disabled>Apply relative angles</button>
+    </details>
+    <button id="gimbal-stop" type="button" class="secondary" disabled>Stop gimbal</button>
+  </fieldset>
+  <fieldset id="teaching-control" hidden>
+    <legend id="teaching-heading"></legend>
+    <button id="teaching-acquire" type="button">Acquire grant</button>
+    <button id="playback-enable" type="button" hidden disabled>Enable Playback</button>
+  </fieldset>
+  <p id="control-status" class="notice" role="status"></p>
+  <button id="release-current" type="button" class="secondary" hidden>Release control</button>
+  <details id="control-support" class="panel-details">
+    <summary>Authorization and receipts</summary>
+    <p id="control-mode-identity" hidden></p>
+    <form id="jog-query">
+      <label for="jog-operation">Control operation</label>
+      <select id="jog-operation">
+        <option value="acquire">Acquire</option>
+        <option value="position">Submit</option>
+        <option value="gimbal/acquire">Gimbal Acquire</option>
+        <option value="gimbal/home">Gimbal Home</option>
+        <option value="teaching/acquire">Teaching Acquire</option>
+        <option value="playback/acquire">Playback Acquire</option>
+        <option value="playback/submit">Playback Submit</option>
+      </select>
+      <label for="jog-number">Original operation number</label>
+      <input id="jog-number" type="text" autocomplete="off" inputmode="numeric" pattern="[0-9]+" maxlength="20" required>
+      <button type="submit" class="secondary">Look up control operation</button>
+    </form>
+    <form id="control-release">
+      <label for="control-number">Original release number</label>
+      <input id="control-number" type="text" autocomplete="off" inputmode="numeric" pattern="[0-9]+" maxlength="20" required>
+      <label for="control-grant">Grant ID</label>
+      <input id="control-grant" type="text" autocomplete="off" inputmode="numeric" pattern="[0-9]+" maxlength="20">
+      <button id="control-query" type="submit" class="secondary">Look up release</button>
+      <button id="control-send" type="submit" disabled>Release grant</button>
+    </form>
+    <pre id="control-outcome" hidden></pre>
+  </details>
+</section>

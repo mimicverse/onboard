@@ -1,0 +1,27 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<tr>
+  <th scope="row">Body pose</th>
+  <td>
+    <span id="body-motion-status" class="status" role="status" data-state="checking">Awaiting pose</span>
+    <p class="sensor-reading"><span>Position XYZ (m)</span> <strong id="body-motion-position">—</strong></p>
+    <p class="sensor-reading"><span>Orientation WXYZ</span> <strong id="body-motion-orientation">—</strong></p>
+    <p id="body-motion-source" class="source-detail">Robot pose feed</p>
+  </td>
+</tr>
+<tr>
+  <th scope="row">Angular velocity</th>
+  <td>
+    <p class="sensor-reading"><span>Body XYZ (rad/s)</span> <strong id="body-motion-angular-velocity">—</strong></p>
+    <p class="source-detail">Same frame as body pose</p>
+  </td>
+</tr>
+<tr>
+  <th scope="row">Projected gravity</th>
+  <td>
+    <p class="sensor-reading"><span>Body XYZ (unit vector)</span> <strong id="body-motion-gravity">—</strong></p>
+    <p class="source-detail">Same frame as body pose</p>
+  </td>
+</tr>

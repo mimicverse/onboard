@@ -1,0 +1,42 @@
+{
+  "pitch": {
+    "centering_stiffness_nm_per_rad": 0.25,
+    "home_rad": 0.0,
+    "kd_nm_s_per_rad": 0.005,
+    "kp_nm_per_rad": 2.5,
+    "max_speed_rad_s": 1.5,
+    "max_torque_nm": 0.18,
+    "passive_damping_nm_s_per_rad": 0.016,
+    "range_rad": [
+      -0.5235987755982988,
+      0.5235987755982988
+    ]
+  },
+  "roll": {
+    "centering_stiffness_nm_per_rad": 0.25,
+    "home_rad": 0.0,
+    "kd_nm_s_per_rad": 0.003,
+    "kp_nm_per_rad": 2.2,
+    "max_speed_rad_s": 1.5,
+    "max_torque_nm": 0.18,
+    "passive_damping_nm_s_per_rad": 0.013,
+    "range_rad": [
+      -0.5235987755982988,
+      0.3490658503988659
+    ]
+  },
+  "schema_version": 1,
+  "yaw": {
+    "centering_stiffness_nm_per_rad": 0.25,
+    "home_rad": 0.0,
+    "kd_nm_s_per_rad": 0.003,
+    "kp_nm_per_rad": 2.2,
+    "max_speed_rad_s": 1.5,
+    "max_torque_nm": 0.18,
+    "passive_damping_nm_s_per_rad": 0.013,
+    "range_rad": [
+      -0.5235987755982988,
+      0.5235987755982988
+    ]
+  }
+}

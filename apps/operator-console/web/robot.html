@@ -1,0 +1,15 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<section class="viewport" aria-labelledby="view-title">
+  <header class="viewport-header">
+    <h2 id="view-title">Robot 3D</h2>
+    <span id="robot-status" class="status" role="status">Loading model</span>
+  </header>
+  <div class="robot-stage">
+  <canvas id="robot-canvas" data-pose="<!-- robot-pose -->" width="900" height="560" tabindex="0" aria-describedby="view-help" aria-label="Robot model. Drag or use arrow keys to rotate. Use plus and minus to zoom." hidden></canvas>
+  <div class="world-scale" aria-hidden="true"><span>Grid · 0.10 m</span><span id="robot-height"></span><span id="robot-contacts" hidden></span></div>
+  </div>
+  <!-- viewport-tools -->
+</section>

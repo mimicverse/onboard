@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+/task-client/target/
+/operator-console/target/
+/recorder/target/
+/tests/sdk-consumer/target/

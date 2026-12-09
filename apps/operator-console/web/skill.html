@@ -1,0 +1,55 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<section class="panel" aria-labelledby="skill-title" id="skill-panel" data-simulation="<!-- skill-simulation -->">
+  <h2 id="skill-title">Skill</h2>
+  <label for="skill-select">Skill library</label>
+  <select id="skill-select" disabled></select>
+  <p id="skill-experimental-note" class="notice" role="status" hidden></p>
+  <div class="action-row skill-actions">
+    <button id="skill-start" type="button" title="Start the selected skill" disabled>Start</button>
+    <button id="walk-speed-zero" class="secondary" type="button" title="Set the current walk speed to zero" disabled>Stop</button>
+    <span id="simulation-reset-panel" data-binding="<!-- reset-binding -->"><button id="simulation-reset" class="secondary" type="button" title="Restore the selected skill’s initial pose" disabled>Reset</button></span>
+    <button id="skill-cancel" class="secondary" type="button" title="Cancel the current skill" disabled>Cancel</button>
+  </div>
+  <div role="status" aria-atomic="true">
+    <p id="simulation-reset-status" class="notice"></p>
+    <p id="skill-status" class="notice run-status" hidden></p>
+  </div>
+  <section id="walk-speed" class="walk-speed" tabindex="0" aria-labelledby="walk-speed-title"
+      aria-describedby="walk-speed-keys" hidden>
+    <h3 id="walk-speed-title">Walk speed</h3>
+    <p id="walk-speed-keys">↑ ↓ Forward · ← → Turn · X Stop</p>
+    <label for="walk-speed-forward">Forward (m/s)</label>
+    <input id="walk-speed-forward" type="range" step="any" disabled>
+    <output for="walk-speed-forward"></output>
+    <label for="walk-speed-lateral">Lateral (m/s)</label>
+    <input id="walk-speed-lateral" type="range" step="any" disabled>
+    <output for="walk-speed-lateral"></output>
+    <label for="walk-speed-yaw">Turn (rad/s)</label>
+    <input id="walk-speed-yaw" type="range" step="any" disabled>
+    <output for="walk-speed-yaw"></output>
+    <p id="walk-speed-adopted"></p>
+    <p id="walk-speed-status" role="status"></p>
+  </section>
+  <details class="panel-details">
+    <summary>Run details</summary>
+    <p id="skill-task-state" class="notice" hidden></p>
+    <p id="skill-task-reason" class="notice" hidden></p>
+    <p id="skill-stage" class="notice" hidden></p>
+    <p id="skill-handback" class="notice" hidden></p>
+    <p id="skill-diagnostic" class="notice" hidden></p>
+    <button id="skill-check-handback" class="secondary" type="button" hidden>Check device release</button>
+    <button id="skill-recover-release" class="secondary" type="button" hidden>Retry device release</button>
+    <form id="skill-text">
+      <label for="skill-command">Run a skill by name or ID</label>
+      <input id="skill-command" type="text" placeholder="Configured skill name or ID" autocomplete="off" required disabled>
+      <button id="skill-command-submit" class="secondary" type="submit" disabled>Run skill</button>
+    </form>
+    <button id="skill-recover" class="secondary" type="button" disabled>Check original request</button>
+    <ul id="skill-stage-history" aria-label="Original skill start receipts"></ul>
+    <button id="skill-retry" class="secondary" type="button" hidden>Retry original request</button>
+    <ul id="skill-previous-cancellations" aria-label="Previous simulation cancellations" hidden></ul>
+  </details>
+</section>

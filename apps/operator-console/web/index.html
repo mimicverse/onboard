@@ -1,0 +1,135 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="console-instance" content="<!-- console-instance -->">
+  <meta name="media-origin" content="<!-- media-origin -->">
+  <meta name="recorder-origin" content="<!-- recorder-origin -->">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Onboard Web Console</title>
+  <link rel="stylesheet" href="/console.css">
+  <script type="module" src="/js/main.js"></script>
+</head>
+<body data-task-configured="<!-- task-configured -->">
+  <header class="topbar">
+    <div class="frame brand">
+      <div class="brand-title">
+        <span class="wordmark">Onboard</span>
+        <h1>Web Console</h1>
+      </div>
+      <div class="connection-bar">
+        <span class="backend"><!-- backend --></span>
+        <strong id="target-address"></strong>
+        <span class="service-status">Skill service <strong id="connection" class="status" role="status" data-state="checking">Checking</strong></span>
+        <details id="target-picker">
+          <summary>Change target</summary>
+          <form id="target-form">
+            <fieldset class="target-options">
+              <legend>Target</legend>
+              <label {{robot-target-hidden}}><input type="radio" name="target" value="robot" {{robot-target-disabled}}> Real robot</label>
+              <label><input type="radio" name="target" value="simulation"> Local MuJoCo</label>
+            </fieldset>
+            <div id="target-robot" hidden>
+              <label for="target-input">Robot IP</label>
+              <input id="target-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-describedby="robot-target-help" disabled>
+              <p id="robot-target-help">Enter the IP for the robot’s HTTPS Console.</p>
+            </div>
+            <div id="target-simulation" hidden>
+              <label for="target-port">Local Console port</label>
+              <input id="target-port" type="number" inputmode="numeric" min="1" max="65535" step="1" aria-describedby="simulation-target-help" disabled>
+              <p id="simulation-target-help">Use the port printed by your local launcher. <a href="https://github.com/mimicverse/onboard/releases/latest" target="_blank" rel="noreferrer">Onboard releases</a></p>
+            </div>
+            <button id="target-switch" type="submit" disabled>Switch target</button>
+            <p id="target-message" role="status"></p>
+          </form>
+        </details>
+      </div>
+    </div>
+  </header>
+  <main class="frame">
+    <p id="console-reload" class="notice" role="alert" hidden>The Console restarted. Reload this tab and check any unfinished run before continuing.</p>
+    <!-- workspace-notice -->
+    <div class="operator-workspace">
+      <!-- viewport -->
+      <div class="operation-panels" data-configured="<!-- operations-configured -->">
+        <!-- simulation-reset -->
+        <!-- skill -->
+        <section id="motion-choices" class="panel" aria-labelledby="motion-choices-title" hidden>
+          <h2 id="motion-choices-title">Pending choices</h2>
+          <div></div>
+        </section>
+        <!-- control -->
+      </div>
+      <!-- assistant -->
+    </div>
+
+    <section class="device-section" aria-labelledby="sensors-title" data-configured="<!-- sensors-configured -->">
+      <h2 id="sensors-title">Devices and sensors</h2>
+      <table class="sensor-table" aria-labelledby="sensors-title">
+        <thead><tr><th scope="col">Observation</th><th scope="col">Reading and source</th></tr></thead>
+        <tbody><!-- body-motion --><!-- camera --><!-- tactile --></tbody>
+      </table>
+      <!-- observations -->
+    </section>
+
+    <details id="task-support" class="support">
+      <summary>Run history</summary>
+      <form id="lookup">
+        <div class="lookup-row">
+          <label id="task-field" for="task-id">Task ID
+            <input id="task-id" type="text" autocomplete="off" inputmode="numeric" pattern="[1-9][0-9]*" required>
+          </label>
+          <button id="find" type="submit">Look up</button>
+        </div>
+        <details id="original-lookup" class="panel-details">
+          <summary>Look up an original request</summary>
+          <label for="lookup-mode">Request type</label>
+          <select id="lookup-mode">
+            <option value="task">Task ID</option>
+            <option value="submission">Original submission ID</option>
+            <option value="amendment">Original amendment ID</option>
+          </select>
+          <div id="original-field" hidden>
+            <label for="original-id">Original request file</label>
+            <input id="original-id" type="file" accept=".pb,application/octet-stream" disabled>
+          </div>
+        </details>
+      </form>
+      <p id="lookup-error" class="notice" role="alert" hidden></p>
+      <section id="lookup-result" class="panel result" aria-labelledby="result-title" hidden>
+      <div class="panel-heading">
+        <h2 id="result-title">Lookup result</h2>
+        <span id="result-status" class="status" role="status" hidden></span>
+      </div>
+      <div id="result" hidden>
+        <p id="goal" class="goal"></p>
+        <dl>
+          <div><dt>Task ID</dt><dd id="result-id"></dd></div>
+          <div><dt>Revision</dt><dd id="revision"></dd></div>
+          <div><dt>State</dt><dd id="task-state"></dd></div>
+          <div id="execution-field"><dt>Execution IDs</dt><dd id="executions"></dd></div>
+        </dl>
+        <details id="task-diagnostic" class="panel-details" hidden>
+          <summary>Technical details</summary>
+          <p id="reason"></p>
+        </details>
+        <section id="pending-choices" class="history-choices" aria-labelledby="choices-title" hidden>
+          <h3 id="choices-title">Pending choices</h3>
+          <div id="choice-list"></div>
+        </section>
+        <button id="check-handback" class="secondary" type="button" disabled>Check device release</button>
+        <p id="handback-status" class="notice" role="status" hidden></p>
+        <ul id="handback-receipts" aria-label="Device handback receipts" hidden></ul>
+      </div>
+    </section>
+    </details>
+
+    <!-- recorder -->
+
+  </main>
+</body>
+</html>

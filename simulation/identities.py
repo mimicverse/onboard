@@ -1,0 +1,148 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Service UID/GID isolation, CPU affinity, ACLs, and socket directory management."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+from simulation.profiles import camera_provider_settings
+
+
+UNIX_SOCKET_PATH_LIMIT = 107
+MAX_SOCKET_RELATIVE_BYTES = len(b"/control/console-observation.sock")
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchIdentities:
+    identities: dict[str, dict]
+    single_user: bool
+    user_uid: int
+    control: dict | None
+    skill: dict | None
+    s2: dict | None
+    browser: dict | None
+    console: dict | None
+    relay: dict | None
+    camera: dict | None
+    control_uid: int
+    skill_uid: int
+    console_uid: int | None
+    remap_console_principal: tuple[int, int] | None
+
+
+def select_socket_root(run: Path, resources) -> Path:
+    if (
+        len(os.fsencode(run)) + MAX_SOCKET_RELATIVE_BYTES <= UNIX_SOCKET_PATH_LIMIT
+        and not any(character in str(run) for character in ",:\n\r")
+    ):
+        return run
+    return Path(resources.enter_context(TemporaryDirectory(dir="/tmp", prefix="ob-"))).resolve(strict=True)
+
+
+def cpu_placement(profile: dict, allowed: set[int]) -> tuple[str, set[int], set[int]] | None:
+    if "cpu_affinity" not in profile:
+        return None
+    placement = profile["cpu_affinity"]
+    if not isinstance(placement, dict) or set(placement) != {"control", "services"}:
+        raise ValueError("CPU affinity requires control and services CPU lists")
+
+    def mask(name):
+        cpus = placement[name]
+        if not isinstance(cpus, list) or not cpus or any(type(cpu) is not int for cpu in cpus):
+            raise ValueError(f"CPU affinity {name} must be a nonempty integer list")
+        selected = set(cpus)
+        if len(selected) != len(cpus) or not selected <= allowed:
+            raise ValueError(f"CPU affinity {name} must contain distinct CPUs allowed to the launcher")
+        return selected
+
+    control, services = mask("control"), mask("services")
+    if control & services:
+        raise ValueError("Control and services CPU affinity must be disjoint")
+    taskset = shutil.which("taskset")
+    if taskset is None:
+        raise ValueError("CPU affinity requires the Linux taskset utility")
+    return str(Path(taskset).resolve(strict=True)), control, services
+
+
+def simulation_identities(profile: dict, realtime: dict | None, *, launch_browser: bool) -> dict[str, dict]:
+    settings = profile.get("services")
+    camera = camera_provider_settings(profile)
+    s2 = profile.get("s2_host") is not None
+    if settings is None and realtime is None and camera is None and "operator_joint" not in profile and not s2:
+        return {}
+    required = {"control_uid", "console_uid", "service_gid"}
+    if s2:
+        required.update(("s2_uid", "skill_uid", "s2_bridge_gid"))
+    if launch_browser:
+        required.add("browser_uid")
+    if not isinstance(settings, dict) or not required <= settings.keys() <= required | {"browser_uid"}:
+        raise ValueError("The simulation requires configured service identities")
+    uids = {
+        "control": settings["control_uid"],
+        "console": settings["console_uid"],
+    }
+    if s2:
+        uids.update(s2=settings["s2_uid"], skill=settings["skill_uid"])
+    if realtime is not None:
+        uids["relay"] = realtime["relay_uid"]
+    if camera is not None:
+        uids["camera"] = camera["uid"]
+    if launch_browser or (s2 and "browser_uid" in settings):
+        uids["browser"] = settings["browser_uid"]
+    group = settings["service_gid"]
+    if (
+        any(type(value) is not int or not 0 < value < 2**32 - 1 for value in (*uids.values(), group))
+        or len(set(uids.values())) != len(uids)
+    ):
+        raise ValueError("The simulation requires distinct non-root service UIDs")
+    identities = {
+        name: {"user": uid, "group": group, "extra_groups": [], "umask": 0o007}
+        for name, uid in uids.items()
+    }
+    if s2:
+        bridge_group = settings["s2_bridge_gid"]
+        if type(bridge_group) is not int or not 0 < bridge_group < 2**32 - 1 or bridge_group == group:
+            raise ValueError("S2 requires a dedicated bridge group")
+        identities["s2"]["group"] = bridge_group
+        identities["skill"]["extra_groups"] = [bridge_group]
+    return identities
+
+
+def service_directory(path: Path, identity: dict | None, mode: int, *, exist_ok: bool = False) -> None:
+    try:
+        path.mkdir(mode=mode)
+    except FileExistsError:
+        if not exist_ok or path.is_symlink() or not path.is_dir():
+            raise
+        if identity and path.stat().st_uid != identity["user"]:
+            raise ValueError(f"Persistent service directory has an unexpected owner: {path}")
+    else:
+        if identity:
+            os.chown(path, identity["user"], identity["group"])
+        path.chmod(mode)
+
+
+def share(path: Path | str, group: int, mode: int) -> None:
+    os.chown(path, -1, group)
+    os.chmod(path, mode)
+
+
+def set_s2_acl(options: list[str], paths, **identity) -> None:
+    acl = shutil.which("setfacl", path=os.defpath)
+    if acl is None:
+        raise ValueError("S2 requires POSIX ACL support and setfacl")
+    result = subprocess.run(
+        [acl, *options, "--", *sorted(paths)],
+        capture_output=True,
+        env={"PATH": os.defpath},
+        **identity,
+    )
+    if result.returncode:
+        raise ValueError(
+            f"Cannot set the S2 service permissions: {result.stderr.decode(errors='replace').strip()}"
+        )

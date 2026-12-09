@@ -1,0 +1,37 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<div id="observations" class="observation-grid">
+  <section class="panel result" aria-labelledby="observations-title" data-body-configured="<!-- body-configured -->">
+    <div class="panel-heading">
+      <h3 id="observations-title">Joint feedback</h3>
+      <span id="observation-status" class="status" role="status" data-state="checking">Connecting</span>
+    </div>
+    <p id="observation-count" class="notice"></p>
+    <details>
+      <summary>Joint readings and source</summary>
+      <ul id="observation-joints"></ul>
+      <dl id="observation-details" hidden>
+        <div><dt>Run binding</dt><dd id="observation-binding"></dd></div>
+        <div><dt>Boot ID</dt><dd id="observation-boot"></dd></div>
+        <div><dt>Device generation</dt><dd id="observation-generation">—</dd></div>
+        <div><dt>Sample time (source ns)</dt><dd id="observation-time">—</dd></div>
+        <div id="observation-gap-field" hidden><dt>Last missing sequence interval</dt><dd id="observation-gap"></dd></div>
+      </dl>
+      <div id="observation-receipt-field" hidden>
+        <h3>Latest provider receipt</h3>
+        <pre id="observation-receipt"></pre>
+      </div>
+    </details>
+  </section>
+  <section id="observation-gimbal" class="panel result" data-configured="<!-- gimbal-configured -->" aria-labelledby="gimbal-feedback-title" hidden>
+    <div class="panel-heading">
+      <h3 id="gimbal-feedback-title">Gimbal feedback</h3>
+      <span id="gimbal-feed-status" class="status" role="status">Connecting</span>
+    </div>
+    <p id="observation-gimbal-state"></p>
+    <p id="observation-gimbal-pose"></p>
+    <p id="observation-gimbal-source" class="source-detail"></p>
+  </section>
+</div>

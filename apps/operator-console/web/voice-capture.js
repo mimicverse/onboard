@@ -1,0 +1,36 @@
+/*
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+*/
+
+class VoiceCapture extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.bytes = new ArrayBuffer(3200);
+    this.view = new DataView(this.bytes);
+    this.offset = 0;
+    this.active = false;
+    this.port.onmessage = ({ data }) => {
+      this.active = data === true;
+      this.offset = 0;
+    };
+  }
+
+  process(inputs) {
+    if (!this.active) return true;
+    for (const value of inputs[0]?.[0] ?? []) {
+      const sample = Math.max(-1, Math.min(1, value));
+      this.view.setInt16(this.offset, sample < 0 ? sample * 32768 : sample * 32767, true);
+      this.offset += 2;
+      if (this.offset === this.bytes.byteLength) {
+        this.port.postMessage(this.bytes, [this.bytes]);
+        this.bytes = new ArrayBuffer(3200);
+        this.view = new DataView(this.bytes);
+        this.offset = 0;
+      }
+    }
+    return true;
+  }
+}
+
+registerProcessor("onboard-voice-capture", VoiceCapture);
