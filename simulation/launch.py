@@ -462,7 +462,7 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
         raise ValueError("The Simulation Profile requires absolute executable paths")
 
     allowed_cpus = os.sched_getaffinity(0)
-    placement = cpu_placement(profile, allowed_cpus)
+    placement = cpu_placement(profile, allowed_cpus, allow_default=True)
     base = Path(profile["runtime_directory"])
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     base = base.resolve(strict=True)

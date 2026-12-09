@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from simulation.profiles import camera_provider_settings
@@ -44,10 +45,59 @@ def select_socket_root(run: Path, resources) -> Path:
     return Path(resources.enter_context(TemporaryDirectory(dir="/tmp", prefix="ob-"))).resolve(strict=True)
 
 
-def cpu_placement(profile: dict, allowed: set[int]) -> tuple[str, set[int], set[int]] | None:
+def _probe_default_affinity(
+    taskset: str,
+    control: set[int],
+    services: set[int],
+    allowed: set[int],
+) -> bool:
+    try:
+        os.sched_setaffinity(0, services)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.sched_setaffinity(0, allowed)
+        except OSError:
+            pass
+    try:
+        probe = subprocess.run(
+            [taskset, "--cpu-list", ",".join(map(str, sorted(control))), sys.executable, "-I", "-B", "-c", ""],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def cpu_placement(
+    profile: dict,
+    allowed: set[int],
+    *,
+    allow_default: bool = False,
+) -> tuple[str, set[int], set[int]] | None:
     if "cpu_affinity" not in profile:
-        return None
+        if not allow_default or len(allowed) < 2:
+            return None
+        taskset = shutil.which("taskset", path=os.defpath)
+        if taskset is None:
+            return None
+        resolved = str(Path(taskset).resolve(strict=True))
+        ordered = sorted(allowed)
+        control_count = 2 if len(ordered) >= 4 else 1
+        control = set(ordered[-control_count:])
+        services = set(ordered[:-control_count])
+        if not _probe_default_affinity(resolved, control, services, allowed):
+            print("Default CPU affinity isolation unavailable; continuing without CPU pinning.", file=sys.stderr)
+            return None
+        return resolved, control, services
     placement = profile["cpu_affinity"]
+    if placement is None:
+        return None
     if not isinstance(placement, dict) or set(placement) != {"control", "services"}:
         raise ValueError("CPU affinity requires control and services CPU lists")
 
@@ -63,7 +113,7 @@ def cpu_placement(profile: dict, allowed: set[int]) -> tuple[str, set[int], set[
     control, services = mask("control"), mask("services")
     if control & services:
         raise ValueError("Control and services CPU affinity must be disjoint")
-    taskset = shutil.which("taskset")
+    taskset = shutil.which("taskset", path=os.defpath)
     if taskset is None:
         raise ValueError("CPU affinity requires the Linux taskset utility")
     return str(Path(taskset).resolve(strict=True)), control, services

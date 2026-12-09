@@ -20,6 +20,25 @@ function startDeniedMessage(feedback) {
     : "Robot Control denied the skill's start. See Run details.";
 }
 
+function sentence(text) {
+  if (typeof text !== "string") return "";
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  const capitalized = trimmed[0].toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
+}
+
+export function switchFailureMessage(task, original, deviceFeedback, handbackState = "") {
+  if (task?.state !== "Interrupted" || !original?.fromExecution || original.action !== "submit") {
+    return "";
+  }
+  const denied = sentence(deviceFeedback?.preparation_denied);
+  if (denied) return denied;
+  if (deviceFeedback?.grant) return "";
+  if (deviceFeedback || handbackState === "settled") return sentence(task.reason);
+  return "";
+}
+
 export function createSkillRenderer(store, callbacks) {
   const {
     select,
@@ -199,10 +218,12 @@ export function createSkillRenderer(store, callbacks) {
         ? "Cancellation is unconfirmed. Retry device release in Run details."
         : "Cancellation is unconfirmed. Check the original request in Run details."
       : "";
-    let switchFailure;
-    if (task.state === "Interrupted" && original?.fromExecution && original.action === "submit") {
-      switchFailure = deviceFeedback?.preparation_denied ?? task.reason;
-    }
+    const switchFailure = switchFailureMessage(
+      task,
+      original,
+      deviceFeedback,
+      handback.dataset.state,
+    );
     return [
       result,
       switchFailure,

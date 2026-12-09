@@ -34,10 +34,11 @@ elif [[ ${CI:-} == true ]]; then
     exit 1
 fi
 
-# JavaScript / ES module syntax across web console and browser tests.
+# JavaScript / ES module syntax and unit tests across web console and browser tests.
 while IFS= read -r -d '' script; do
     node --check "$script"
 done < <(find apps/operator-console/web apps/tests -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | sort -z)
+node --test apps/tests/skill-renderer.test.mjs
 
 # Python AST syntax across all modules and tests.
 find build ci simulation tests apps/tests -type f -name '*.py' -print0 \

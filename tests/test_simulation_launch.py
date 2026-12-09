@@ -852,6 +852,39 @@ class DesktopExperienceTests(unittest.TestCase):
         self.assertTrue(skill["bounded_simulation"])
         self.assertEqual(check.call_args.args[0], ["/opt/bin/skill", "check-motion-evidence", "--target", "linux-x86_64"])
 
+    def test_default_cpu_placement_isolates_control_on_multicore_hosts(self):
+        from simulation import identities
+
+        with (
+            patch.object(identities.shutil, "which", return_value="/usr/bin/taskset") as which,
+            patch.object(Path, "resolve", return_value=Path("/usr/bin/taskset")),
+            patch.object(identities, "_probe_default_affinity", return_value=True) as probe,
+        ):
+            self.assertIsNone(identities.cpu_placement({}, set(range(16)), allow_default=False))
+            self.assertIsNone(identities.cpu_placement({}, {0}, allow_default=True))
+            self.assertIsNone(
+                identities.cpu_placement({"cpu_affinity": None}, set(range(16)), allow_default=True)
+            )
+            self.assertEqual(
+                identities.cpu_placement({}, {0, 1}, allow_default=True),
+                ("/usr/bin/taskset", {1}, {0}),
+            )
+            self.assertEqual(
+                identities.cpu_placement({}, set(range(16)), allow_default=True),
+                ("/usr/bin/taskset", {14, 15}, set(range(14))),
+            )
+            self.assertEqual(
+                identities.cpu_placement(
+                    {"cpu_affinity": {"control": [2], "services": [0, 1]}},
+                    set(range(4)),
+                    allow_default=True,
+                ),
+                ("/usr/bin/taskset", {2}, {0, 1}),
+            )
+            self.assertTrue(all(call.kwargs.get("path") == os.defpath for call in which.call_args_list))
+            probe.return_value = False
+            self.assertIsNone(identities.cpu_placement({}, set(range(4)), allow_default=True))
+
     def test_cli_port_override_applies_in_memory_and_validates_range(self):
         loaded = {"console": {"port": 54875}}
         with (
