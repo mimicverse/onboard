@@ -463,6 +463,12 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
 
     allowed_cpus = os.sched_getaffinity(0)
     placement = cpu_placement(profile, allowed_cpus, allow_default=True)
+    if placement is not None:
+        print(
+            f"CPU affinity: control={','.join(map(str, sorted(placement[1])))} "
+            f"services={','.join(map(str, sorted(placement[2])))}",
+            flush=True,
+        )
     base = Path(profile["runtime_directory"])
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     base = base.resolve(strict=True)
@@ -898,6 +904,11 @@ def main(argv=None) -> None:
         help="Override the loopback Console HTTP port (1-65535)",
     )
     parser.add_argument(
+        "--no-cpu-isolation",
+        action="store_true",
+        help="Disable automatic and profile-configured CPU affinity pinning for this launch",
+    )
+    parser.add_argument(
         "--capture-readbacks",
         type=Path,
         metavar="DIR",
@@ -929,6 +940,8 @@ def main(argv=None) -> None:
             raise ValueError("--port cannot be combined with --list-poses or --prepare-motion-request")
         if not 1 <= args.port <= 65535:
             raise ValueError("Console port must be between 1 and 65535")
+    if args.no_cpu_isolation and (args.list_poses or args.prepare_motion_request):
+        raise ValueError("--no-cpu-isolation cannot be combined with --list-poses or --prepare-motion-request")
     base_profile = default_profile if args.profile is None else args.profile
     if args.list_poses:
         if args.pose is not None:
@@ -953,6 +966,8 @@ def main(argv=None) -> None:
         profile = load_profile(profile_path, require_checksum=bundled_request)
         if args.port is not None:
             profile["console"]["port"] = args.port
+        if args.no_cpu_isolation:
+            profile["cpu_affinity"] = None
         launch(profile, voice_config=args.voice_config)
 
 

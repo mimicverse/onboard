@@ -345,8 +345,8 @@ class ReleaseAssetsTest(unittest.TestCase):
         sdk_names = (
             'onboard-hardware-sdk-0.12.2.crate',
             'onboard-robot-control-sdk-0.2.0.crate',
-            'onboard-skill-execution-sdk-0.1.0.crate',
-            'onboard-task-api-0.1.0.crate',
+            'onboard-skill-execution-sdk-0.1.1.crate',
+            'onboard-task-api-0.1.1.crate',
         )
         assets = {}
         digests = {}
@@ -461,23 +461,59 @@ class ReleaseAssetsTest(unittest.TestCase):
                 release_inputs, sdk_dir=sdk_dir, fetch_runs=all_green, fetch_run_sdks=extra_ci_sdk,
             )
 
-        # Publish entrypoint keeps release in draft on both green-then-red and SDK mismatch.
+        # Publish entrypoint downloads and verifies the actual draft assets and SHA256SUMS before promoting.
+        def write_valid_draft(_tag: str, dest: Path) -> None:
+            sums = []
+            for item in sorted(sdk_dir.iterdir()):
+                data = item.read_bytes()
+                (dest / item.name).write_bytes(data)
+                sums.append(f'{release.digest(data)}  {item.name}')
+            inputs_bytes = json.dumps(release_inputs).encode('utf-8')
+            (dest / 'release-inputs.json').write_bytes(inputs_bytes)
+            sums.append(f'{release.digest(inputs_bytes)}  release-inputs.json')
+            (dest / 'SHA256SUMS').write_text('\n'.join(sorted(sums)) + '\n', encoding='utf-8')
+
+        def write_tampered_draft(_tag: str, dest: Path) -> None:
+            write_valid_draft(_tag, dest)
+            (dest / 'onboard-v0.4.1-linux-x86_64.tar.gz').write_bytes(b'tampered-tarball')
+
+        def write_missing_sums_draft(_tag: str, dest: Path) -> None:
+            write_valid_draft(_tag, dest)
+            (dest / 'SHA256SUMS').unlink()
+
         promoted: list[str] = []
+        with self.assertRaisesRegex(ValueError, 'Archive size mismatch'):
+            verify_release_ci.publish_draft_release(
+                release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+                fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+                download_draft=write_tampered_draft, promote=promoted.append,
+            )
+        self.assertEqual(promoted, [])
+        with self.assertRaisesRegex(ValueError, 'missing SHA256SUMS'):
+            verify_release_ci.publish_draft_release(
+                release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+                fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+                download_draft=write_missing_sums_draft, promote=promoted.append,
+            )
+        self.assertEqual(promoted, [])
         with self.assertRaisesRegex(ValueError, 'Latest GitHub Actions run did not pass'):
             verify_release_ci.publish_draft_release(
                 release_inputs, tag='v0.4.1', release_dir=sdk_dir,
-                fetch_runs=green_then_red, fetch_run_sdks=matching_sdks, promote=promoted.append,
+                fetch_runs=green_then_red, fetch_run_sdks=matching_sdks,
+                download_draft=write_valid_draft, promote=promoted.append,
             )
         self.assertEqual(promoted, [])
         with self.assertRaisesRegex(ValueError, 'consumed mismatched SDK'):
             verify_release_ci.publish_draft_release(
                 release_inputs, tag='v0.4.1', release_dir=sdk_dir,
-                fetch_runs=all_green, fetch_run_sdks=wrong_ci_sdk, promote=promoted.append,
+                fetch_runs=all_green, fetch_run_sdks=wrong_ci_sdk,
+                download_draft=write_valid_draft, promote=promoted.append,
             )
         self.assertEqual(promoted, [])
         verify_release_ci.publish_draft_release(
             release_inputs, tag='v0.4.1', release_dir=sdk_dir,
-            fetch_runs=all_green, fetch_run_sdks=matching_sdks, promote=promoted.append,
+            fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+            download_draft=write_valid_draft, promote=promoted.append,
         )
         self.assertEqual(promoted, ['v0.4.1'])
 

@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import zipfile
 
 if not __package__:
@@ -273,6 +274,52 @@ def verify_release_gate(
     return verified
 
 
+def _verify_draft_sha256sums(draft_dir: Path, expected: dict[str, str], release_inputs: dict) -> None:
+    sums_path = draft_dir / "SHA256SUMS"
+    if not sums_path.is_file():
+        raise ValueError("Draft release is missing SHA256SUMS")
+    recorded = parse_sha256sums(sums_path.read_text(encoding="utf-8"), strict=True)
+    full_expected = dict(expected)
+    draft_inputs_path = draft_dir / "release-inputs.json"
+    if draft_inputs_path.is_file():
+        if json_object(draft_inputs_path.read_bytes()) != release_inputs:
+            raise ValueError("Draft release release-inputs.json does not match local --inputs")
+        full_expected["release-inputs.json"] = sha256_file(draft_inputs_path)
+    if recorded != full_expected:
+        missing = sorted(set(full_expected) - set(recorded))
+        extra = sorted(set(recorded) - set(full_expected))
+        mismatched = sorted(
+            name for name in set(full_expected) & set(recorded) if recorded[name] != full_expected[name]
+        )
+        raise ValueError(
+            "Draft release SHA256SUMS does not match release-inputs.json: "
+            f"missing={missing}, extra={extra}, mismatched={mismatched}"
+        )
+    actual_files = {entry.name for entry in draft_dir.iterdir()}
+    expected_files = set(full_expected) | {"SHA256SUMS"}
+    if actual_files != expected_files:
+        raise ValueError(
+            "Draft release asset set differs from verified manifest: "
+            f"missing={sorted(expected_files - actual_files)}, extra={sorted(actual_files - expected_files)}"
+        )
+
+
+def download_github_draft_release(tag: str, dest: Path, *, gh_bin: str = "gh") -> None:
+    subprocess.run(
+        [gh_bin, "release", "download", tag, "--repo", RELEASE_REPOSITORY, "--dir", str(dest)],
+        check=True,
+        timeout=GH_TIMEOUT_SECONDS,
+    )
+
+
+def promote_github_draft_release(tag: str, *, gh_bin: str = "gh") -> None:
+    subprocess.run(
+        [gh_bin, "release", "edit", tag, "--repo", RELEASE_REPOSITORY, "--draft=false"],
+        check=True,
+        timeout=GH_TIMEOUT_SECONDS,
+    )
+
+
 def publish_draft_release(
     release_inputs: dict,
     *,
@@ -280,37 +327,43 @@ def publish_draft_release(
     release_dir: Path,
     fetch_runs: Callable[[str, str, str], list[dict]] = fetch_github_workflow_runs,
     fetch_run_sdks: Callable[[str, int], dict[str, str]] = fetch_github_run_sdks,
-    promote: Callable[[str], None] | None = None,
+    download_draft: Callable[[str, Path], None] = download_github_draft_release,
+    promote: Callable[[str], None] = promote_github_draft_release,
 ) -> list[dict]:
-    """Promote a draft GitHub Release only after strict protected-main CI and asset verification."""
+    """Promote a draft GitHub Release only after downloading and verifying its uploaded assets and CI."""
     publication = release_inputs.get("publication")
     if not isinstance(publication, dict) or publication.get("tag") != tag:
         raise ValueError(f"release-inputs.json publication.tag does not match requested tag {tag!r}")
     runtime = publication.get("runtime")
     if not isinstance(runtime, dict) or not isinstance(runtime.get("name"), str):
         raise ValueError("release-inputs.json publication.runtime is missing")
-    _verify_file_entry(release_dir, runtime["name"], runtime)
     assets = release_inputs.get("assets")
     if not isinstance(assets, dict):
         raise ValueError("release-inputs.json must contain an 'assets' object")
-    for filename, entry in sorted(assets.items()):
-        _verify_file_entry(release_dir, filename, entry)
 
-    verified = verify_release_gate(
-        release_inputs,
-        sdk_dir=release_dir,
-        allow_candidate=False,
-        fetch_runs=fetch_runs,
-        fetch_run_sdks=fetch_run_sdks,
-    )
-    if promote is None:
-        subprocess.run(
-            ["gh", "release", "edit", tag, "--repo", RELEASE_REPOSITORY, "--draft=false"],
-            check=True,
-            timeout=GH_TIMEOUT_SECONDS,
+    # Verify the local staging directory first, then download and verify the actual draft release.
+    expected_digests: dict[str, str] = {
+        runtime["name"]: _verify_file_entry(release_dir, runtime["name"], runtime)
+    }
+    for filename, entry in sorted(assets.items()):
+        expected_digests[filename] = _verify_file_entry(release_dir, filename, entry)
+
+    with TemporaryDirectory(prefix="onboard-draft-verify-") as tmp:
+        draft_dir = Path(tmp)
+        download_draft(tag, draft_dir)
+        _verify_file_entry(draft_dir, runtime["name"], runtime)
+        for filename, entry in sorted(assets.items()):
+            _verify_file_entry(draft_dir, filename, entry)
+        _verify_draft_sha256sums(draft_dir, expected_digests, release_inputs)
+
+        verified = verify_release_gate(
+            release_inputs,
+            sdk_dir=draft_dir,
+            allow_candidate=False,
+            fetch_runs=fetch_runs,
+            fetch_run_sdks=fetch_run_sdks,
         )
-    else:
-        promote(tag)
+    promote(tag)
     return verified
 
 
@@ -336,20 +389,14 @@ def main(argv: list[str] | None = None) -> int:
         fetch_runs = partial(fetch_github_workflow_runs, gh_bin=args.gh_bin)
         fetch_sdks = partial(fetch_github_run_sdks, gh_bin=args.gh_bin)
         if args.publish_draft:
-            def promote_draft(tag: str) -> None:
-                subprocess.run(
-                    [args.gh_bin, "release", "edit", tag, "--repo", RELEASE_REPOSITORY, "--draft=false"],
-                    check=True,
-                    timeout=GH_TIMEOUT_SECONDS,
-                )
-
             results = publish_draft_release(
                 release_inputs,
                 tag=args.publish_draft,
                 release_dir=args.sdk_dir,
                 fetch_runs=fetch_runs,
                 fetch_run_sdks=fetch_sdks,
-                promote=promote_draft,
+                download_draft=partial(download_github_draft_release, gh_bin=args.gh_bin),
+                promote=partial(promote_github_draft_release, gh_bin=args.gh_bin),
             )
         else:
             results = verify_release_gate(

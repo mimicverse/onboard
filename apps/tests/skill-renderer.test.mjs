@@ -14,7 +14,7 @@ globalThis.document = {
   hasFocus: () => true,
 };
 
-const { switchFailureMessage } = await import(
+const { switchFailureMessage, formatRunSummary, composeStatusSummary } = await import(
   "../operator-console/web/js/skill/renderer.js"
 );
 
@@ -106,5 +106,63 @@ test("handles non-string reasons safely and ignores non-switch runs", () => {
   assert.equal(
     switchFailureMessage({ state: "Succeeded", reason: "unused" }, switchedSubmit, undefined, "settled"),
     "",
+  );
+});
+
+test("reports task reason when handback is confirmed with no acquired grant", () => {
+  assert.equal(
+    switchFailureMessage(
+      { state: "Interrupted", reason: "handoff pre-check rejected" },
+      switchedSubmit,
+      { grant: null, preparation_denied: null },
+      "confirmed",
+    ),
+    "Handoff pre-check rejected.",
+  );
+});
+
+test("composes full run summary with switch failure, device release, and initial pose", () => {
+  assert.equal(
+    formatRunSummary({
+      result: "Run interrupted.",
+      switchFailure: "Handoff pre-check rejected.",
+      release: "Device released.",
+      returnedToInitialPose: true,
+      initialPoseMessage: "Returned to the starting posture.",
+      request: "",
+    }),
+    "Run interrupted. Handoff pre-check rejected. Device released. Returned to the starting posture.",
+  );
+});
+
+test("deduplicates matching reason when both fromExecution and switchFailure are present", () => {
+  const baseSummary = formatRunSummary({
+    result: "Run interrupted.",
+    switchFailure: switchFailureMessage(
+      { state: "Interrupted", reason: "entry limits exceeded" },
+      switchedSubmit,
+      { grant: null, preparation_denied: null },
+      "confirmed",
+    ),
+    release: "Device released.",
+    returnedToInitialPose: false,
+  });
+  assert.equal(
+    composeStatusSummary(
+      baseSummary,
+      { skill: "quadrupedal_walk", taskId: "22", reason: "entry limits exceeded" },
+      "21",
+      (id) => (id === "quadrupedal_walk" ? "Quadrupedal Walk" : id),
+    ),
+    "Quadrupedal Walk (Task 22) could not start (entry limits exceeded). Task 21 · Run interrupted. Device released.",
+  );
+  assert.equal(
+    composeStatusSummary(
+      baseSummary,
+      { skill: "quadrupedal_walk", taskId: "22", reason: "different switch reason" },
+      "21",
+      (id) => (id === "quadrupedal_walk" ? "Quadrupedal Walk" : id),
+    ),
+    "Quadrupedal Walk (Task 22) could not start (different switch reason). Task 21 · Run interrupted. Entry limits exceeded. Device released.",
   );
 });

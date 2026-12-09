@@ -852,51 +852,102 @@ class DesktopExperienceTests(unittest.TestCase):
         self.assertTrue(skill["bounded_simulation"])
         self.assertEqual(check.call_args.args[0], ["/opt/bin/skill", "check-motion-evidence", "--target", "linux-x86_64"])
 
-    def test_default_cpu_placement_isolates_control_on_multicore_hosts(self):
+    def test_default_cpu_placement_prefers_performance_cores_and_avoids_smt_siblings(self):
         from simulation import identities
 
+        def homogeneous_topology(allowed):
+            return [{cpu} for cpu in sorted(allowed)], {cpu: (0, 0) for cpu in allowed}
+
+        def hybrid_topology(allowed):
+            # Mirror hybrid P-core / E-core host: cpus 0-3 fast P-cores (cap 1024/1004, 4.7 GHz),
+            # cpus 4-15 slower E/LPE-cores.
+            groups = [{cpu} for cpu in sorted(allowed)]
+            perf = {
+                cpu: (1024 if cpu == 3 else 1004, 4_700_000) if cpu < 4 else (637, 3_300_000)
+                for cpu in allowed
+            }
+            return groups, perf
+
+        def smt_topology(allowed):
+            # 2 physical cores with SMT siblings: {0, 2} and {1, 3}.
+            groups = [g for g in ({0, 2} & allowed, {1, 3} & allowed) if g]
+            perf = {cpu: (1024, 4_500_000) for cpu in allowed}
+            return groups, perf
+
         with (
-            patch.object(identities.shutil, "which", return_value="/usr/bin/taskset") as which,
+            patch.object(identities, "_find_taskset", return_value="/usr/bin/taskset"),
             patch.object(Path, "resolve", return_value=Path("/usr/bin/taskset")),
             patch.object(identities, "_probe_default_affinity", return_value=True) as probe,
         ):
-            self.assertIsNone(identities.cpu_placement({}, set(range(16)), allow_default=False))
-            self.assertIsNone(identities.cpu_placement({}, {0}, allow_default=True))
-            self.assertIsNone(
-                identities.cpu_placement({"cpu_affinity": None}, set(range(16)), allow_default=True)
-            )
-            self.assertEqual(
-                identities.cpu_placement({}, {0, 1}, allow_default=True),
-                ("/usr/bin/taskset", {1}, {0}),
-            )
-            self.assertEqual(
-                identities.cpu_placement({}, set(range(16)), allow_default=True),
-                ("/usr/bin/taskset", {14, 15}, set(range(14))),
-            )
-            self.assertEqual(
-                identities.cpu_placement(
-                    {"cpu_affinity": {"control": [2], "services": [0, 1]}},
-                    set(range(4)),
-                    allow_default=True,
-                ),
-                ("/usr/bin/taskset", {2}, {0, 1}),
-            )
-            self.assertTrue(all(call.kwargs.get("path") == os.defpath for call in which.call_args_list))
+            with patch.object(identities, "_read_cpu_topology", side_effect=homogeneous_topology):
+                self.assertIsNone(identities.cpu_placement({}, set(range(16)), allow_default=False))
+                self.assertIsNone(identities.cpu_placement({}, {0}, allow_default=True))
+                self.assertIsNone(
+                    identities.cpu_placement({"cpu_affinity": None}, set(range(16)), allow_default=True)
+                )
+                self.assertEqual(
+                    identities.cpu_placement({}, {0, 1}, allow_default=True),
+                    ("/usr/bin/taskset", {0}, {1}),
+                )
+                self.assertEqual(
+                    identities.cpu_placement(
+                        {"cpu_affinity": {"control": [2], "services": [0, 1]}},
+                        set(range(4)),
+                        allow_default=True,
+                    ),
+                    ("/usr/bin/taskset", {2}, {0, 1}),
+                )
+            with patch.object(identities, "_read_cpu_topology", side_effect=hybrid_topology):
+                # Must select highest-capacity/frequency P-cores {3, 0}, never low-power E-cores {14, 15}.
+                self.assertEqual(
+                    identities.cpu_placement({}, set(range(16)), allow_default=True),
+                    ("/usr/bin/taskset", {0, 3}, set(range(16)) - {0, 3}),
+                )
+            with patch.object(identities, "_read_cpu_topology", side_effect=smt_topology):
+                # Control and services must never share SMT siblings on the same physical core.
+                self.assertEqual(
+                    identities.cpu_placement({}, {0, 1, 2, 3}, allow_default=True),
+                    ("/usr/bin/taskset", {0, 2}, {1, 3}),
+                )
+                # Single physical core with two SMT threads must fall back to unpinned.
+                self.assertIsNone(identities.cpu_placement({}, {0, 2}, allow_default=True))
             probe.return_value = False
-            self.assertIsNone(identities.cpu_placement({}, set(range(4)), allow_default=True))
+            with patch.object(identities, "_read_cpu_topology", side_effect=homogeneous_topology):
+                self.assertIsNone(identities.cpu_placement({}, set(range(4)), allow_default=True))
 
-    def test_cli_port_override_applies_in_memory_and_validates_range(self):
+    def test_probe_default_affinity_restores_original_saved_mask(self):
+        from types import SimpleNamespace
+        from simulation import identities
+
+        saved_mask = {0, 1, 2}
+        calls: list[set[int]] = []
+
+        def fake_setaffinity(_pid, mask):
+            calls.append(set(mask))
+
+        with (
+            patch.object(identities.os, "sched_getaffinity", return_value=saved_mask),
+            patch.object(identities.os, "sched_setaffinity", side_effect=fake_setaffinity),
+            patch.object(identities.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+        ):
+            self.assertTrue(identities._probe_default_affinity("/usr/bin/taskset", {3}, {0, 1}))
+        self.assertEqual(calls, [{0, 1}, saved_mask])
+
+    def test_cli_port_and_no_cpu_isolation_overrides(self):
         loaded = {"console": {"port": 54875}}
         with (
             patch.object(launch, "load_profile", return_value=loaded),
             patch.object(launch, "launch") as run_launch,
         ):
-            launch.main(["--port", "54899"])
+            launch.main(["--port", "54899", "--no-cpu-isolation"])
         self.assertEqual(run_launch.call_args.args[0]["console"]["port"], 54899)
+        self.assertIsNone(run_launch.call_args.args[0]["cpu_affinity"])
         with self.assertRaisesRegex(ValueError, "between 1 and 65535"):
             launch.main(["--port", "0"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--list-poses", "--port", "54899"])
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            launch.main(["--prepare-motion-request", "--no-cpu-isolation"])
 
 
 if __name__ == "__main__":

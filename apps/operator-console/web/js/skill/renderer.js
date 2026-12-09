@@ -39,6 +39,35 @@ export function switchFailureMessage(task, original, deviceFeedback, handbackSta
   return "";
 }
 
+export function formatRunSummary({
+  result = "",
+  switchFailure = "",
+  release = "",
+  returnedToInitialPose = false,
+  initialPoseMessage = initialPoseConfirmed,
+  request = "",
+}) {
+  return [result, switchFailure, release, returnedToInitialPose && initialPoseMessage, request]
+    .filter(Boolean)
+    .join(" ");
+}
+
+export function composeStatusSummary(summary, switchFailure, priorTaskId, skillName) {
+  if (!switchFailure) return summary;
+  const { skill, taskId, reason } = switchFailure;
+  const target = taskId == null ? skillName(skill) : `${skillName(skill)} (Task ${taskId})`;
+  const normalizedReason = sentence(reason);
+  let deduped = summary;
+  if (normalizedReason && deduped.includes(normalizedReason)) {
+    deduped = deduped
+      .replace(normalizedReason, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+  const prior = deduped ? ` Task ${priorTaskId} · ${deduped}` : "";
+  return `${target} could not start${reason ? ` (${reason})` : ""}.${prior}`;
+}
+
 export function createSkillRenderer(store, callbacks) {
   const {
     select,
@@ -224,15 +253,14 @@ export function createSkillRenderer(store, callbacks) {
       deviceFeedback,
       handback.dataset.state,
     );
-    return [
+    return formatRunSummary({
       result,
       switchFailure,
       release,
-      handback.dataset.returnedToInitialPose === "true" && initialPoseConfirmed,
+      returnedToInitialPose: handback.dataset.returnedToInitialPose === "true",
+      initialPoseMessage: initialPoseConfirmed,
       request,
-    ]
-      .filter(Boolean)
-      .join(" ");
+    });
   }
 
   function updateUI() {
@@ -366,11 +394,12 @@ export function createSkillRenderer(store, callbacks) {
       !busy &&
       !withdrawing
     ) {
-      const { skill, taskId, reason } = original.switchFailure;
-      const target =
-        taskId == null ? store.skillName(skill) : `${store.skillName(skill)} (Task ${taskId})`;
-      const prior = summary ? ` Task ${task.task_id} · ${summary}` : "";
-      summary = `${target} could not start${reason ? ` (${reason})` : ""}.${prior}`;
+      summary = composeStatusSummary(
+        summary,
+        original.switchFailure,
+        task.task_id,
+        (skill) => store.skillName(skill),
+      );
     }
     if (status.textContent !== summary) status.textContent = summary;
     status.hidden = !summary;

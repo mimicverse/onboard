@@ -738,7 +738,7 @@ fn render_page(ctx: &PageContext<'_>) -> String {
         )
         .replace(
             "<!-- operations-configured -->",
-            bool_attr(ctx.task.motion.is_some() || ctx.control.is_some()),
+            bool_attr(ctx.task.motion.is_some() || ctx.control.is_some() || !assistant.is_empty()),
         )
         .replace(
             "<!-- robot-pose -->",

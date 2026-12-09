@@ -335,6 +335,8 @@ export function initRobot() {
     return uploadGeometry(gl, new Float32Array(vertices), box([-1, -1, bottom], [1, 1, top]));
   }
 
+  const STAGE_BG_RGB = [0.102, 0.098, 0.118];
+
   function makeProgram(gl) {
     const program = gl.createProgram();
     function add(type, source) {
@@ -393,7 +395,7 @@ export function initRobot() {
           float majorFade = 1.0 - smoothstep(0.08, 0.50, max(majorWidth.x, majorWidth.y));
 
           float checker = mod(floor(minorCell.x) + floor(minorCell.y), 2.0);
-          vec3 bg = vec3(0.102, 0.098, 0.118);
+          vec3 bg = vec3(${STAGE_BG_RGB.join(", ")});
           vec3 floorColor = vec3(0.133, 0.129, 0.153)
             + vec3(0.010, 0.010, 0.012) * checker * minorFade
             + vec3(0.052, 0.051, 0.060) * minorGrid * minorFade
@@ -449,14 +451,49 @@ export function initRobot() {
     const sources = new Set(
       [...robot.links.values()].flatMap(({ visuals }) => visuals.map(({ source }) => source)),
     );
-    const geometry = new Map();
+    const meshBytes = new Map();
     for (const source of sources) {
-      const buffer =
-        source === unitCylinder
-          ? cylinderBuffer(gl)
-          : meshBuffer(gl, await load(source, (response) => response.arrayBuffer()));
-      geometry.set(source, buffer);
+      if (source !== unitCylinder) {
+        meshBytes.set(source, await load(source, (response) => response.arrayBuffer()));
+      }
     }
+    const worldView = canvas.dataset.pose === "world";
+    const floorVertices = new Float32Array(
+      [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]].flatMap(([x, y]) => [
+        x, y, 0, 0, 0, 1,
+      ]),
+    );
+    const geometry = new Map();
+    let floor;
+    let uniforms;
+    let maxBufferSize;
+    let pickTarget;
+    let contextLost = false;
+    let savedStatus;
+
+    function setupGlResources() {
+      geometry.clear();
+      for (const source of sources) {
+        const buffer =
+          source === unitCylinder
+            ? cylinderBuffer(gl)
+            : meshBuffer(gl, meshBytes.get(source));
+        geometry.set(source, buffer);
+      }
+      floor = worldView ? uploadGeometry(gl, floorVertices, box([-1, -1, 0], [1, 1, 0])) : undefined;
+      uniforms = makeProgram(gl);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enableVertexAttribArray(0);
+      gl.enableVertexAttribArray(1);
+      gl.disable(gl.DITHER);
+      maxBufferSize = Math.min(
+        gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+        gl.getParameter(gl.MAX_TEXTURE_SIZE),
+      );
+      pickTarget = undefined;
+    }
+
+    setupGlResources();
 
     function measure(positions, rootTransform) {
       const min = [Infinity, Infinity, Infinity];
@@ -477,23 +514,6 @@ export function initRobot() {
     let bounds = measure(positions, rootTransform);
     const modelRadius = Math.hypot(...bounds.half);
     assert(Number.isFinite(modelRadius) && modelRadius > EPSILON, "Model has no visible geometry");
-    const worldView = canvas.dataset.pose === "world";
-    const floor = worldView
-      ? uploadGeometry(
-          gl,
-          new Float32Array(
-            [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]].flatMap(([x, y]) => [
-              x, y, 0, 0, 0, 1,
-            ]),
-          ),
-          box([-1, -1, 0], [1, 1, 0]),
-        )
-      : undefined;
-    const uniforms = makeProgram(gl);
-    gl.enable(gl.DEPTH_TEST);
-    gl.enableVertexAttribArray(0);
-    gl.enableVertexAttribArray(1);
-    gl.disable(gl.DITHER);
 
     const map = new Map(Object.entries(robot.manifest.joints));
     const pickNames = [undefined, ...map.keys()];
@@ -519,11 +539,6 @@ export function initRobot() {
     const follow = element("robot-follow");
     if (follow) follow.hidden = !worldView;
 
-    const maxBufferSize = Math.min(
-      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
-      gl.getParameter(gl.MAX_TEXTURE_SIZE),
-    );
-    let pickTarget;
     function ensurePickTarget() {
       const width = gl.drawingBufferWidth;
       const height = gl.drawingBufferHeight;
@@ -561,12 +576,17 @@ export function initRobot() {
       return fbo;
     }
 
-    function syncSize() {
+    function syncSize(entry) {
       const rect = canvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return false;
+      const dpBox = entry?.devicePixelContentBoxSize?.[0];
+      const maxScaledW = Math.max(1, Math.round(rect.width * 2));
+      const maxScaledH = Math.max(1, Math.round(rect.height * 2));
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const width = Math.min(maxBufferSize, Math.max(1, Math.round(rect.width * dpr)));
-      const height = Math.min(maxBufferSize, Math.max(1, Math.round(rect.height * dpr)));
+      const rawWidth = dpBox ? Math.round(dpBox.inlineSize) : Math.round(rect.width * dpr);
+      const rawHeight = dpBox ? Math.round(dpBox.blockSize) : Math.round(rect.height * dpr);
+      const width = Math.min(maxBufferSize, maxScaledW, Math.max(1, rawWidth));
+      const height = Math.min(maxBufferSize, maxScaledH, Math.max(1, rawHeight));
       if (canvas.width === width && canvas.height === height) return false;
       canvas.width = width;
       canvas.height = height;
@@ -574,10 +594,11 @@ export function initRobot() {
     }
 
     function draw(picking = false) {
+      if (contextLost || gl.isContextLost()) return;
       const width = gl.drawingBufferWidth;
       const height = gl.drawingBufferHeight;
       if (!width || !height) return;
-      gl.clearColor(...(picking ? [0, 0, 0, 1] : [0.102, 0.098, 0.118, 1]));
+      gl.clearColor(...(picking ? [0, 0, 0, 1] : [...STAGE_BG_RGB, 1]));
       gl.uniform1i(uniforms.picking, picking);
       gl.viewport(0, 0, width, height);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -677,6 +698,7 @@ export function initRobot() {
     updateSelection();
 
     function selectAt(event) {
+      if (contextLost || gl.isContextLost()) return;
       const jointMode = services.getJointMode();
       if (!selectedMotor() || jointSelect.disabled) return;
       const rect = canvas.getBoundingClientRect();
@@ -962,13 +984,63 @@ export function initRobot() {
       window.addEventListener("onboard-observations", (event) => update(event.detail));
       update();
     }
+    canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      if (!contextLost) {
+        savedStatus = { state: status.dataset.state ?? "", text: status.textContent };
+      }
+      contextLost = true;
+      pickTarget = undefined;
+      turn.disabled = true;
+      status.dataset.state = "unavailable";
+      status.textContent = "3D view context lost";
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      try {
+        setupGlResources();
+        contextLost = false;
+        turn.disabled = false;
+        if (savedStatus) {
+          if (savedStatus.state) status.dataset.state = savedStatus.state;
+          else delete status.dataset.state;
+          status.textContent = savedStatus.text;
+          savedStatus = undefined;
+        }
+        syncSize();
+        draw();
+      } catch (error) {
+        status.dataset.state = "unavailable";
+        status.textContent = error.message || "3D view recovery failed.";
+      }
+    });
     canvas.hidden = false;
     syncSize();
     draw();
+    let observeDevicePixels = false;
     if (typeof ResizeObserver === "function") {
-      new ResizeObserver(() => {
-        if (syncSize()) draw();
-      }).observe(canvas);
+      const observer = new ResizeObserver((entries) => {
+        if (syncSize(entries[0])) draw();
+      });
+      try {
+        observer.observe(canvas, { box: "device-pixel-content-box" });
+        observeDevicePixels = true;
+      } catch {
+        observer.observe(canvas);
+      }
+    }
+    if (!observeDevicePixels && typeof window.matchMedia === "function") {
+      const watchDpr = () => {
+        const dpr = window.devicePixelRatio || 1;
+        const media = window.matchMedia(`(resolution: ${dpr}dppx)`);
+        const onChange = () => {
+          if (syncSize()) draw();
+          watchDpr();
+        };
+        if (typeof media.addEventListener === "function") {
+          media.addEventListener("change", onChange, { once: true });
+        }
+      };
+      watchDpr();
     }
     turn.disabled = false;
   }
