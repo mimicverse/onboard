@@ -491,6 +491,7 @@ button.assistant-toggle[aria-pressed="true"] {
   border-color: var(--light);
 }
 button.assistant-toggle[aria-pressed="true"]:hover:not(:disabled) {
+  color: var(--dark);
   background: var(--light-hover);
   border-color: var(--light-hover);
 }
