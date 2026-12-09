@@ -9,6 +9,7 @@ import {
   call,
   element,
   formatMeasurement,
+  isConsoleChanged,
 } from "./api.js";
 import { services } from "./bus.js";
 
@@ -25,7 +26,7 @@ export function gimbalPitchReference(estimate) {
   }[estimate.pitch_reference ?? "CalibrationAlignment"];
 }
 
-export function showMotorMeasurements(binding, position, ageUnknown = false) {
+function showMotorMeasurements(binding, position, ageUnknown = false) {
   const jointMode = services.getJointMode();
   const angleFor = (name, expected) => (binding && binding === expected ? position(name) : undefined);
   const measured = (angle) =>
@@ -64,7 +65,10 @@ function showGimbalPose(binding, frame, expires) {
   const remaining = expires - performance.now();
   const body = remaining > 0 ? frame?.body_joints : undefined;
   if (body) {
-    gimbalBodyExpiry = setTimeout(() => showGimbalPose(binding, frame, expires), Math.ceil(remaining));
+    gimbalBodyExpiry = setTimeout(
+      () => showGimbalPose(binding, frame, expires),
+      Math.min(Math.ceil(remaining), 2 ** 31 - 1),
+    );
   }
   const estimate = frame?.estimate;
   const pitchReference = gimbalPitchReference(estimate);
@@ -245,7 +249,7 @@ async function checkObservations() {
   } catch {
     showObservations({}, requestedAt);
   } finally {
-    setTimeout(checkObservations, FEEDBACK_REFRESH_MS);
+    if (!isConsoleChanged()) setTimeout(checkObservations, FEEDBACK_REFRESH_MS);
   }
 }
 

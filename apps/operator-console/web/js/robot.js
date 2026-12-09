@@ -11,6 +11,7 @@ import {
   consoleFetch,
   element,
   formatMeasurement,
+  isConsoleChanged,
   mediaOrigin,
 } from "./api.js";
 import { services } from "./bus.js";
@@ -334,6 +335,8 @@ export function initRobot() {
     return uploadGeometry(gl, new Float32Array(vertices), box([-1, -1, bottom], [1, 1, top]));
   }
 
+  const STAGE_BG_RGB = [0.102, 0.098, 0.118];
+
   function makeProgram(gl) {
     const program = gl.createProgram();
     function add(type, source) {
@@ -371,38 +374,70 @@ export function initRobot() {
       in vec3 surface;
       in vec3 lightingNormal;
       uniform highp int pass;
-
       uniform vec3 color;
+      uniform vec3 eye;
       uniform bool picking;
       out vec4 pixel;
       void main() {
         if (picking) { pixel = vec4(color, 1.0); return; }
-        if (pass == 3) { pixel = vec4(1.0, 0.66, 0.16, 1.0); return; }
+        if (pass == 3) { pixel = vec4(0.98, 0.76, 0.30, 1.0); return; }
         if (pass == 1 || pass == 2) {
-          vec2 cell = surface.xy / 0.10;
-          vec2 width = max(fwidth(cell), vec2(0.0001));
-          vec2 edge = abs(fract(cell + 0.5) - 0.5) / width;
-          float grid = 1.0 - smoothstep(0.0, 1.0, min(edge.x, edge.y));
-          float fade = 1.0 - smoothstep(0.12, 0.65, max(width.x, width.y));
-          float checker = mod(floor(cell.x) + floor(cell.y), 2.0);
-          vec3 floorColor = vec3(0.29, 0.33, 0.36) + (checker * 0.047 + grid * 0.042) * fade;
-          if (pass == 2) floorColor *= 0.70;
-          pixel = vec4(mix(floorColor, vec3(0.19, 0.22, 0.25),
-                           smoothstep(1.4, 7.0, 1.0 / gl_FragCoord.w)), 1.0);
+          vec2 minorCell = surface.xy / 0.10;
+          vec2 minorWidth = max(fwidth(minorCell), vec2(0.0001));
+          vec2 minorEdge = abs(fract(minorCell + 0.5) - 0.5) / minorWidth;
+          float minorGrid = 1.0 - smoothstep(0.0, 1.15, min(minorEdge.x, minorEdge.y));
+          float minorFade = 1.0 - smoothstep(0.10, 0.55, max(minorWidth.x, minorWidth.y));
+
+          vec2 majorCell = surface.xy / 0.50;
+          vec2 majorWidth = max(fwidth(majorCell), vec2(0.0001));
+          vec2 majorEdge = abs(fract(majorCell + 0.5) - 0.5) / majorWidth;
+          float majorGrid = 1.0 - smoothstep(0.0, 1.25, min(majorEdge.x, majorEdge.y));
+          float majorFade = 1.0 - smoothstep(0.08, 0.50, max(majorWidth.x, majorWidth.y));
+
+          float checker = mod(floor(minorCell.x) + floor(minorCell.y), 2.0);
+          vec3 bg = vec3(${STAGE_BG_RGB.join(", ")});
+          vec3 floorColor = vec3(0.133, 0.129, 0.153)
+            + vec3(0.010, 0.010, 0.012) * checker * minorFade
+            + vec3(0.052, 0.051, 0.060) * minorGrid * minorFade
+            + vec3(0.105, 0.102, 0.118) * majorGrid * majorFade;
+
+          vec2 axisWidth = max(fwidth(surface.xy), vec2(0.0001));
+          float xAxis = (1.0 - smoothstep(0.0, 1.5, abs(surface.y) / axisWidth.y))
+            * step(0.0, surface.x) * (1.0 - smoothstep(0.25, 0.55, surface.x));
+          float yAxis = (1.0 - smoothstep(0.0, 1.5, abs(surface.x) / axisWidth.x))
+            * step(0.0, surface.y) * (1.0 - smoothstep(0.25, 0.55, surface.y));
+          floorColor = mix(floorColor, vec3(0.80, 0.38, 0.42), xAxis * 0.65);
+          floorColor = mix(floorColor, vec3(0.32, 0.72, 0.62), yAxis * 0.65);
+
+          if (pass == 2) floorColor *= 0.42;
+          float fog = smoothstep(1.4, 7.2, 1.0 / gl_FragCoord.w);
+          pixel = vec4(mix(floorColor, bg, fog), 1.0);
           return;
         }
         vec3 n = normalize(lightingNormal);
-        float key = max(dot(n, normalize(vec3(0.30, -0.36, 1.0))), 0.0);
-        float fill = max(dot(n, normalize(vec3(-0.65, 0.72, 0.2))), 0.0);
-        vec3 lit = color * (0.43 + 0.53 * key + 0.18 * fill);
-        pixel = vec4(lit, 1.0);
+        vec3 v = normalize(eye - surface);
+        vec3 keyDir = normalize(vec3(0.42, -0.52, 0.95));
+        vec3 fillDir = normalize(vec3(-0.70, 0.60, 0.35));
+        float key = max(dot(n, keyDir), 0.0);
+        float fill = max(dot(n, fillDir), 0.0);
+        float hemi = 0.5 + 0.5 * n.z;
+        vec3 ambient = mix(vec3(0.25, 0.25, 0.27), vec3(0.46, 0.46, 0.48), hemi);
+        vec3 halfRaw = keyDir + v;
+        float spec = length(halfRaw) > 1e-4
+          ? pow(max(dot(n, normalize(halfRaw)), 0.0), 28.0) * 0.14
+          : 0.0;
+        float fresnel = clamp(1.0 - dot(n, v), 0.0, 1.0);
+        float rim = fresnel * fresnel * fresnel * 0.16;
+        vec3 lit = color * (ambient + vec3(0.58, 0.57, 0.55) * key + vec3(0.19, 0.20, 0.22) * fill)
+          + vec3(0.96, 0.96, 0.98) * (spec + rim);
+        pixel = vec4(min(lit, vec3(1.0)), 1.0);
       }`,
     );
     gl.linkProgram(program);
     assert(gl.getProgramParameter(program, gl.LINK_STATUS), "Could not link model shaders");
     gl.useProgram(program);
     return Object.fromEntries(
-      ["model", "view", "color", "picking", "pass"].map((name) => [
+      ["model", "view", "color", "picking", "pass", "eye"].map((name) => [
         name,
         gl.getUniformLocation(program, name),
       ]),
@@ -410,20 +445,55 @@ export function initRobot() {
   }
 
   async function render() {
-    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false });
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: true });
     assert(gl, "WebGL 2 is unavailable");
     const robot = await loadRobot();
     const sources = new Set(
       [...robot.links.values()].flatMap(({ visuals }) => visuals.map(({ source }) => source)),
     );
-    const geometry = new Map();
+    const meshBytes = new Map();
     for (const source of sources) {
-      const buffer =
-        source === unitCylinder
-          ? cylinderBuffer(gl)
-          : meshBuffer(gl, await load(source, (response) => response.arrayBuffer()));
-      geometry.set(source, buffer);
+      if (source !== unitCylinder) {
+        meshBytes.set(source, await load(source, (response) => response.arrayBuffer()));
+      }
     }
+    const worldView = canvas.dataset.pose === "world";
+    const floorVertices = new Float32Array(
+      [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]].flatMap(([x, y]) => [
+        x, y, 0, 0, 0, 1,
+      ]),
+    );
+    const geometry = new Map();
+    let floor;
+    let uniforms;
+    let maxBufferSize;
+    let pickTarget;
+    let contextLost = false;
+    let savedStatus;
+
+    function setupGlResources() {
+      geometry.clear();
+      for (const source of sources) {
+        const buffer =
+          source === unitCylinder
+            ? cylinderBuffer(gl)
+            : meshBuffer(gl, meshBytes.get(source));
+        geometry.set(source, buffer);
+      }
+      floor = worldView ? uploadGeometry(gl, floorVertices, box([-1, -1, 0], [1, 1, 0])) : undefined;
+      uniforms = makeProgram(gl);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enableVertexAttribArray(0);
+      gl.enableVertexAttribArray(1);
+      gl.disable(gl.DITHER);
+      maxBufferSize = Math.min(
+        gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+        gl.getParameter(gl.MAX_TEXTURE_SIZE),
+      );
+      pickTarget = undefined;
+    }
+
+    setupGlResources();
 
     function measure(positions, rootTransform) {
       const min = [Infinity, Infinity, Infinity];
@@ -444,23 +514,6 @@ export function initRobot() {
     let bounds = measure(positions, rootTransform);
     const modelRadius = Math.hypot(...bounds.half);
     assert(Number.isFinite(modelRadius) && modelRadius > EPSILON, "Model has no visible geometry");
-    const worldView = canvas.dataset.pose === "world";
-    const floor = worldView
-      ? uploadGeometry(
-          gl,
-          new Float32Array(
-            [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]].flatMap(([x, y]) => [
-              x, y, 0, 0, 0, 1,
-            ]),
-          ),
-          box([-1, -1, 0], [1, 1, 0]),
-        )
-      : undefined;
-    const uniforms = makeProgram(gl);
-    gl.enable(gl.DEPTH_TEST);
-    gl.enableVertexAttribArray(0);
-    gl.enableVertexAttribArray(1);
-    gl.disable(gl.DITHER);
 
     const map = new Map(Object.entries(robot.manifest.joints));
     const pickNames = [undefined, ...map.keys()];
@@ -475,8 +528,8 @@ export function initRobot() {
         : undefined;
     };
     let selected = selectedMotor();
-    const defaultYaw = -0.55;
-    const defaultPitch = -1.2;
+    const defaultYaw = -0.60;
+    const defaultPitch = -1.24;
     let yaw = defaultYaw;
     let pitch = defaultPitch;
     let zoom = 1;
@@ -486,16 +539,75 @@ export function initRobot() {
     const follow = element("robot-follow");
     if (follow) follow.hidden = !worldView;
 
+    function ensurePickTarget() {
+      const width = gl.drawingBufferWidth;
+      const height = gl.drawingBufferHeight;
+      if (!width || !height) return null;
+      if (pickTarget && pickTarget.width === width && pickTarget.height === height) {
+        return pickTarget.fbo;
+      }
+      if (pickTarget) {
+        gl.deleteFramebuffer(pickTarget.fbo);
+        gl.deleteTexture(pickTarget.color);
+        gl.deleteRenderbuffer(pickTarget.depth);
+        pickTarget = undefined;
+      }
+      const fbo = gl.createFramebuffer();
+      const color = gl.createTexture();
+      const depth = gl.createRenderbuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.bindTexture(gl.TEXTURE_2D, color);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      const ready = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!ready) {
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(color);
+        gl.deleteRenderbuffer(depth);
+        return null;
+      }
+      pickTarget = { fbo, color, depth, width, height };
+      return fbo;
+    }
+
+    function syncSize(entry) {
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return false;
+      const dpBox = entry?.devicePixelContentBoxSize?.[0];
+      const maxScaledW = Math.max(1, Math.round(rect.width * 2));
+      const maxScaledH = Math.max(1, Math.round(rect.height * 2));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rawWidth = dpBox ? Math.round(dpBox.inlineSize) : Math.round(rect.width * dpr);
+      const rawHeight = dpBox ? Math.round(dpBox.blockSize) : Math.round(rect.height * dpr);
+      const width = Math.min(maxBufferSize, maxScaledW, Math.max(1, rawWidth));
+      const height = Math.min(maxBufferSize, maxScaledH, Math.max(1, rawHeight));
+      if (canvas.width === width && canvas.height === height) return false;
+      canvas.width = width;
+      canvas.height = height;
+      return true;
+    }
+
     function draw(picking = false) {
-      gl.clearColor(...(picking ? [0, 0, 0, 1] : [0.19, 0.22, 0.25, 1]));
+      if (contextLost || gl.isContextLost()) return;
+      const width = gl.drawingBufferWidth;
+      const height = gl.drawingBufferHeight;
+      if (!width || !height) return;
+      gl.clearColor(...(picking ? [0, 0, 0, 1] : [...STAGE_BG_RGB, 1]));
       gl.uniform1i(uniforms.picking, picking);
-      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.viewport(0, 0, width, height);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       const radius = worldView ? modelRadius : Math.max(modelRadius, Math.hypot(...bounds.half));
       const center = worldView ? (cameraCenter ?? bounds.center) : bounds.center;
-      const aspect = canvas.width / canvas.height;
+      const aspect = width / height;
       const focal = 1 / Math.tan((35 * Math.PI) / 360);
-      const distance = (radius * (focal + 0.65)) / zoom;
+      const fitFocal = aspect < 1 ? focal / aspect : focal;
+      const distance = (radius * (fitFocal + 0.50)) / zoom;
       const near = radius * 0.04;
       const far = Math.max(radius * 80, distance * 8);
       const projection = [
@@ -511,6 +623,13 @@ export function initRobot() {
         rotation(axisZ, yaw),
         translation(center.map((value) => -value)),
       ].reduce(multiply);
+      const eyeY = distance * Math.sin(pitch);
+      gl.uniform3f(
+        uniforms.eye,
+        center[0] + eyeY * Math.sin(yaw),
+        center[1] + eyeY * Math.cos(yaw),
+        center[2] + distance * Math.cos(pitch),
+      );
       gl.uniformMatrix4fv(uniforms.view, false, view);
 
       function bindMesh(mesh, model) {
@@ -547,7 +666,7 @@ export function initRobot() {
             ((index >> 16) & 255) / 255,
           );
         } else if (selected && pickNames[index] === selected) {
-          gl.uniform3f(uniforms.color, 0.22, 0.82, 0.99);
+          gl.uniform3f(uniforms.color, 0.28, 0.72, 0.62);
         } else {
           gl.uniform3f(uniforms.color, ...color.slice(0, 3));
         }
@@ -579,21 +698,30 @@ export function initRobot() {
     updateSelection();
 
     function selectAt(event) {
+      if (contextLost || gl.isContextLost()) return;
       const jointMode = services.getJointMode();
       if (!selectedMotor() || jointSelect.disabled) return;
       const rect = canvas.getBoundingClientRect();
-      const x = Math.floor(((event.clientX - rect.left) * canvas.width) / rect.width);
-      const y =
-        canvas.height - 1 - Math.floor(((event.clientY - rect.top) * canvas.height) / rect.height);
-      if (x < 0 || x >= canvas.width || y < 0 || y >= canvas.height) return;
-      // Only the clicked pixel needs a depth-tested joint ID.
+      const width = gl.drawingBufferWidth;
+      const height = gl.drawingBufferHeight;
+      if (!rect.width || !rect.height || !width || !height) return;
+      const x = Math.floor(((event.clientX - rect.left) * width) / rect.width);
+      const y = height - 1 - Math.floor(((event.clientY - rect.top) * height) / rect.height);
+      if (x < 0 || x >= width || y < 0 || y >= height) return;
+      // Only the clicked pixel needs a depth-tested joint ID in a non-MSAA buffer.
       const pixel = new Uint8Array(4);
+      const fbo = ensurePickTarget();
+      if (fbo) gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(x, y, 1, 1);
       draw(true);
       gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
       gl.disable(gl.SCISSOR_TEST);
-      draw();
+      if (fbo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      } else {
+        draw();
+      }
       const name = pickNames[pixel[0] | (pixel[1] << 8) | (pixel[2] << 16)];
       if (
         name &&
@@ -764,9 +892,13 @@ export function initRobot() {
         motionSource.textContent = "Robot pose feed";
         setMotionStatus(state, label);
       }
+      let refreshTimer;
+      let refreshInFlight = false;
       async function refresh() {
+        if (refreshInFlight || document.hidden || isConsoleChanged()) return;
+        refreshTimer = undefined;
+        refreshInFlight = true;
         try {
-          if (document.hidden) return;
           const result = await call(root + "pose", {
             signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
           });
@@ -800,7 +932,9 @@ export function initRobot() {
               cameraCenter = frameCenter.slice();
             }
             const height = element("robot-height");
-            if (height) height.textContent = `Base height · ${frame.root_position_m[2].toFixed(3)} m`;
+            if (height) {
+              height.textContent = `Base height · ${formatMeasurement(frame.root_position_m[2], " m")}`;
+            }
             lastSample = sample;
             draw();
             const base = element("robot-base");
@@ -826,17 +960,88 @@ export function initRobot() {
               : "Last world pose · source unavailable",
           );
         } finally {
-          setTimeout(refresh, FEEDBACK_REFRESH_MS);
+          refreshInFlight = false;
+          if (!isConsoleChanged() && !document.hidden) {
+            refreshTimer = setTimeout(refresh, FEEDBACK_REFRESH_MS);
+          } else {
+            refreshTimer = undefined;
+          }
         }
       }
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          if (refreshTimer !== undefined) {
+            clearTimeout(refreshTimer);
+            refreshTimer = undefined;
+          }
+        } else if (!isConsoleChanged() && !refreshInFlight && refreshTimer === undefined) {
+          void refresh();
+        }
+      });
       status.textContent = "Reference pose · awaiting world pose";
       void refresh();
     } else {
       window.addEventListener("onboard-observations", (event) => update(event.detail));
       update();
     }
-    draw();
+    canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      if (!contextLost) {
+        savedStatus = { state: status.dataset.state ?? "", text: status.textContent };
+      }
+      contextLost = true;
+      pickTarget = undefined;
+      turn.disabled = true;
+      status.dataset.state = "unavailable";
+      status.textContent = "3D view context lost";
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      try {
+        setupGlResources();
+        contextLost = false;
+        turn.disabled = false;
+        if (savedStatus) {
+          if (savedStatus.state) status.dataset.state = savedStatus.state;
+          else delete status.dataset.state;
+          status.textContent = savedStatus.text;
+          savedStatus = undefined;
+        }
+        syncSize();
+        draw();
+      } catch (error) {
+        status.dataset.state = "unavailable";
+        status.textContent = error.message || "3D view recovery failed.";
+      }
+    });
     canvas.hidden = false;
+    syncSize();
+    draw();
+    let observeDevicePixels = false;
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver((entries) => {
+        if (syncSize(entries[0])) draw();
+      });
+      try {
+        observer.observe(canvas, { box: "device-pixel-content-box" });
+        observeDevicePixels = true;
+      } catch {
+        observer.observe(canvas);
+      }
+    }
+    if (!observeDevicePixels && typeof window.matchMedia === "function") {
+      const watchDpr = () => {
+        const dpr = window.devicePixelRatio || 1;
+        const media = window.matchMedia(`(resolution: ${dpr}dppx)`);
+        const onChange = () => {
+          if (syncSize()) draw();
+          watchDpr();
+        };
+        if (typeof media.addEventListener === "function") {
+          media.addEventListener("change", onChange, { once: true });
+        }
+      };
+      watchDpr();
+    }
     turn.disabled = false;
   }
 

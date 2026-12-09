@@ -3,7 +3,7 @@
 
 """Regression tests for the current simulation payload boundary."""
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -303,7 +303,7 @@ class SimulationStartupTests(unittest.TestCase):
         }
         run = Path("/run/simulation")
         control, skill, actions = launch.project(profile, run, run, 2001, enable_skill=False)
-        argv = launch.project_operator_joint(profile["operator_joint"], control, 2003, ("pitch", "yaw", "roll"))
+        argv = launch.project_operator_joint(profile["operator_joint"], control, 2003)
         binding = control["control"]
         self.assertIsNone(skill)
         self.assertEqual(actions, [])
@@ -311,7 +311,7 @@ class SimulationStartupTests(unittest.TestCase):
             {"identity": "console", "generation": 1, "uid": 2003, "role": "independent",
              "modes": ["single_joint"]},
         ])
-        self.assertEqual(argv[-4:], ["--head-axes", "yaw", "pitch", "roll"])
+        self.assertNotIn("--head-axes", argv)
         self.assertEqual(binding["modes"], [{"name": "single_joint", "scope": "joint"}])
         self.assertNotIn("policy_setup", binding["device"])
         self.assertFalse(binding["device"]["locomotion_session"])
@@ -707,7 +707,7 @@ class DesktopExperienceTests(unittest.TestCase):
     def test_pose_selector_lists_and_resolves_bundled_start_poses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "profile.json").write_text("{}")
+            (root / "profile.json").write_text('{"pose_name": "bipedal-home"}')
             for name in ("quadrupedal-home", "bipedal-transition"):
                 path = root / "payload/start-profiles" / name / "profile.json"
                 path.parent.mkdir(parents=True)
@@ -725,6 +725,12 @@ class DesktopExperienceTests(unittest.TestCase):
                 launch.resolve_pose_profile(root / "profile.json", "../escape")
             with self.assertRaisesRegex(ValueError, "bipedal-home, bipedal-transition, quadrupedal-home"):
                 launch.resolve_pose_profile(root / "profile.json", "missing-pose")
+            (root / "profile.json").write_text("{}")
+            self.assertEqual(launch.available_poses(root), ["bipedal-transition", "default", "quadrupedal-home"])
+            self.assertEqual(
+                launch.resolve_pose_profile(root / "profile.json", "default"),
+                root / "profile.json",
+            )
 
     def test_long_runtime_directory_uses_short_ephemeral_socket_root(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -798,10 +804,10 @@ class DesktopExperienceTests(unittest.TestCase):
 
         # Strict multi-UID mode rejects shared UID with skill_runtime.
         with self.assertRaisesRegex(ValueError, "independent Console source"):
-            launch.project_operator_joint(profile["operator_joint"], control, uid, None, allow_shared_role_uid=False)
+            launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=False)
 
         # Single-user desktop mode permits independent + skill_runtime on the same UID with distinct identities.
-        argv = launch.project_operator_joint(profile["operator_joint"], control, uid, None, allow_shared_role_uid=True)
+        argv = launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=True)
         self.assertEqual(argv[2], str(sock / "control" / "control.sock"))
         self.assertEqual(len(control["control"]["sources"]), 2)
         self.assertEqual({s["role"] for s in control["control"]["sources"]}, {"skill_runtime", "independent"})
@@ -846,18 +852,102 @@ class DesktopExperienceTests(unittest.TestCase):
         self.assertTrue(skill["bounded_simulation"])
         self.assertEqual(check.call_args.args[0], ["/opt/bin/skill", "check-motion-evidence", "--target", "linux-x86_64"])
 
-    def test_cli_port_override_applies_in_memory_and_validates_range(self):
+    def test_default_cpu_placement_prefers_performance_cores_and_avoids_smt_siblings(self):
+        from simulation import identities
+
+        def homogeneous_topology(allowed):
+            return [{cpu} for cpu in sorted(allowed)], {cpu: (0, 0) for cpu in allowed}
+
+        def hybrid_topology(allowed):
+            # Mirror hybrid P-core / E-core host: cpus 0-3 fast P-cores (cap 1024/1004, 4.7 GHz),
+            # cpus 4-15 slower E/LPE-cores.
+            groups = [{cpu} for cpu in sorted(allowed)]
+            perf = {
+                cpu: (1024 if cpu == 3 else 1004, 4_700_000) if cpu < 4 else (637, 3_300_000)
+                for cpu in allowed
+            }
+            return groups, perf
+
+        def smt_topology(allowed):
+            # 2 physical cores with SMT siblings: {0, 2} and {1, 3}.
+            groups = [g for g in ({0, 2} & allowed, {1, 3} & allowed) if g]
+            perf = {cpu: (1024, 4_500_000) for cpu in allowed}
+            return groups, perf
+
+        with (
+            patch.object(identities, "_find_taskset", return_value="/usr/bin/taskset"),
+            patch.object(Path, "resolve", return_value=Path("/usr/bin/taskset")),
+            patch.object(identities, "_probe_default_affinity", return_value=True) as probe,
+        ):
+            with patch.object(identities, "_read_cpu_topology", side_effect=homogeneous_topology):
+                self.assertIsNone(identities.cpu_placement({}, set(range(16)), allow_default=False))
+                self.assertIsNone(identities.cpu_placement({}, {0}, allow_default=True))
+                self.assertIsNone(
+                    identities.cpu_placement({"cpu_affinity": None}, set(range(16)), allow_default=True)
+                )
+                self.assertEqual(
+                    identities.cpu_placement({}, {0, 1}, allow_default=True),
+                    ("/usr/bin/taskset", {0}, {1}),
+                )
+                self.assertEqual(
+                    identities.cpu_placement(
+                        {"cpu_affinity": {"control": [2], "services": [0, 1]}},
+                        set(range(4)),
+                        allow_default=True,
+                    ),
+                    ("/usr/bin/taskset", {2}, {0, 1}),
+                )
+            with patch.object(identities, "_read_cpu_topology", side_effect=hybrid_topology):
+                # Must select highest-capacity/frequency P-cores {3, 0}, never low-power E-cores {14, 15}.
+                self.assertEqual(
+                    identities.cpu_placement({}, set(range(16)), allow_default=True),
+                    ("/usr/bin/taskset", {0, 3}, set(range(16)) - {0, 3}),
+                )
+            with patch.object(identities, "_read_cpu_topology", side_effect=smt_topology):
+                # Control and services must never share SMT siblings on the same physical core.
+                self.assertEqual(
+                    identities.cpu_placement({}, {0, 1, 2, 3}, allow_default=True),
+                    ("/usr/bin/taskset", {0, 2}, {1, 3}),
+                )
+                # Single physical core with two SMT threads must fall back to unpinned.
+                self.assertIsNone(identities.cpu_placement({}, {0, 2}, allow_default=True))
+            probe.return_value = False
+            with patch.object(identities, "_read_cpu_topology", side_effect=homogeneous_topology):
+                self.assertIsNone(identities.cpu_placement({}, set(range(4)), allow_default=True))
+
+    def test_probe_default_affinity_restores_original_saved_mask(self):
+        from types import SimpleNamespace
+        from simulation import identities
+
+        saved_mask = {0, 1, 2}
+        calls: list[set[int]] = []
+
+        def fake_setaffinity(_pid, mask):
+            calls.append(set(mask))
+
+        with (
+            patch.object(identities.os, "sched_getaffinity", return_value=saved_mask),
+            patch.object(identities.os, "sched_setaffinity", side_effect=fake_setaffinity),
+            patch.object(identities.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+        ):
+            self.assertTrue(identities._probe_default_affinity("/usr/bin/taskset", {3}, {0, 1}))
+        self.assertEqual(calls, [{0, 1}, saved_mask])
+
+    def test_cli_port_and_no_cpu_isolation_overrides(self):
         loaded = {"console": {"port": 54875}}
         with (
             patch.object(launch, "load_profile", return_value=loaded),
             patch.object(launch, "launch") as run_launch,
         ):
-            launch.main(["--port", "54899"])
+            launch.main(["--port", "54899", "--no-cpu-isolation"])
         self.assertEqual(run_launch.call_args.args[0]["console"]["port"], 54899)
+        self.assertIsNone(run_launch.call_args.args[0]["cpu_affinity"])
         with self.assertRaisesRegex(ValueError, "between 1 and 65535"):
             launch.main(["--port", "0"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--list-poses", "--port", "54899"])
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            launch.main(["--prepare-motion-request", "--no-cpu-isolation"])
 
 
 if __name__ == "__main__":

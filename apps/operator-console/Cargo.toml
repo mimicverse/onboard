@@ -16,9 +16,9 @@ anyhow = "1"
 getrandom = "0.4"
 httparse = "1"
 libc = "0.2"
-onboard-task-api = "=0.1.0"
-onboard-skill-execution-sdk = "=0.1.0"
-onboard-robot-control-sdk = "=0.1.0"
+onboard-task-api = "=0.1.1"
+onboard-skill-execution-sdk = "=0.1.1"
+onboard-robot-control-sdk = "=0.2.0"
 onboard-operator-client = { path = "../operator-client" }
 onboard-realtime-wire = { path = "../realtime-wire" }
 onboard-task-query = { path = "../task-query" }

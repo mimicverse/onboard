@@ -96,9 +96,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "onboard-skill-execution-sdk"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1728ca285a4440de79fce728a8f70d9dbf6e325e65f04d3d5a6e034ae55f4478"
+checksum = "6ddd3129a320d4c54e5836b215ee4726d99322e9c212a5f1e54703f457e36dfa"
 dependencies = [
  "onboard-task-api",
  "prost",
@@ -119,9 +119,9 @@ dependencies = [
 
 [[package]]
 name = "onboard-task-api"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c4bd80a4d80699b3303b53c81d747c1d8843cc284170ad5a78633660098d3e5"
+checksum = "525f1699a712993b60f845c20d21f493edca790f67306ae95d19911541ef3ad7"
 dependencies = [
  "prost",
  "rustix",

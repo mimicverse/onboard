@@ -14,7 +14,7 @@ import {
 } from "./api.js";
 import { services } from "./bus.js";
 
-export function selectedResetTarget() {
+function selectedResetTarget() {
   const option = element("skill-select")?.selectedOptions[0];
   return option?.dataset.resetPose
     ? {
@@ -61,7 +61,8 @@ export function initResetPanel() {
   const library = element("skill-select");
   const render = () => {
     resetPanel.hidden = !library && !pending && !supported && !message.textContent;
-    const available = binding && (skillOwnsReset ? canResetOwner : supported);
+    const available =
+      binding && (skillOwnsReset ? canResetOwner && (supported || !selectedResetTarget()) : supported);
     button.disabled =
       unreadableResetRecord ||
       idleResetBusy ||
@@ -101,7 +102,7 @@ export function initResetPanel() {
       headers,
       signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
       ...(write && ticket.target
-        ? { body: JSON.stringify({ skill: ticket.target.skill ?? ticket.target.mode }) }
+        ? { body: JSON.stringify({ skill: ticket.target.skill }) }
         : {}),
     });
     if (status !== 200 || value.binding !== ticket.binding || value.number !== ticket.number) {

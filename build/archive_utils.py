@@ -10,7 +10,7 @@ from pathlib import Path
 import tarfile
 import tomllib
 
-from build.integrity import sha256_bytes, sha256_file
+from build.integrity import sha256_bytes
 
 
 def release_sdk_dir() -> Path:

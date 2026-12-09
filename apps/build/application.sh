@@ -3,7 +3,7 @@
 # shellcheck shell=bash
 
 app_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-app_toolchain=$(python3 - "$app_root/../rust-toolchain.toml" <<'PYTHON'
+app_toolchain=$(python3 -B - "$app_root/../rust-toolchain.toml" <<'PYTHON'
 import sys
 import tomllib
 with open(sys.argv[1], "rb") as lock:
@@ -25,14 +25,14 @@ select_application() {
 prepare_application() {
     local stage=$1
     shift
-    python3 "$app_root/../build/archives.py" prepare "$app_directory/Cargo.lock" "$stage" "$@"
+    python3 -B "$app_root/../build/archives.py" prepare "$app_directory/Cargo.lock" "$stage" "$@"
     app_build_root="$stage/source"
     (
-        cd "$app_directory"
+        cd "$app_directory" || exit 1
         cargo "+$app_toolchain" --config "$stage/cargo.toml" metadata \
             --locked --offline --format-version 1
     ) > "$stage/application-metadata.json"
-    python3 - "$app_root" "$app_directory" "$stage" <<'PYTHON'
+    python3 -B - "$app_root" "$app_directory" "$stage" <<'PYTHON'
 import json
 from pathlib import Path
 import shutil
@@ -69,9 +69,24 @@ EOF
 }
 
 application_cargo() (
-    cd "$app_build_root"
+    cd "$app_build_root" || exit 1
     if [[ -n ${CARGO_TARGET_DIR:-} && -n ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
         export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}"$'\x1f'"--remap-path-prefix=$CARGO_TARGET_DIR=/build/target"
     fi
     CARGO_INCREMENTAL=0 cargo "+$app_toolchain" "$@"
 )
+
+run_stage_cargo() {
+    local stage=$1
+    local subcmd=$2
+    shift 2
+    CARGO_TARGET_DIR="$stage/target" \
+    CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${app_remap[*]}") \
+        application_cargo "$subcmd" --config "$stage/cargo.toml" "$@"
+}
+
+build_stage_release() {
+    local stage=$1
+    shift
+    run_stage_cargo "$stage" build --locked --offline --release -p "$app_package" "$@"
+}

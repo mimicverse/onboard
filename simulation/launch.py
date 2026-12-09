@@ -24,7 +24,7 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(CHECKOUT))
 
-from build.integrity import is_linux_x86_64_elf, sha256_bytes
+from build.integrity import sha256_bytes
 from build.locked_json import json_object
 from simulation.control_supply import PYTHON_DIRECTORY, stage_installed_control_runtime
 from simulation.identities import (
@@ -38,7 +38,6 @@ from simulation.identities import (
     simulation_identities,
 )
 from simulation.profiles import (
-    DEFAULT_POSE,
     RELAY_MEMBER,
     address,
     available_poses,
@@ -47,14 +46,10 @@ from simulation.profiles import (
     desktop_browser,
     head_asset,
     load_profile_document as _load_profile_document,
-    merge_profile_overlay,
     milliseconds,
     packaged_realtime_relay,
-    payload_members,
     realtime_credentials,
     realtime_settings,
-    require_deployment_voice,
-    resolve_extends_path,
     resolve_pose_profile,
     resolve_profile_paths,
     stage_payload,
@@ -211,14 +206,14 @@ def prepare_device_projection(
         context.observer_cpus,
         **project_kwargs,
     )
-    head = project_head_axes(control, run) if "head_axes" in control["hardware"] else None
+    if "head_axes" in control["hardware"]:
+        project_head_axes(control, run)
     operator = profile.get("operator_joint")
     operator_argv = (
         project_operator_joint(
             operator,
             control,
             context.console_uid,
-            head,
             allow_shared_role_uid=context.allow_shared_role_uid,
         )
         if operator is not None
@@ -467,7 +462,13 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
         raise ValueError("The Simulation Profile requires absolute executable paths")
 
     allowed_cpus = os.sched_getaffinity(0)
-    placement = cpu_placement(profile, allowed_cpus)
+    placement = cpu_placement(profile, allowed_cpus, allow_default=True)
+    if placement is not None:
+        print(
+            f"CPU affinity: control={','.join(map(str, sorted(placement[1])))} "
+            f"services={','.join(map(str, sorted(placement[2])))}",
+            flush=True,
+        )
     base = Path(profile["runtime_directory"])
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     base = base.resolve(strict=True)
@@ -792,8 +793,12 @@ def _start_and_supervise(
     if not independent_operator:
         start_skill_services()
     console = runtime.start("console", console_argv, pipe=True, identity=ids.console)
-    runtime.wait(lambda: select.select([console.stdout], [], [], 0)[0], "Console")
-    if console.stdout.readline().decode().strip() != console_origin:
+    try:
+        runtime.wait(lambda: select.select([console.stdout], [], [], 0)[0], "Console")
+        reported_origin = console.stdout.readline().decode().strip()
+    finally:
+        console.stdout.close()
+    if reported_origin != console_origin:
         raise RuntimeError("Console did not report its configured loopback origin")
     if camera_plan is not None:
         camera_binary, camera_path, camera_socket, _ = camera_plan
@@ -899,6 +904,11 @@ def main(argv=None) -> None:
         help="Override the loopback Console HTTP port (1-65535)",
     )
     parser.add_argument(
+        "--no-cpu-isolation",
+        action="store_true",
+        help="Disable automatic and profile-configured CPU affinity pinning for this launch",
+    )
+    parser.add_argument(
         "--capture-readbacks",
         type=Path,
         metavar="DIR",
@@ -930,6 +940,8 @@ def main(argv=None) -> None:
             raise ValueError("--port cannot be combined with --list-poses or --prepare-motion-request")
         if not 1 <= args.port <= 65535:
             raise ValueError("Console port must be between 1 and 65535")
+    if args.no_cpu_isolation and (args.list_poses or args.prepare_motion_request):
+        raise ValueError("--no-cpu-isolation cannot be combined with --list-poses or --prepare-motion-request")
     base_profile = default_profile if args.profile is None else args.profile
     if args.list_poses:
         if args.pose is not None:
@@ -954,6 +966,8 @@ def main(argv=None) -> None:
         profile = load_profile(profile_path, require_checksum=bundled_request)
         if args.port is not None:
             profile["console"]["port"] = args.port
+        if args.no_cpu_isolation:
+            profile["cpu_affinity"] = None
         launch(profile, voice_config=args.voice_config)
 
 

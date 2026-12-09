@@ -15,7 +15,7 @@ from build.integrity import read_sha256sums, sha256_bytes
 from build.locked_json import json_object
 
 
-DEFAULT_POSE = "bipedal-home"
+DEFAULT_POSE_FALLBACK = "default"
 POSE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SCENE_MEMBER = Path("scene/scene.json")
 RELAY_MEMBER = "bin/onboard-realtime-relay"
@@ -70,10 +70,22 @@ def resolve_extends_path(extends: object, directory: Path) -> tuple[Path, Path]:
     return relative, candidate
 
 
+def default_pose_name(base_profile: Path) -> str:
+    try:
+        profile = json.loads(base_profile.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return DEFAULT_POSE_FALLBACK
+    name = profile.get("pose_name") if isinstance(profile, dict) else None
+    if isinstance(name, str) and POSE_NAME.fullmatch(name):
+        return name
+    return DEFAULT_POSE_FALLBACK
+
+
 def available_poses(root: Path) -> list[str]:
     poses = set()
-    if (root / "profile.json").is_file():
-        poses.add(DEFAULT_POSE)
+    base = root / "profile.json"
+    if base.is_file():
+        poses.add(default_pose_name(base))
     directory = root / "payload" / "start-profiles"
     if directory.is_dir():
         for entry in directory.iterdir():
@@ -85,7 +97,7 @@ def available_poses(root: Path) -> list[str]:
 def resolve_pose_profile(base_profile: Path, pose: object) -> Path:
     if not isinstance(pose, str) or not POSE_NAME.fullmatch(pose):
         raise ValueError(f"Invalid start pose name: {pose}")
-    if pose == DEFAULT_POSE and base_profile.is_file():
+    if base_profile.is_file() and pose == default_pose_name(base_profile):
         return base_profile
     root = base_profile.parent
     candidate = root / "payload" / "start-profiles" / pose / "profile.json"
@@ -329,7 +341,13 @@ def payload_members(profile: dict) -> dict[Path, str]:
     members = {}
     for name, digest in pins.items():
         path = Path(name)
-        if path.is_absolute() or not path.parts or ".." in path.parts:
+        if (
+            path.is_absolute()
+            or not path.parts
+            or ".." in path.parts
+            or "\\" in name
+            or path.as_posix() != name
+        ):
             raise ValueError(f"Invalid simulation payload member: {name}")
         if path != SCENE_MEMBER and path.is_relative_to(SCENE_MEMBER.parent):
             raise ValueError("Simulation scene members are declared by the scene manifest")
@@ -370,8 +388,11 @@ def stage_payload(profile: dict, run: Path, *, stage_scene=None, description_man
                 raise ValueError(f"Simulation payload member is unavailable: {path}") from error
             if not resolved.is_relative_to(source):
                 raise ValueError(f"Simulation payload member resolves outside its source: {path}")
-            if installed.is_symlink() or installed.parent.is_symlink():
-                raise ValueError(f"Simulation payload member cannot be opened safely: {path}")
+            cursor = source
+            for part in path.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ValueError(f"Simulation payload member cannot be opened safely: {path}")
             if path == SCENE_MEMBER:
                 target.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 staged_scene = stage_scene(resolved, expected, target)

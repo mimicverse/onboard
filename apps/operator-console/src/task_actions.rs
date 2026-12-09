@@ -438,12 +438,13 @@ impl MotionActions {
         let predecessor = request.header("X-Motion-Predecessor");
         let driver = if action.is_manual() {
             let token = request.header("X-Motion-Session");
-            let authorized = ctx.owner.and_then(|owner| match predecessor {
-                Some(number) if ctx.simulation.is_some() => {
-                    owner.successor(token?, number.parse().ok()?)
+            let parsed_predecessor = predecessor.map(|number| number.parse::<u64>().ok());
+            let authorized = ctx.owner.and_then(|owner| match parsed_predecessor {
+                Some(Some(from)) => {
+                    owner.authorize_run(token, Some(from), ctx.simulation.is_some())
                 }
-                None if !owner.switching() => owner.authorize(token, false),
-                _ => None,
+                Some(None) => None,
+                None => owner.authorize_run(token, None, ctx.simulation.is_some()),
             });
             if !authorized.is_some_and(|(id, skill)| {
                 Some(&id) == submission.request_id.as_ref() && skill == action.selection_id
@@ -471,10 +472,7 @@ impl MotionActions {
                 .simulation
                 .is_some_and(|model| !model.simulation_ready(ctx.deadline))
         {
-            let Some(original) = submission.request_id.clone() else {
-                return Ok(problem(400, "An original task submission ID is required."));
-            };
-            match ctx.task.query_task(TaskQuery::Submission(original)) {
+            match ctx.task.query_task(TaskQuery::Submission(id.clone())) {
                 // The original remains idempotent after its own skill takes Control.
                 Ok(_) => {}
                 Err(ClientError::Rejected(failure))
@@ -941,12 +939,7 @@ impl Action {
 
     fn matches_release(&self, release: Option<&ReleaseRef>) -> bool {
         release.is_some_and(|release| {
-            release
-                .sha256
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-                == self.library_sha256
+            onboard_operator_client::hex_lower(&release.sha256) == self.library_sha256
         })
     }
 
@@ -994,7 +987,7 @@ fn original(principal: String, window: Option<AdmissionWindow>) -> Result<Reques
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)
         .map_err(|error| anyhow!("Create task request identity: {error}"))?;
-    let operation_id = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let operation_id = onboard_operator_client::hex_lower(&bytes);
     Ok(RequestId {
         principal,
         operation_id,

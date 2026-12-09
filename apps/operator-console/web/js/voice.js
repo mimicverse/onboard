@@ -157,7 +157,7 @@ export function initVoice() {
       void sendCamera(round, source, signal)
         .catch(() => {})
         .finally(() => {
-          pendingImage = undefined;
+          if (pendingImage === job) pendingImage = undefined;
         });
     }, 0);
   }
@@ -267,8 +267,9 @@ export function initVoice() {
   const play = (encoded) => {
     if (!encoded || player?.state !== "running") return;
     const pcm = Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0));
+    if (pcm.length < 2) return;
     const view = new DataView(pcm.buffer);
-    const audio = player.createBuffer(1, pcm.length / 2, 24000);
+    const audio = player.createBuffer(1, Math.floor(pcm.length / 2), 24000);
     const samples = audio.getChannelData(0);
     for (let index = 0; index < samples.length; index++) {
       samples[index] = view.getInt16(index * 2, true) / 32768;
@@ -466,7 +467,7 @@ export function initVoice() {
           if (playbackRemaining > 0) {
             schedulePoll(round, marker, playbackRemaining);
           } else {
-            await round.run;
+            await Promise.resolve(round.run).catch(() => {});
             if (!current()) return;
             previousTurn = { input: you.textContent, reply: assistant.textContent };
             turn = undefined;

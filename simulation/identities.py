@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from simulation.profiles import camera_provider_settings
@@ -44,10 +45,145 @@ def select_socket_root(run: Path, resources) -> Path:
     return Path(resources.enter_context(TemporaryDirectory(dir="/tmp", prefix="ob-"))).resolve(strict=True)
 
 
-def cpu_placement(profile: dict, allowed: set[int]) -> tuple[str, set[int], set[int]] | None:
-    if "cpu_affinity" not in profile:
+def _find_taskset() -> str | None:
+    search_parts: list[str] = []
+    for chunk in (os.environ.get("PATH", ""), os.defpath, "/usr/local/bin"):
+        for entry in chunk.split(os.pathsep):
+            if entry and entry not in search_parts:
+                search_parts.append(entry)
+    return shutil.which("taskset", path=os.pathsep.join(search_parts))
+
+
+def _parse_cpu_list(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            cpus.update(range(int(lo_s), int(hi_s) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _read_sysfs_int(path: Path) -> int:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _read_cpu_topology(allowed: set[int]) -> tuple[list[set[int]], dict[int, tuple[int, int]]]:
+    """Return physical-core sibling groups intersecting `allowed` and per-CPU `(capacity, max_freq)`."""
+    sys_cpu = Path("/sys/devices/system/cpu")
+    perf: dict[int, tuple[int, int]] = {}
+    seen: set[int] = set()
+    groups: list[set[int]] = []
+    for cpu in sorted(allowed):
+        cpu_dir = sys_cpu / f"cpu{cpu}"
+        perf[cpu] = (
+            _read_sysfs_int(cpu_dir / "cpu_capacity"),
+            _read_sysfs_int(cpu_dir / "cpufreq" / "cpuinfo_max_freq"),
+        )
+        if cpu in seen:
+            continue
+        siblings_path = cpu_dir / "topology" / "thread_siblings_list"
+        try:
+            siblings = _parse_cpu_list(siblings_path.read_text(encoding="utf-8")) & allowed
+        except (OSError, ValueError):
+            siblings = {cpu}
+        if not siblings:
+            siblings = {cpu}
+        seen.update(siblings)
+        groups.append(siblings)
+    return groups, perf
+
+
+def _select_default_cpu_sets(allowed: set[int]) -> tuple[set[int], set[int]] | None:
+    """Choose disjoint physical-core CPU sets favoring highest-capacity/frequency P-cores for control."""
+    if len(allowed) < 2:
         return None
+    groups, perf = _read_cpu_topology(allowed)
+    if len(groups) < 2:
+        return None
+    # Rank physical core groups by highest (cpu_capacity, cpuinfo_max_freq), breaking ties deterministically.
+    ranked = sorted(
+        groups,
+        key=lambda group: (
+            max(perf[cpu][0] for cpu in group),
+            max(perf[cpu][1] for cpu in group),
+            -min(group),
+        ),
+        reverse=True,
+    )
+    control: set[int] = set(ranked[0])
+    target_control = 2 if len(allowed) >= 4 else 1
+    if len(control) < target_control and len(ranked) >= 3:
+        control.update(ranked[1])
+    services = allowed - control
+    if not control or not services:
+        return None
+    return control, services
+
+
+def _probe_default_affinity(
+    taskset: str,
+    control: set[int],
+    services: set[int],
+) -> bool:
+    try:
+        saved = os.sched_getaffinity(0)
+    except OSError:
+        return False
+    try:
+        os.sched_setaffinity(0, services)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.sched_setaffinity(0, saved)
+        except OSError:
+            pass
+    try:
+        probe = subprocess.run(
+            [taskset, "--cpu-list", ",".join(map(str, sorted(control))), sys.executable, "-I", "-B", "-c", ""],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def cpu_placement(
+    profile: dict,
+    allowed: set[int],
+    *,
+    allow_default: bool = False,
+) -> tuple[str, set[int], set[int]] | None:
+    if "cpu_affinity" not in profile:
+        if not allow_default or len(allowed) < 2:
+            return None
+        taskset = _find_taskset()
+        if taskset is None:
+            return None
+        resolved = str(Path(taskset).resolve(strict=True))
+        selected = _select_default_cpu_sets(allowed)
+        if selected is None:
+            return None
+        control, services = selected
+        if not _probe_default_affinity(resolved, control, services):
+            print("Default CPU affinity placement unavailable; continuing without CPU pinning.", file=sys.stderr)
+            return None
+        return resolved, control, services
     placement = profile["cpu_affinity"]
+    if placement is None:
+        return None
     if not isinstance(placement, dict) or set(placement) != {"control", "services"}:
         raise ValueError("CPU affinity requires control and services CPU lists")
 
@@ -63,7 +199,7 @@ def cpu_placement(profile: dict, allowed: set[int]) -> tuple[str, set[int], set[
     control, services = mask("control"), mask("services")
     if control & services:
         raise ValueError("Control and services CPU affinity must be disjoint")
-    taskset = shutil.which("taskset")
+    taskset = _find_taskset()
     if taskset is None:
         raise ValueError("CPU affinity requires the Linux taskset utility")
     return str(Path(taskset).resolve(strict=True)), control, services
@@ -120,7 +256,7 @@ def service_directory(path: Path, identity: dict | None, mode: int, *, exist_ok:
         if not exist_ok or path.is_symlink() or not path.is_dir():
             raise
         if identity and path.stat().st_uid != identity["user"]:
-            raise ValueError(f"Persistent service directory has an unexpected owner: {path}")
+            raise ValueError(f"Persistent service directory has an unexpected owner: {path}") from None
     else:
         if identity:
             os.chown(path, identity["user"], identity["group"])

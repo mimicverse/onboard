@@ -39,6 +39,7 @@ struct Runtime {
     schema_version: u32,
     camera_config: PathBuf,
     scene: Scene,
+    /// Validated by `deny_unknown_fields` and forwarded raw to `render.py`.
     #[serde(rename = "head_axes_enabled")]
     _head_axes_enabled: bool,
     world_binding: String,

@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 */
 
-import { call, canControl, element, nextOperation } from "./api.js";
+import { BROWSER_READ_TIMEOUT_MS, call, canControl, element, nextOperation } from "./api.js";
 import { services } from "./bus.js";
 
 const RECORDING_LABELS = {
@@ -96,7 +96,11 @@ export function initRecorder() {
         (teaching ? `/teaching/${requestedRelease}` : "") +
         (playback ? `/playback/${operation}` : "");
       const headers = playback ? { "X-Control-Session": control.session } : undefined;
-      const { status, value } = await call(path, { method, headers });
+      const { status, value } = await call(path, {
+        method,
+        headers,
+        signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+      });
       if (!isCurrent()) return;
       if (status !== 200) {
         state.textContent = playback ? `${value.detail} · ${operation}` : value.detail;

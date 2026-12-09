@@ -324,7 +324,7 @@ def project_head_axes(control, run):
     return head_names
 
 
-def project_operator_joint(settings, control, uid, head_names, *, allow_shared_role_uid=False):
+def project_operator_joint(settings, control, uid, *, allow_shared_role_uid=False):
     if not isinstance(settings, dict) or settings.keys() != {"mode", "source", "observation"}:
         raise ValueError("Invalid simulation operator joint settings")
     if uid is None:
@@ -366,9 +366,6 @@ def project_operator_joint(settings, control, uid, head_names, *, allow_shared_r
         "--observation-socket",
         observation_socket,
     ]
-    if head_names is not None:
-        pitch, yaw, roll = head_names
-        argv.extend(["--head-axes", yaw, pitch, roll])
     return argv
 
 

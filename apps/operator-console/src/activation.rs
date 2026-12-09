@@ -42,18 +42,41 @@ pub(super) fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-pub(super) fn serve(listener: UnixListener, task: &TaskHttp<'_>, timeout: Duration) -> Result<()> {
+pub(super) fn serve(listener: UnixListener, task: &TaskHttp<'_>, timeout: Duration) {
     let motion = task.motion.as_ref().map(MotionActions::projection);
     for connection in listener.incoming() {
-        let mut connection = connection.context("accept Console activation readiness")?;
-        connection.set_write_timeout(Some(timeout))?;
+        let mut connection = match connection {
+            Ok(connection) => connection,
+            Err(error) => {
+                if matches!(error.raw_os_error(), Some(libc::EBADF | libc::EINVAL)) {
+                    eprintln!("Console activation readiness listener closed: {error}");
+                    break;
+                }
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) {
+                    eprintln!("Console activation readiness accept: {error}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+        };
+        if let Err(error) = connection.set_write_timeout(Some(timeout)) {
+            if !matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) {
+                eprintln!("Console activation readiness timeout: {error}");
+            }
+            continue;
+        }
         let response = json!({
             "motion": motion,
             "task": preflight(task, timeout),
         });
         let _ = serde_json::to_writer(&mut connection, &response);
     }
-    Ok(())
 }
 
 fn preflight(task: &TaskHttp<'_>, timeout: Duration) -> Value {
@@ -66,11 +89,7 @@ fn preflight(task: &TaskHttp<'_>, timeout: Duration) -> Value {
     match client.preflight(0) {
         Ok(report) => match (report.window, report.release) {
             (Some(window), Some(release)) if release.sha256.len() == 32 => {
-                let sha256: String = release
-                    .sha256
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                let sha256 = onboard_operator_client::hex_lower(&release.sha256);
                 json!({
                     "state": "open",
                     "generation": window.generation,

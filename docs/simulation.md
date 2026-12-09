@@ -52,7 +52,7 @@ In the **Skill** panel, **Reset** uses the starting pose declared for the select
 
 | Skill in the Web Console | `--pose` name | Start profile |
 | --- | --- | --- |
-| Bipedal Walk | *(default)* | `profile.json` |
+| Bipedal Walk | `bipedal-home` *(default)* | `profile.json` |
 | Quadrupedal Walk | `quadrupedal-home` | `payload/start-profiles/quadrupedal-home/profile.json` |
 | Bipedal to Quadrupedal Transition | `bipedal-transition` | `payload/start-profiles/bipedal-transition/profile.json` |
 | Quadrupedal to Bipedal Transition | `quadrupedal-transition` | `payload/start-profiles/quadrupedal-transition/profile.json` |
@@ -102,12 +102,13 @@ the projection directory and manifest digest using `--description` and
 ## Build from source
 
 Open **Build from source** on the matching [Onboard Release](https://github.com/mimicverse/onboard/releases).
-Use its `release-inputs.json` and guides to obtain the three source revisions,
-build environment, four versioned SDK archives and approved runtime inputs.
-Follow those guides to build the Web Console, Realtime relay, Robot Control and Skill Runtime
-and assemble them with the matching profiles, models and skills.
+Use `release-inputs.json` to obtain the exact source commits for `onboard-robot-control`,
+`onboard-skill-execution`, and `onboard`, the four versioned SDK `.crate` archives, and the
+published geometry and policy inputs, then follow the commands listed in that release note to
+build the four Linux executables (`onboard-console`, `onboard-realtime-relay`,
+`onboard-simulation-control`, and `onboard-skill-execution-runtime`) from source.
 
-To match an existing runtime, use the per-program source commits and binary digests in `release.json`. The Console and the relay build from the same Onboard revision. To verify and seal a desktop simulation release archive, run `python3 -m build.release_assets seal`. Note that repository PR checks validate Rust SDK contracts (`ci/consumer`) and compile application binaries (`apps/tests/check.sh` uses `--build-only` unless `ONBOARD_TASK_RUNTIME` is supplied); full end-to-end locomotion execution is verified against the assembled simulation release archive.
+To match an existing runtime, use the per-program source commits and binary digests in `release.json`. The Console and the relay build from the same Onboard revision. To verify and seal a desktop simulation release archive, run `python3 -m build.release_assets seal`. Repository CI verifies Rust SDK contracts (`apps/tests/control-sdk-peer.sh` and `apps/tests/sdk-consumer.sh`) and runs paired Task API host/Wasm integration checks (`ONBOARD_TASK_RUNTIME` + `ONBOARD_TASK_FIXTURE_WASM`); local `apps/tests/check.sh` falls back to `--build-only` when those variables are unset. Full end-to-end locomotion execution is verified against the assembled simulation release archive.
 
 ## Simulation Profile
 
@@ -117,7 +118,7 @@ The launcher reads a JSON profile with `schema_version: 1`. Build it from the re
 | --- | --- |
 | `runtime_directory`, `state_directory` | Runtime parent and persistent directory for original Task and Control ledgers and service logs. The launcher creates missing directories automatically and places Unix sockets in a short ephemeral directory when the runtime path would exceed Linux's socket limit. In multi-UID mode, service accounts must be able to traverse the runtime parent. |
 | `startup_timeout_ms`, `shutdown_timeout_ms` | Bounds for startup phases and supervised shutdown. |
-| `cpu_affinity` | Optional, disjoint nonempty `control` and `services` Linux CPU lists within the launcher's current mask. Control, policy inference, and the plant use `control`. The launcher, UI, services, and Rust snapshot and motion observers use `services`. |
+| `cpu_affinity` | Optional, disjoint nonempty `control` and `services` Linux CPU lists within the launcher's current mask (or `null` to disable pinning). Control, policy inference, and the plant use `control`; the launcher, UI, services, and Rust snapshot and motion observers use `services`. When omitted during live simulation on hosts with at least two physical cores and `taskset`, the launcher automatically prefers the highest-capacity/frequency physical cores for `control` and assigns the remaining non-sibling CPUs to `services` (pass `--no-cpu-isolation` to disable default pinning without editing a checksum-locked profile). This is best-effort affinity placement, not exclusive kernel core reservation. |
 | `executables` | Absolute or Profile-relative paths for `control` and `console`. Provide `skill` when enabling skills. The bundled relay is resolved from the package manifest. For a source launch, install the relay alongside the Console executable. Use an absolute path for `s2_node` when configured. |
 | `browser` | Optional. Supply an argument array starting with the browser's absolute executable path. The launcher expands `{profile}` to a separate browser directory and appends the loopback URL. |
 | `console` | Loopback `port`, HTTP `workers`, and `io_timeout_ms`. Pass `--port <1-65535>` to `simulation/launch.py` to override the loopback port at startup without editing a checksum-locked profile. A Web Console configured for motion needs at least three HTTP workers for regular requests, withdrawal, and device readback. |
@@ -200,7 +201,7 @@ measured state settles. `receiver_handoff` blends the Quadrupedal to Bipedal
 Transition policy into zero-command Bipedal Walk once the measured state
 settles. Both rules require `settling` limits for duration, timeout, gravity,
 angular speed, and sample continuity. `receiver_handoff` also requires
-`receiver_mode`, `duration`, and `standing_joint_error_rad`, and uses the
+`receiver_mode`, `duration`, and `bipedal_joint_error_rad`, and uses the
 receiving mode's posture envelope during the blend. Control records completion when
 the device adopts the corresponding command. A finite plan can use
 `fixed_pose` with a receiving mode, a duration, and a compensation factor.
@@ -461,7 +462,7 @@ If a skill still controls the robot, the Console requests its release before res
 
 You can still cancel a protected run or one that has already handed back
 control while its original generation remains eligible. A pending receipt
-or `Closed(false)` leaves handback unconfirmed.
+or `Outcome::Closed { handed_back: false, .. }` leaves handback unconfirmed.
 
 After a browser reload in the same simulation, open **Run details**. If the
 Console reconnects to the original run, **Check device release** reads its

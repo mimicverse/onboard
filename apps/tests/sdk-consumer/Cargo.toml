@@ -9,4 +9,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-onboard-task-api = "=0.1.0"
+onboard-task-api = "=0.1.1"

@@ -223,7 +223,7 @@ impl Relay {
                 Self::validate_context(&context)?;
                 let mut bytes = [0_u8; 16];
                 getrandom::fill(&mut bytes).map_err(|error| anyhow!(error.to_string()))?;
-                let ticket: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                let ticket = hex_lower(&bytes);
                 ensure!(
                     !turns.contains_key(&ticket),
                     "Realtime turn ticket collision"
@@ -455,11 +455,7 @@ fn main() -> Result<()> {
     profile.validate(check.unwrap_or_else(|| unsafe { libc::geteuid() }))?;
     let endpoint = qwen::Endpoint::new(&profile.endpoint, &profile.model, &profile.voice)?;
     if check.is_some() {
-        let checksum: String = digest(&SHA256, &source)
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let checksum = hex_lower(digest(&SHA256, &source).as_ref());
         println!(
             "{}",
             json!({"config_sha256": checksum,
@@ -472,6 +468,15 @@ fn main() -> Result<()> {
             .build()?
             .block_on(run(profile, endpoint))
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    text
 }
 
 #[cfg(test)]

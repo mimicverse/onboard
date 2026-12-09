@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
+import contextlib
 import gzip
 import io
+import json
 from pathlib import Path
 import subprocess
 import tarfile
@@ -10,8 +12,9 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
-from build import motion_profile, release_assets as release
+from build import motion_profile, release_assets as release, verify_release_ci
 from simulation.control_supply import BYTECODE_HEADER, CONTROL_REPOSITORY
 
 
@@ -301,6 +304,275 @@ class ReleaseAssetsTest(unittest.TestCase):
         with patch.object(release, 'checkout_identity', return_value=identity):
             with self.assertRaisesRegex(ValueError, 'Training inputs are not runtime assets'):
                 release.seal(args)
+
+    def test_seal_rejects_members_outside_simulation_root_prefix(self):
+        args, identity = self._build_valid_seal_fixture(skill_state='candidate')
+        members = []
+        with tarfile.open(args.simulation, 'r:gz') as archive:
+            for item in archive.getmembers():
+                extracted = archive.extractfile(item)
+                if extracted is not None:
+                    members.append((item.name, extracted.read()))
+        members.append(('stray-outside/payload.bin', b'unverified'))
+        raw = tar_data(*members)
+        args.simulation.write_bytes(gzip.compress(raw.getvalue(), mtime=0))
+        with patch.object(release, 'checkout_identity', return_value=identity):
+            with self.assertRaisesRegex(ValueError, 'members outside onboard-simulation/'):
+                release.seal(args)
+
+    def test_seal_rejects_non_directory_simulation_root_member(self):
+        args, identity = self._build_valid_seal_fixture(skill_state='candidate')
+        members = [('onboard-simulation', b'not-a-directory')]
+        with tarfile.open(args.simulation, 'r:gz') as archive:
+            for item in archive.getmembers():
+                extracted = archive.extractfile(item)
+                if extracted is not None:
+                    members.append((item.name, extracted.read()))
+        raw = tar_data(*members)
+        args.simulation.write_bytes(gzip.compress(raw.getvalue(), mtime=0))
+        with patch.object(release, 'checkout_identity', return_value=identity):
+            with self.assertRaisesRegex(ValueError, 'root member must be a directory'):
+                release.seal(args)
+
+    def test_verify_release_ci_gate_enforces_latest_green_runs_and_consumed_sdks(self):
+        commits = {
+            'mimicverse/onboard-robot-control': '1' * 40,
+            'mimicverse/onboard-skill-execution': '2' * 40,
+            'mimicverse/onboard': '3' * 40,
+        }
+        sdk_dir = self.root / 'sdks'
+        sdk_dir.mkdir()
+        sdk_names = (
+            'onboard-hardware-sdk-0.12.2.crate',
+            'onboard-robot-control-sdk-0.2.0.crate',
+            'onboard-skill-execution-sdk-0.1.1.crate',
+            'onboard-task-api-0.1.1.crate',
+        )
+        assets = {}
+        digests = {}
+        for name in sdk_names:
+            payload = f'crate:{name}'.encode()
+            (sdk_dir / name).write_bytes(payload)
+            digests[name] = release.digest(payload)
+            assets[name] = {'bytes': len(payload), 'sha256': digests[name]}
+        runtime_bytes = b'runtime-tarball'
+        (sdk_dir / 'onboard-v0.4.1-linux-x86_64.tar.gz').write_bytes(runtime_bytes)
+
+        release_inputs = {
+            'handoff_state': 'protected-main',
+            'source_revisions': {repo: {'commit': sha} for repo, sha in commits.items()},
+            'publication': {
+                'tag': 'v0.4.1',
+                'runtime': {
+                    'name': 'onboard-v0.4.1-linux-x86_64.tar.gz',
+                    'bytes': len(runtime_bytes),
+                    'sha256': release.digest(runtime_bytes),
+                },
+            },
+            'assets': assets,
+        }
+
+        def all_green(repo, workflow, sha):
+            return [{'id': 99, 'run_attempt': 1, 'head_sha': sha, 'event': 'push', 'head_branch': 'main',
+                     'status': 'completed', 'conclusion': 'success', 'html_url': f'https://example/{repo}'}]
+
+        expected_by_repo = {
+            'mimicverse/onboard-robot-control': {
+                'onboard-hardware-sdk-0.12.2.crate': digests['onboard-hardware-sdk-0.12.2.crate'],
+            },
+            'mimicverse/onboard-skill-execution': {
+                'onboard-robot-control-sdk-0.2.0.crate': digests['onboard-robot-control-sdk-0.2.0.crate'],
+            },
+            'mimicverse/onboard': dict(digests),
+        }
+
+        def matching_sdks(repo, run_id):
+            return dict(expected_by_repo[repo])
+
+        verified = verify_release_ci.verify_release_gate(
+            release_inputs, sdk_dir=sdk_dir, fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+        )
+        self.assertEqual(len(verified), 3)
+
+        # Protected-main must reject pull_request or non-main branch runs.
+        def pr_only(repo, workflow, sha):
+            return [{'id': 99, 'run_attempt': 1, 'head_sha': sha, 'event': 'pull_request', 'head_branch': 'feat',
+                     'status': 'completed', 'conclusion': 'success'}]
+
+        with self.assertRaisesRegex(ValueError, 'No GitHub Actions main push run'):
+            verify_release_ci.verify_release_gate(
+                release_inputs, sdk_dir=sdk_dir, fetch_runs=pr_only, fetch_run_sdks=matching_sdks,
+            )
+
+        # Candidate uses source_candidates (not source_revisions); mismatched keys are rejected.
+        candidate_inputs = {
+            'handoff_state': 'candidate',
+            'source_candidates': {repo: {'commit': sha} for repo, sha in commits.items()},
+            'assets': assets,
+        }
+        with self.assertRaisesRegex(ValueError, 'Unsupported handoff_state'):
+            verify_release_ci.verify_release_gate(
+                candidate_inputs, sdk_dir=sdk_dir, fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+            )
+        self.assertEqual(
+            len(verify_release_ci.verify_release_gate(
+                candidate_inputs, sdk_dir=sdk_dir, allow_candidate=True,
+                fetch_runs=pr_only, fetch_run_sdks=matching_sdks,
+            )),
+            3,
+        )
+        mismatched_candidate = candidate_inputs | {'source_revisions': release_inputs['source_revisions']}
+        with self.assertRaisesRegex(ValueError, 'must not contain'):
+            verify_release_ci.verify_release_gate(
+                mismatched_candidate, sdk_dir=sdk_dir, allow_candidate=True,
+                fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+            )
+
+        # An older green run must NEVER mask a newer failed run on the same SHA.
+        def green_then_red(repo, workflow, sha):
+            if repo == 'mimicverse/onboard':
+                return [
+                    {'id': 99, 'run_attempt': 1, 'head_sha': sha, 'event': 'push', 'head_branch': 'main',
+                     'status': 'completed', 'conclusion': 'success'},
+                    {'id': 100, 'run_attempt': 1, 'head_sha': sha, 'event': 'push', 'head_branch': 'main',
+                     'status': 'completed', 'conclusion': 'failure'},
+                ]
+            return all_green(repo, workflow, sha)
+
+        with self.assertRaisesRegex(ValueError, 'Latest GitHub Actions run did not pass'):
+            verify_release_ci.verify_release_gate(
+                release_inputs, sdk_dir=sdk_dir, fetch_runs=green_then_red, fetch_run_sdks=matching_sdks,
+            )
+
+        # Mismatched or unexpected SDK set consumed by a passing CI run must be rejected.
+        def wrong_ci_sdk(repo, run_id):
+            return expected_by_repo[repo] | {'onboard-hardware-sdk-0.12.2.crate': '0' * 64}
+
+        with self.assertRaisesRegex(ValueError, 'consumed mismatched SDK'):
+            verify_release_ci.verify_release_gate(
+                release_inputs, sdk_dir=sdk_dir, fetch_runs=all_green, fetch_run_sdks=wrong_ci_sdk,
+            )
+
+        def extra_ci_sdk(repo, run_id):
+            return expected_by_repo[repo] | {'extra-crate-0.0.1.crate': 'f' * 64}
+
+        with self.assertRaisesRegex(ValueError, 'unexpected SDK set'):
+            verify_release_ci.verify_release_gate(
+                release_inputs, sdk_dir=sdk_dir, fetch_runs=all_green, fetch_run_sdks=extra_ci_sdk,
+            )
+
+        # Publish entrypoint downloads and verifies the actual draft assets and SHA256SUMS before promoting.
+        def write_valid_draft(_tag: str, dest: Path) -> None:
+            sums = []
+            for item in sorted(sdk_dir.iterdir()):
+                data = item.read_bytes()
+                (dest / item.name).write_bytes(data)
+                sums.append(f'{release.digest(data)}  {item.name}')
+            inputs_bytes = json.dumps(release_inputs).encode('utf-8')
+            (dest / 'release-inputs.json').write_bytes(inputs_bytes)
+            sums.append(f'{release.digest(inputs_bytes)}  release-inputs.json')
+            (dest / 'SHA256SUMS').write_text('\n'.join(sorted(sums)) + '\n', encoding='utf-8')
+
+        def write_tampered_draft(_tag: str, dest: Path) -> None:
+            write_valid_draft(_tag, dest)
+            (dest / 'onboard-v0.4.1-linux-x86_64.tar.gz').write_bytes(b'tampered-tarball')
+
+        def write_missing_sums_draft(_tag: str, dest: Path) -> None:
+            write_valid_draft(_tag, dest)
+            (dest / 'SHA256SUMS').unlink()
+
+        promoted: list[str] = []
+        with self.assertRaisesRegex(ValueError, 'Archive size mismatch'):
+            verify_release_ci.publish_draft_release(
+                release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+                fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+                download_draft=write_tampered_draft, promote=promoted.append,
+            )
+        self.assertEqual(promoted, [])
+        with self.assertRaisesRegex(ValueError, 'missing SHA256SUMS'):
+            verify_release_ci.publish_draft_release(
+                release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+                fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+                download_draft=write_missing_sums_draft, promote=promoted.append,
+            )
+        self.assertEqual(promoted, [])
+        with self.assertRaisesRegex(ValueError, 'Latest GitHub Actions run did not pass'):
+            verify_release_ci.publish_draft_release(
+                release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+                fetch_runs=green_then_red, fetch_run_sdks=matching_sdks,
+                download_draft=write_valid_draft, promote=promoted.append,
+            )
+        self.assertEqual(promoted, [])
+        with self.assertRaisesRegex(ValueError, 'consumed mismatched SDK'):
+            verify_release_ci.publish_draft_release(
+                release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+                fetch_runs=all_green, fetch_run_sdks=wrong_ci_sdk,
+                download_draft=write_valid_draft, promote=promoted.append,
+            )
+        self.assertEqual(promoted, [])
+        verify_release_ci.publish_draft_release(
+            release_inputs, tag='v0.4.1', release_dir=sdk_dir,
+            fetch_runs=all_green, fetch_run_sdks=matching_sdks,
+            download_draft=write_valid_draft, promote=promoted.append,
+        )
+        self.assertEqual(promoted, ['v0.4.1'])
+
+        # fetch_github_run_sdks must select the highest artifact id (newest attempt, not oldest).
+        def zip_bytes(line: str) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as zf:
+                zf.writestr('consumed-sdk-sha256.txt', line + '\n')
+            return buf.getvalue()
+
+        good_line = f"{digests['onboard-hardware-sdk-0.12.2.crate']}  /tmp/onboard-hardware-sdk-0.12.2.crate"
+        bad_line = f"{'0' * 64}  /tmp/onboard-hardware-sdk-0.12.2.crate"
+
+        def fake_gh(cmd, **kwargs):
+            endpoint = cmd[2]
+            if '/artifacts?' in endpoint:
+                return json.dumps({
+                    'total_count': 2,
+                    'artifacts': [
+                        {'id': 500, 'name': verify_release_ci.CONSUMED_SDK_ARTIFACT, 'expired': False},
+                        {'id': 100, 'name': verify_release_ci.CONSUMED_SDK_ARTIFACT, 'expired': False},
+                    ],
+                })
+            if endpoint.endswith('/500/zip'):
+                return zip_bytes(good_line)
+            if endpoint.endswith('/100/zip'):
+                return zip_bytes(bad_line)
+            raise AssertionError(f'unexpected endpoint {endpoint}')
+
+        with patch.object(verify_release_ci.subprocess, 'check_output', side_effect=fake_gh):
+            parsed = verify_release_ci.fetch_github_run_sdks('mimicverse/onboard-robot-control', 99)
+        self.assertEqual(
+            parsed, {'onboard-hardware-sdk-0.12.2.crate': digests['onboard-hardware-sdk-0.12.2.crate']},
+        )
+
+        # CLI main() rejects --publish-draft + --allow-candidate and succeeds on valid inputs.
+        inputs_file = self.root / 'release-inputs.json'
+        inputs_file.write_text(json.dumps(release_inputs), encoding='utf-8')
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            self.assertEqual(
+                verify_release_ci.main([
+                    '--inputs', str(inputs_file), '--sdk-dir', str(sdk_dir),
+                    '--allow-candidate', '--publish-draft', 'v0.4.1',
+                ]),
+                1,
+            )
+        self.assertIn('--publish-draft cannot be combined with --allow-candidate', stderr_buf.getvalue())
+        stdout_buf = io.StringIO()
+        with (
+            patch.object(verify_release_ci, 'fetch_github_workflow_runs', side_effect=lambda r, w, s, **_: all_green(r, w, s)),
+            patch.object(verify_release_ci, 'fetch_github_run_sdks', side_effect=lambda r, i, **_: matching_sdks(r, i)),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            self.assertEqual(
+                verify_release_ci.main(['--inputs', str(inputs_file), '--sdk-dir', str(sdk_dir)]),
+                0,
+            )
+        self.assertEqual(len(json.loads(stdout_buf.getvalue())['verified']), 3)
 
     def test_dirty_checkout_is_rejected(self):
         def git(*args):

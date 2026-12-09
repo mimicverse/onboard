@@ -88,11 +88,28 @@ export async function launchBrowserSession({ browser, evidence, flags, scenario 
       }
     });
 
+    socket.addEventListener("close", () => {
+      for (const [id, waiter] of pending) {
+        pending.delete(id);
+        clearTimeout(waiter.timeout);
+        waiter.reject(new Error("Chrome DevTools socket closed"));
+      }
+    });
+
     const send = (method, params = {}) => new Promise((resolve, reject) => {
       const id = ++sequence;
-      const timeout = setTimeout(() => reject(new Error(`No reply to ${method}`)), 6000);
+      const timeout = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`No reply to ${method}`));
+      }, 6000);
       pending.set(id, { resolve, reject, timeout });
-      socket.send(JSON.stringify({ id, method, params }));
+      try {
+        socket.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        pending.delete(id);
+        clearTimeout(timeout);
+        reject(error);
+      }
     });
     const evaluate = async (expression, awaitPromise = false) => {
       const result = await send("Runtime.evaluate", { expression, awaitPromise, returnByValue: true });

@@ -197,6 +197,11 @@ fn serve(
     let mut bytes = [0; 8192];
     let mut size = 0;
     loop {
+        if size == bytes.len() {
+            return problem(431, "Request headers exceed the Console limit.")
+                .boxed()
+                .raw_print(&mut connection, HTTPVersion(1, 0), &[], false, None);
+        }
         let previous = size;
         let length = connection.read(&mut bytes[size..])?;
         if length == 0 {
@@ -210,10 +215,24 @@ fn serve(
             break;
         }
     }
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
-    let Ok(httparse::Status::Complete(header_end)) = request.parse(&bytes[..size]) else {
-        return Ok(());
+    let header_end = match request.parse(&bytes[..size]) {
+        Ok(httparse::Status::Complete(header_end)) => header_end,
+        Err(httparse::Error::TooManyHeaders) => {
+            return problem(431, "Request has too many headers.")
+                .boxed()
+                .raw_print(&mut connection, HTTPVersion(1, 0), &[], false, None);
+        }
+        _ => {
+            return problem(400, "Malformed HTTP request.").boxed().raw_print(
+                &mut connection,
+                HTTPVersion(1, 0),
+                &[],
+                false,
+                None,
+            );
+        }
     };
     let (Some(method), Some(path)) = (request.method, request.path) else {
         return Ok(());

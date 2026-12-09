@@ -25,48 +25,80 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check hardware-neutral disclosure hygiene
-        run: python3 -B ci/check_disclosure.py --repo .
-      - name: Lint shell scripts, web ES modules, and Python syntax
+      - name: Load optional private disclosure rules
+        env:
+          DISCLOSURE_RULES_JSON: ${{ secrets.DISCLOSURE_RULES_JSON }}
         run: |
-          shellcheck apps/build/application.sh apps/tests/*.sh
-          find apps/operator-console/web apps/tests -type f \( -name '*.js' -o -name '*.mjs' \) -print0 \
-            | xargs -0 -n1 node --check
-          find build ci simulation tests apps/tests -type f -name '*.py' -print0 \
-            | xargs -0 python3 -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), p) for p in sys.argv[1:]]'
+          if [[ -n "$DISCLOSURE_RULES_JSON" ]]; then
+            rules_file="$RUNNER_TEMP/disclosure-rules.json"
+            printf '%s\n' "$DISCLOSURE_RULES_JSON" > "$rules_file"
+            printf 'DISCLOSURE_RULES_FILE=%s\n' "$rules_file" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: "26.8.1"
       - name: Fetch the locked SDK archives
         env:
           GH_TOKEN: ${{ github.token }}
-          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.0' }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.1' }}
         run: |
           sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
           gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
             --pattern 'onboard-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
+          (cd "$sdk_dir" && sha256sum onboard-*.crate | sort) > "$RUNNER_TEMP/consumed-sdk-sha256.txt"
+          cat "$RUNNER_TEMP/consumed-sdk-sha256.txt"
           printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
-      - name: Prepare Recorder verification Python environment
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: consumed-sdk-sha256
+          path: ${{ runner.temp }}/consumed-sdk-sha256.txt
+          if-no-files-found: error
+      - name: Build paired Skill Execution read-only fixture host and Wasm
+        run: |
+          skill_commit=$(python3 -B -c 'import tomllib; print(tomllib.load(open("build/inputs/skill-execution.toml", "rb"))["source_commit"])')
+          skill_checkout="$RUNNER_TEMP/onboard-skill-execution"
+          git init "$skill_checkout"
+          git -C "$skill_checkout" fetch --depth 1 https://github.com/mimicverse/onboard-skill-execution.git "$skill_commit"
+          git -C "$skill_checkout" checkout --detach FETCH_HEAD
+          (
+            cd "$skill_checkout"
+            python3 -B ci/prepare.py
+            cargo fetch --manifest-path fixtures/read-only-host/Cargo.toml --locked
+            cargo build --manifest-path fixtures/read-only-host/Cargo.toml --locked --offline --release \
+              --bin read-only-fixture-host --target-dir "$RUNNER_TEMP/skill-host-target"
+            fixture_stage=$(mktemp -d "$RUNNER_TEMP/skill-fixture.XXXXXX")
+            mkdir -p "$fixture_stage"/{sdk,task-api}
+            cp fixtures/sdk-consumers/workspace.Cargo.toml.in "$fixture_stage/Cargo.toml"
+            cp -R fixtures/sdk-consumers/{Cargo.lock,client,skill} "$fixture_stage/"
+            cp rust-toolchain.toml "$fixture_stage/"
+            shopt -s nullglob
+            sdk_crates=("$ONBOARD_SDK_DIR"/onboard-skill-execution-sdk-*.crate)
+            task_crates=("$ONBOARD_SDK_DIR"/onboard-task-api-*.crate)
+            if [[ ${#sdk_crates[@]} != 1 || ${#task_crates[@]} != 1 ]]; then
+              echo "Expected one onboard-skill-execution-sdk and one onboard-task-api crate in ONBOARD_SDK_DIR" >&2
+              exit 1
+            fi
+            tar -xzf "${sdk_crates[0]}" --strip-components=1 -C "$fixture_stage/sdk"
+            tar -xzf "${task_crates[0]}" --strip-components=1 -C "$fixture_stage/task-api"
+            cargo build --manifest-path "$fixture_stage/Cargo.toml" --locked --release \
+              -p observation-skill-fixture --target wasm32-unknown-unknown --target-dir "$fixture_stage/target"
+            install -m755 "$RUNNER_TEMP/skill-host-target/release/read-only-fixture-host" "$RUNNER_TEMP/read-only-fixture-host"
+            install -m644 "$fixture_stage/target/wasm32-unknown-unknown/release/observation_skill_fixture.wasm" \
+              "$RUNNER_TEMP/observation_skill_fixture.wasm"
+          )
+          printf 'ONBOARD_TASK_RUNTIME=%s\n' "$RUNNER_TEMP/read-only-fixture-host" >> "$GITHUB_ENV"
+          printf 'ONBOARD_TASK_FIXTURE_WASM=%s\n' "$RUNNER_TEMP/observation_skill_fixture.wasm" >> "$GITHUB_ENV"
+      - name: Prepare Python verification environment
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3.12-venv
+          sudo apt-get install -y --no-install-recommends python3.12-venv python3.12-dev
           python3.12 -m venv "$RUNNER_TEMP/recorder-venv"
           "$RUNNER_TEMP/recorder-venv/bin/pip" install --only-binary=:all: --require-hashes -r apps/tests/reader-requirements.txt
           printf 'RECORDER_CHECK_PYTHON=%s\n' "$RUNNER_TEMP/recorder-venv/bin/python" >> "$GITHUB_ENV"
-      - name: Verify paired applications and SDK peer
+          printf 'PYO3_PYTHON=%s\n' "$(command -v python3.12)" >> "$GITHUB_ENV"
+      - name: Run full repository verification
         env:
           CARGO_ARCHIVES_FETCH: "1"
         run: |
           rustup show active-toolchain
-          apps/tests/check.sh
-          stage=$(mktemp -d)
-          trap 'rm -rf -- "$stage"' EXIT
-          bash -euo pipefail -c '
-            source apps/build/application.sh
-            select_application console
-            prepare_application "$1"
-            export CARGO_TARGET_DIR="$1/target"
-            application_cargo clippy --config "$1/cargo.toml" --locked --offline --all-targets -- -D warnings
-            application_cargo --config "$1/cargo.toml" test --locked --offline --all-targets
-          ' _ "$stage"
-          apps/tests/control-sdk-peer.sh "$RUNNER_TEMP/control-sdk-peer"
-      - name: Verify simulation launcher and release tooling tests
-        run: |
-          python3 -B -m unittest tests/test_simulation_launch.py tests/test_simulation_export.py tests/test_release_assets.py
+          ci/check.sh

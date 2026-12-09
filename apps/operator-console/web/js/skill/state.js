@@ -154,7 +154,7 @@ export class SkillStore {
     this.previousWorld = undefined;
     this.catalog = new Map();
     this.manualActions = new Set();
-    this.switchFeedback = new Map();
+    this.switchFeedback = new Set();
     this.lease = undefined;
     this.support = undefined;
     this.deviceFeedback = undefined;

@@ -103,12 +103,7 @@ impl Config {
             }
             _ => bail!("Tactile source does not match the configured kind"),
         };
-        let binding: String = header
-            .binding
-            .id
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let binding = crate::hex_lower(&header.binding.id);
         Ok(Subscription {
             socket,
             decoder: header.source.into_owned(),

@@ -18,7 +18,7 @@ import { gimbalPitchReference } from "../observations.js";
 import { GIMBAL_AXES } from "./session.js";
 
 export function createJogController(store, sessionCtrl, callbacks) {
-  const { scope, status, jogJoint, jogPosition, jogTarget, headButtons, headJoints } = store.dom;
+  const { scope, status, jogJoint, jogPosition, jogTarget, headButtons } = store.dom;
 
   function showJogOutcome(response, number) {
     const outcome = element("control-outcome");
@@ -309,15 +309,11 @@ export function createJogController(store, sessionCtrl, callbacks) {
 
   headButtons.forEach((button, axis) =>
     button.addEventListener("click", () => {
-      if (store.session?.scope === "gimbal") {
-        if (store.headAxis === GIMBAL_AXES[axis]) return;
-        store.cancelSlider();
-        store.headAxis = GIMBAL_AXES[axis];
-        updateJogRange();
-        callbacks.redraw();
-      } else {
-        void selectJoint(headJoints[axis]);
-      }
+      if (store.session?.scope !== "gimbal" || store.headAxis === GIMBAL_AXES[axis]) return;
+      store.cancelSlider();
+      store.headAxis = GIMBAL_AXES[axis];
+      updateJogRange();
+      callbacks.redraw();
     }),
   );
 

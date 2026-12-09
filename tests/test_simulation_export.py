@@ -21,7 +21,7 @@ from simulation.export_release import (
     BINARIES, stage_binaries, stage_scene_files, validate_desktop_browser, validate_onnx_runtime_payload,
     tree_inventory, validate_start_profile_payloads,
 )
-from simulation.launch import packaged_realtime_relay, require_deployment_voice, stage_payload
+from simulation.profiles import packaged_realtime_relay, require_deployment_voice, stage_payload
 from simulation.python_runtime import verify_sourceless_tree
 
 

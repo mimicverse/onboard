@@ -306,6 +306,12 @@ impl<'a> SkillCommands<'a> {
         Ok(retained < self.capacity.get())
     }
 
+    fn voice_catalog_sha256(&self) -> &str {
+        self.voice_revision
+            .strip_prefix('v')
+            .unwrap_or(&self.voice_revision)
+    }
+
     pub fn resolve(&self, turn: &Turn, deadline: Instant) -> Result<Option<SelectedMotion>> {
         let response: Resolution = self.relay.exchange_frame(
             &Resolve {
@@ -319,7 +325,7 @@ impl<'a> SkillCommands<'a> {
             "Realtime relay returned another browser turn"
         );
         Ok(response.selection.filter(|selection| {
-            (selection.catalog_sha256.as_deref() == Some(&self.voice_revision[1..])
+            (selection.catalog_sha256.as_deref() == Some(self.voice_catalog_sha256())
                 || matches!(selection.motion, Motion::Cancel))
                 && match &selection.motion {
                     Motion::Start { skill_id } => self.skills.get(skill_id).is_some_and(|skill| {
@@ -480,7 +486,7 @@ impl RelayClient {
                 .and(active)
                 .map(|(id, _)| format!("{:x}", Sha256::digest(id.encode_to_vec())));
             let context = Box::new(CapabilityContext {
-                catalog_sha256: commands.map(|commands| commands.voice_revision[1..].to_owned()),
+                catalog_sha256: commands.map(|commands| commands.voice_catalog_sha256().to_owned()),
                 run_request_sha256,
                 skills: BTreeMap::new(),
                 start_available: false,

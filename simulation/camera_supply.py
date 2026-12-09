@@ -78,6 +78,7 @@ def build_camera(output):
         subprocess.run(
             [
                 sys.executable,
+                "-B",
                 CHECKOUT / "build/archives.py",
                 "prepare",
                 WORKSPACE / "Cargo.lock",
@@ -87,6 +88,15 @@ def build_camera(output):
             stdout=sys.stderr,
         )
         target = work / "target"
+        cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+        encoded_rustflags = "\x1f".join(
+            (
+                f"--remap-path-prefix={WORKSPACE}=/build/simulation-camera",
+                f"--remap-path-prefix={work / 'registry'}=/build/cargo",
+                f"--remap-path-prefix={target}=/build/target",
+                f"--remap-path-prefix={cargo_home}=/build/cargo-home",
+            )
+        )
         subprocess.run(
             [
                 "cargo",
@@ -102,7 +112,13 @@ def build_camera(output):
             ],
             check=True,
             stdout=sys.stderr,
-            env=os.environ | {"PYO3_PYTHON": sys.executable, "CARGO_TARGET_DIR": str(target)},
+            env=os.environ
+            | {
+                "PYO3_PYTHON": sys.executable,
+                "CARGO_TARGET_DIR": str(target),
+                "CARGO_INCREMENTAL": "0",
+                "CARGO_ENCODED_RUSTFLAGS": encoded_rustflags,
+            },
         )
         source = target / CAMERA_TARGET / "release" / CAMERA_EXECUTABLE
         if not is_linux_x86_64_elf(source.read_bytes()):

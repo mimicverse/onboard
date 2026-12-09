@@ -14,7 +14,7 @@ import {
 } from "./api.js";
 import { services } from "./bus.js";
 
-export const startingStandConfirmed = "Returned to the starting posture.";
+export const initialPoseConfirmed = "Returned to the starting posture.";
 
 const connection = element("connection");
 const mode = element("lookup-mode");
@@ -39,7 +39,7 @@ export const setTaskInputValue = (value) => {
   taskInput.value = value;
 };
 
-export function setConnection(state, text) {
+function setConnection(state, text) {
   if (isConsoleChanged()) {
     state = "unavailable";
     text = "Reload required";
@@ -64,7 +64,7 @@ function scheduleRuntimeRetry() {
   }
 }
 
-export function markStale() {
+function markStale() {
   currentLookup = undefined;
   if (!element("result").hidden) {
     const status = element("result-status");
@@ -230,14 +230,14 @@ export function transferText(transfer) {
   return `Grant ${transfer.grant} (generation ${transfer.device_generation}) transferred to grant ${transfer.successor_grant} (generation ${transfer.successor_generation}).`;
 }
 
-export function returnedToStand(receipt) {
-  return receipt?.state === "confirmed" && receipt.returned_to_starting_stand === true;
+export function returnedToInitialPose(receipt) {
+  return receipt?.state === "confirmed" && receipt.returned_to_initial_pose === true;
 }
 
 export function cancellationText(receipt, label = "Explicit cancellation") {
   return [
     `${label} ${receipt.number} · ${receipt.state}`,
-    returnedToStand(receipt) && startingStandConfirmed,
+    returnedToInitialPose(receipt) && initialPoseConfirmed,
     receipt.evidence,
   ]
     .filter(Boolean)
@@ -321,8 +321,11 @@ export function readHandback(id, fresh = false, deadline = 0) {
     return pending.catch(() => undefined).then(() => readHandback(id, true, deadline));
   }
   if (!pendingHandbacks.has(key)) {
+    const timeoutMs = deadline
+      ? Math.max(1, Math.min(BROWSER_READ_TIMEOUT_MS, Math.ceil(deadline - performance.now())))
+      : BROWSER_READ_TIMEOUT_MS;
     const request = call(`/api/task-handbacks/${encodeURIComponent(id)}`, {
-      signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     }).finally(() => pendingHandbacks.delete(key));
     pendingHandbacks.set(key, request);
   }
@@ -355,11 +358,14 @@ async function lookup() {
   try {
     const reply =
       kind === "task"
-        ? await call(`/api/tasks/${encodeURIComponent(taskInput.value)}`)
+        ? await call(`/api/tasks/${encodeURIComponent(taskInput.value)}`, {
+            signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+          })
         : await call(`/api/original/${kind}`, {
             method: "POST",
             headers: { "Content-Type": "application/octet-stream" },
             body: originalInput.files[0],
+            signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
           });
     if (currentLookup !== request) return;
     if (reply.status === 200) {

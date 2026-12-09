@@ -16,7 +16,7 @@ anyhow = "1"
 libc = "0.2"
 mcap = { version = "0.26", default-features = false }
 onboard-operator-client = { path = "../operator-client" }
-onboard-robot-control-sdk = "=0.1.0"
+onboard-robot-control-sdk = "=0.2.0"
 prost = "0.14"
 prost-reflect = "0.16"
 prost-types = "0.14"
