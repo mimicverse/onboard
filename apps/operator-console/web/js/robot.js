@@ -378,7 +378,7 @@ export function initRobot() {
       out vec4 pixel;
       void main() {
         if (picking) { pixel = vec4(color, 1.0); return; }
-        if (pass == 3) { pixel = vec4(1.0, 0.80, 0.38, 1.0); return; }
+        if (pass == 3) { pixel = vec4(0.98, 0.76, 0.30, 1.0); return; }
         if (pass == 1 || pass == 2) {
           vec2 minorCell = surface.xy / 0.10;
           vec2 minorWidth = max(fwidth(minorCell), vec2(0.0001));
@@ -393,19 +393,19 @@ export function initRobot() {
           float majorFade = 1.0 - smoothstep(0.08, 0.50, max(majorWidth.x, majorWidth.y));
 
           float checker = mod(floor(minorCell.x) + floor(minorCell.y), 2.0);
-          vec3 bg = vec3(0.106, 0.055, 0.129);
-          vec3 floorColor = vec3(0.135, 0.076, 0.165)
-            + vec3(0.011, 0.006, 0.014) * checker * minorFade
-            + vec3(0.056, 0.038, 0.068) * minorGrid * minorFade
-            + vec3(0.118, 0.086, 0.138) * majorGrid * majorFade;
+          vec3 bg = vec3(0.102, 0.098, 0.118);
+          vec3 floorColor = vec3(0.133, 0.129, 0.153)
+            + vec3(0.010, 0.010, 0.012) * checker * minorFade
+            + vec3(0.052, 0.051, 0.060) * minorGrid * minorFade
+            + vec3(0.105, 0.102, 0.118) * majorGrid * majorFade;
 
           vec2 axisWidth = max(fwidth(surface.xy), vec2(0.0001));
           float xAxis = (1.0 - smoothstep(0.0, 1.5, abs(surface.y) / axisWidth.y))
             * step(0.0, surface.x) * (1.0 - smoothstep(0.25, 0.55, surface.x));
           float yAxis = (1.0 - smoothstep(0.0, 1.5, abs(surface.x) / axisWidth.x))
             * step(0.0, surface.y) * (1.0 - smoothstep(0.25, 0.55, surface.y));
-          floorColor = mix(floorColor, vec3(0.84, 0.39, 0.48), xAxis * 0.65);
-          floorColor = mix(floorColor, vec3(0.38, 0.74, 0.65), yAxis * 0.65);
+          floorColor = mix(floorColor, vec3(0.80, 0.38, 0.42), xAxis * 0.65);
+          floorColor = mix(floorColor, vec3(0.32, 0.72, 0.62), yAxis * 0.65);
 
           if (pass == 2) floorColor *= 0.42;
           float fog = smoothstep(1.4, 7.2, 1.0 / gl_FragCoord.w);
@@ -419,15 +419,15 @@ export function initRobot() {
         float key = max(dot(n, keyDir), 0.0);
         float fill = max(dot(n, fillDir), 0.0);
         float hemi = 0.5 + 0.5 * n.z;
-        vec3 ambient = mix(vec3(0.27, 0.23, 0.30), vec3(0.47, 0.44, 0.48), hemi);
+        vec3 ambient = mix(vec3(0.25, 0.25, 0.27), vec3(0.46, 0.46, 0.48), hemi);
         vec3 halfRaw = keyDir + v;
         float spec = length(halfRaw) > 1e-4
           ? pow(max(dot(n, normalize(halfRaw)), 0.0), 28.0) * 0.14
           : 0.0;
         float fresnel = clamp(1.0 - dot(n, v), 0.0, 1.0);
         float rim = fresnel * fresnel * fresnel * 0.16;
-        vec3 lit = color * (ambient + vec3(0.60, 0.57, 0.53) * key + vec3(0.20, 0.16, 0.24) * fill)
-          + vec3(1.0, 0.945, 0.863) * (spec + rim);
+        vec3 lit = color * (ambient + vec3(0.58, 0.57, 0.55) * key + vec3(0.19, 0.20, 0.22) * fill)
+          + vec3(0.96, 0.96, 0.98) * (spec + rim);
         pixel = vec4(min(lit, vec3(1.0)), 1.0);
       }`,
     );
@@ -577,7 +577,7 @@ export function initRobot() {
       const width = gl.drawingBufferWidth;
       const height = gl.drawingBufferHeight;
       if (!width || !height) return;
-      gl.clearColor(...(picking ? [0, 0, 0, 1] : [0.106, 0.055, 0.129, 1]));
+      gl.clearColor(...(picking ? [0, 0, 0, 1] : [0.102, 0.098, 0.118, 1]));
       gl.uniform1i(uniforms.picking, picking);
       gl.viewport(0, 0, width, height);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -645,7 +645,7 @@ export function initRobot() {
             ((index >> 16) & 255) / 255,
           );
         } else if (selected && pickNames[index] === selected) {
-          gl.uniform3f(uniforms.color, 0.38, 0.78, 0.68);
+          gl.uniform3f(uniforms.color, 0.28, 0.72, 0.62);
         } else {
           gl.uniform3f(uniforms.color, ...color.slice(0, 3));
         }
