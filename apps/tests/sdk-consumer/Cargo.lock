@@ -61,7 +61,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "onboard-task-api"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f0db404b39e9f276d5d4daa3fcf1077698e3e7206d7a6180208ef592aa487b0"
+checksum = "525f1699a712993b60f845c20d21f493edca790f67306ae95d19911541ef3ad7"
 dependencies = [
  "prost",
  "rustix",

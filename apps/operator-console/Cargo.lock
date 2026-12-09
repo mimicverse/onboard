@@ -217,7 +217,7 @@ dependencies = [
 name = "onboard-robot-control-sdk"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85c05ea71b7107eebd58e58366bbc7889b864309bc97fc34bf512181b4565db0"
+checksum = "2df16e8eb99682ba1ce9d8fe3cea1ebbc0bb14946fe4b8da78dd4b6789e7f93c"
 dependencies = [
  "rustix",
  "serde",
@@ -228,7 +228,7 @@ dependencies = [
 name = "onboard-skill-execution-sdk"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "103767379f6cc7711c39ac46c0a311ab4223ce5478d70997a76ce2caddc0c523"
+checksum = "6ddd3129a320d4c54e5836b215ee4726d99322e9c212a5f1e54703f457e36dfa"
 dependencies = [
  "onboard-task-api",
  "prost",
@@ -238,7 +238,7 @@ dependencies = [
 name = "onboard-task-api"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f0db404b39e9f276d5d4daa3fcf1077698e3e7206d7a6180208ef592aa487b0"
+checksum = "525f1699a712993b60f845c20d21f493edca790f67306ae95d19911541ef3ad7"
 dependencies = [
  "prost",
  "rustix",
