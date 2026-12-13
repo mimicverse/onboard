@@ -811,7 +811,7 @@ fn valid_https_origin(origin: &str) -> bool {
 
 pub(super) const USAGE: &str = "\
 Usage:
-  onboard-console [check-config [--http-routes | --motion | --activation]] \\
+  onboard-console [check-config [--motion | --activation]] \\
       <http-address> [<runtime-socket>] <io-timeout-ms> --http-workers <count> [OPTIONS]
   onboard-console -h | --help
   onboard-console -V | --version

@@ -13,13 +13,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use onboard_hardware_sdk::{
-    camera::{FOURCC_H264, FOURCC_HEVC, FOURCC_MJPG, FOURCC_NV12, FRAME_FLAG_KEYFRAME},
+    camera::FRAME_FLAG_KEYFRAME,
     provider::{MAX_IDENTITY_BYTES, STREAM_PREFIX_BYTES, camera as wire},
 };
 
 use crate::{ObservationEnd, unix_socket};
-
-pub const NV12: &str = "NV12";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
@@ -37,15 +35,6 @@ impl Format {
             b"H264" => Some(Self::H264),
             b"HEVC" => Some(Self::H265),
             _ => None,
-        }
-    }
-
-    pub fn fourcc(self) -> [u8; 4] {
-        match self {
-            Self::Nv12 => FOURCC_NV12,
-            Self::Mjpeg => FOURCC_MJPG,
-            Self::H264 => FOURCC_H264,
-            Self::H265 => FOURCC_HEVC,
         }
     }
 
@@ -167,7 +156,6 @@ impl Config {
 
 pub struct Binding {
     pub format: Format,
-    pub fourcc: [u8; 4],
     pub width: u32,
     pub height: u32,
     pub stride: u32,
@@ -284,7 +272,6 @@ fn binding(header: wire::Header<'_>, config: &Config) -> Result<(Binding, usize)
     Ok((
         Binding {
             format,
-            fourcc: header.fourcc,
             width: header.width,
             height: header.height,
             stride: header.stride,

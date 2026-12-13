@@ -617,8 +617,6 @@ def seal(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    names = commands.add_parser('linux-release-name', help='Print the release title, tag, platform, and archive name as JSON')
-    names.add_argument('--release-version', required=True, help='Onboard release version without the v prefix')
     models = commands.add_parser('project-model-packages', help='Project standalone URDF and MJCF release archives')
     for kind in ('urdf', 'mjcf'):
         models.add_argument('--' + kind, type=Path, required=True)
@@ -633,9 +631,6 @@ def main():
     sim_seal.add_argument('--simulation-materials-sha256', required=True)
     args = parser.parse_args()
     try:
-        if args.command == 'linux-release-name':
-            print(encoded(linux_release_names(args.release_version)).decode(), end='')
-            return
         run = {'project-model-packages': project_model_packages, 'seal': seal}
         print(run[args.command](args))
     except (

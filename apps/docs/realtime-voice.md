@@ -14,7 +14,7 @@ Assistant voice is optional. It requires a configured Realtime relay, network ac
 1. Open the Console on loopback or at its configured HTTPS origin. Select **Voice**, allow microphone access, and wait for **Listening**.
 2. Speak naturally over the single full-duplex WebSocket stream (`/api/realtime/ws`). The Console streams 16 kHz mono PCM16 audio up to the relay and plays 24 kHz mono PCM16 assistant audio back as it arrives.
 3. Speaking while the assistant is replying triggers instant barge-in: the Console stops local playback immediately and the relay cancels the active upstream response.
-4. **You** shows what the provider heard. **Assistant** shows its reply. Open **Voice details** to mute or unmute **Monitor audio**, send an optional text message over the same live stream, and inspect the latest **Action** and **Outcome**.
+4. **You** shows what the provider heard. **Assistant** shows its reply. Open **Voice details** to mute or unmute **Monitor audio**, send an optional text message over the same live stream, and inspect the latest **Model action** and **Execution feedback**.
 
 Turning off **Monitor audio** mutes local speaker playback while keeping the microphone and live stream active. Turning off **Voice** closes the WebSocket session, releases the microphone, retires pending voice tickets, and releases any voice-held motor or gimbal control lease.
 
@@ -43,7 +43,7 @@ The provider can also receive available skill descriptions, a summary of the act
 
 ## Configure a directly managed relay
 
-Run `onboard-realtime-relay serve --config <profile.json>` under its dedicated service UID. The version 1 profile requires `socket`, `console_uid`, `endpoint`, `model`, `voice`, `io_timeout_ms`, `turn_timeout_ms`, and `max_turns`.
+Run `onboard-realtime-relay serve --config <profile.json>` under its dedicated service UID. The version 1 profile requires `socket`, `console_uid`, `endpoint`, `model`, `voice`, `io_timeout_ms`, and `max_turns`.
 
 Supply the approved Realtime WebSocket endpoint (`wss://...`), model, voice, and optional ASR model in the profile. The relay appends the `model` query parameter and uses the deployment's TLS trust store. Provide the API token through the service manager's `realtime-api-token` credential in `$CREDENTIALS_DIRECTORY`. Keep it out of the profile and browser.
 

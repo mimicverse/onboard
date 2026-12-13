@@ -16,16 +16,6 @@ def packet(payload: bytes, missing: int = 0) -> bytes:
     return pack(">I", 1 + len(payload) + missing) + b"\x01" + payload
 
 
-def read_packet(stream):
-    size = stream.read(4)
-    if not size:
-        return None
-    assert len(size) == 4
-    payload = stream.read(int.from_bytes(size, "big"))
-    assert len(payload) == int.from_bytes(size, "big") and payload[:1] == b"\x01"
-    return payload[1:]
-
-
 @contextmanager
 def listen(path, handle):
     class Handler(BaseRequestHandler):

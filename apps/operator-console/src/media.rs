@@ -71,12 +71,6 @@ impl MediaHub {
                 None => ResponseAction::Reply(problem(404, "Camera preview is unavailable.")),
             };
         }
-        if path == server::CAMERA_MJPEG_PATH {
-            return match &self.main_camera {
-                Some(feed) => feed.stream_mjpeg(),
-                None => ResponseAction::Reply(problem(404, "Camera preview is unavailable.")),
-            };
-        }
         if path == server::CAMERA_PATH {
             return ResponseAction::Reply(match &self.main_camera {
                 Some(feed) => feed.snapshot_response(deadline),
@@ -84,12 +78,6 @@ impl MediaHub {
             });
         }
         if let Some(rest) = path.strip_prefix(server::TACTILE_CAMERA_PREFIX) {
-            if let Some(side) = rest.strip_suffix("/api/media/camera/stream.mjpeg") {
-                return match self.tactile_cameras.get(side) {
-                    Some(feed) => feed.stream_mjpeg(),
-                    None => ResponseAction::Reply(problem(404, "Tactile camera is unavailable.")),
-                };
-            }
             if let Some(side) = rest.strip_suffix("/api/media/camera") {
                 return ResponseAction::Reply(match self.tactile_cameras.get(side) {
                     Some(feed) => feed.snapshot_response(deadline),
@@ -196,7 +184,6 @@ pub(crate) struct CameraFeed {
     state: Arc<Mutex<FeedState>>,
     changed: Arc<Condvar>,
     fmp4_tx: broadcast::Sender<EncodedChunk>,
-    mjpeg_tx: broadcast::Sender<Bytes>,
     timeout: Duration,
 }
 
@@ -205,16 +192,13 @@ impl CameraFeed {
         let state = Arc::new(Mutex::new(FeedState::default()));
         let changed = Arc::new(Condvar::new());
         let (fmp4_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let (mjpeg_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let worker_state = Arc::clone(&state);
         let worker_changed = Arc::clone(&changed);
         let worker_fmp4 = fmp4_tx.clone();
-        let worker_mjpeg = mjpeg_tx.clone();
         thread::Builder::new().name(name.into()).spawn(move || {
             let is_active = |s: &FeedState| {
                 s.viewed.is_some_and(|at| at.elapsed() < timeout)
                     || worker_fmp4.receiver_count() > 0
-                    || worker_mjpeg.receiver_count() > 0
             };
             loop {
                 {
@@ -274,9 +258,6 @@ impl CameraFeed {
                                 codec: codec_str,
                                 fragment: Bytes::from(frag),
                             });
-                        }
-                        if format == Format::Mjpeg && worker_mjpeg.receiver_count() > 0 {
-                            let _ = worker_mjpeg.send(Bytes::copy_from_slice(&frame.pixels));
                         }
                         let now = Instant::now();
                         let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,7 +328,6 @@ impl CameraFeed {
             state,
             changed,
             fmp4_tx,
-            mjpeg_tx,
             timeout,
         })
     }
@@ -509,50 +489,6 @@ impl CameraFeed {
         ResponseAction::Stream {
             content_type: "video/mp4".into(),
             headers,
-            rx,
-        }
-    }
-
-    fn stream_mjpeg(&self) -> ResponseAction {
-        let Some(slot) = StreamSlot::try_acquire() else {
-            return ResponseAction::Reply(problem(503, "Maximum live video streams reached."));
-        };
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.viewed = Some(Instant::now());
-            self.changed.notify_all();
-        }
-        let mut sub = self.mjpeg_tx.subscribe();
-        let (tx, rx) = mpsc::channel::<Bytes>(8);
-        let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
-            let _slot = slot;
-            loop {
-                match sub.recv().await {
-                    Ok(jpeg) => {
-                        if let Ok(mut g) = state.lock() {
-                            g.viewed = Some(Instant::now());
-                        }
-                        let mut part = Vec::with_capacity(jpeg.len() + 96);
-                        let header = format!(
-                            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                            jpeg.len()
-                        );
-                        part.extend_from_slice(header.as_bytes());
-                        part.extend_from_slice(&jpeg);
-                        part.extend_from_slice(b"\r\n");
-                        if tx.send(Bytes::from(part)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-        ResponseAction::Stream {
-            content_type: "multipart/x-mixed-replace; boundary=frame".into(),
-            headers: Vec::new(),
             rx,
         }
     }

@@ -202,7 +202,7 @@ pub fn vision_command(socket_path: &Path, command: &str, deadline: Instant) -> R
         "Vision tactile socket path must be absolute"
     );
     ensure!(
-        matches!(command, "status" | "confirm_reference" | "reset"),
+        matches!(command, "status" | "confirm_reference" | "reset_tracking"),
         "Unsupported vision tactile command"
     );
     let mut socket = unix_socket::connect(socket_path).context("Connect to vision tactile")?;

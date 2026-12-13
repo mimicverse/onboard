@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     control::{
         self, Control, EmergencyStop, EmergencyStopLatched, GimbalCommand, GimbalJointTarget,
-        JogOperation, JointPosition, PlaybackDispatch, TeachingMode,
+        JogOperation, PlaybackDispatch, TeachingMode,
     },
     media::MediaHub,
     observation::Sources,
@@ -165,11 +165,9 @@ enum ConsoleRoute<'a> {
         body: &'static str,
     },
     SystemGet,
-    InfoGet,
     AudioGet,
     AudioPost,
     AudioUpload,
-    SetupStatus,
     SetupImuLevelCheck,
     SetupSelfTest,
     Recorder,
@@ -203,9 +201,6 @@ impl<'a> ConsoleRoute<'a> {
         if method == "GET" && path == "/api/v1/system" {
             return Self::SystemGet;
         }
-        if method == "GET" && path == "/api/v1/info" {
-            return Self::InfoGet;
-        }
         if method == "GET" && path == "/api/audio" {
             return Self::AudioGet;
         }
@@ -214,9 +209,6 @@ impl<'a> ConsoleRoute<'a> {
         }
         if method == "POST" && path == "/api/audio/upload" {
             return Self::AudioUpload;
-        }
-        if method == "GET" && path == "/api/setup/status" {
-            return Self::SetupStatus;
         }
         if method == "POST" && path == "/api/setup/imu/level-check" {
             return Self::SetupImuLevelCheck;
@@ -299,10 +291,8 @@ fn is_motion_post_path(path: &str) -> bool {
 #[derive(Clone, Copy)]
 enum ControlAction {
     JogAcquire,
-    JogAcquireMulti,
     JogHold,
     JogPosition,
-    JogPositions,
     PlaybackAcquire,
     PlaybackHold,
     PlaybackSubmit,
@@ -320,10 +310,8 @@ impl ControlAction {
     fn parse(route: &str, action: &str) -> Option<Self> {
         match (route, action) {
             ("jog", "acquire") => Some(Self::JogAcquire),
-            ("jog", "acquire-multi") => Some(Self::JogAcquireMulti),
             ("jog", "hold") => Some(Self::JogHold),
             ("jog", "position") => Some(Self::JogPosition),
-            ("jog", "positions") => Some(Self::JogPositions),
             ("playback", "acquire") => Some(Self::PlaybackAcquire),
             ("playback", "hold") => Some(Self::PlaybackHold),
             ("playback", "submit") => Some(Self::PlaybackSubmit),
@@ -342,13 +330,11 @@ impl ControlAction {
     fn kind(self) -> OperationKind {
         match self {
             Self::JogAcquire
-            | Self::JogAcquireMulti
             | Self::PlaybackAcquire
             | Self::TeachingAcquire
             | Self::GimbalAcquire => OperationKind::Acquire,
             Self::JogHold
             | Self::JogPosition
-            | Self::JogPositions
             | Self::PlaybackHold
             | Self::PlaybackSubmit
             | Self::GimbalCalibrate
@@ -376,7 +362,6 @@ pub(super) struct RouteContext {
     pub media: Arc<MediaHub>,
     pub tactile: Arc<TactileHub>,
     pub recorder: Option<RecorderHttp>,
-    pub backend_label: Option<String>,
     pub origin: String,
     pub pages: RenderedPages,
 }
@@ -405,9 +390,6 @@ pub(super) fn handle_at_epoch(
         ),
         ConsoleRoute::StaticAsset { content_type, body } => asset(content_type, body),
         ConsoleRoute::SystemGet => json_reply(200, ctx.system.sample(deadline)),
-        ConsoleRoute::InfoGet => {
-            json_reply(200, ctx.system.info(ctx.backend_label.as_deref(), deadline))
-        }
         ConsoleRoute::AudioGet => json_reply(200, audio.snapshot(deadline)),
         ConsoleRoute::AudioPost => {
             if request.header("Origin") != Some(origin) {
@@ -434,7 +416,6 @@ pub(super) fn handle_at_epoch(
                 Err((code, detail)) => problem(code, &detail),
             }
         }
-        ConsoleRoute::SetupStatus => handle_setup_status(ctx, deadline),
         ConsoleRoute::SetupImuLevelCheck => {
             if request.header("Origin") != Some(origin) {
                 return problem(403, "IMU level check requires a request from this console.");
@@ -621,32 +602,6 @@ pub(super) fn handle_at_epoch(
         ),
         ConsoleRoute::NotFound => problem(404, "This console route is unavailable."),
     }
-}
-
-fn handle_setup_status(ctx: &RouteContext, deadline: Instant) -> HttpResponse {
-    if !ctx.observations.has_expected_body()
-        && let Some(expected) = resolve_expected_body(ctx, deadline)
-    {
-        ctx.observations.set_expected_body(expected);
-    }
-    let obs = ctx
-        .observations
-        .snapshot()
-        .unwrap_or_else(|_| json!({"connected": false}));
-    let torque_safety = obs.get("torque_safety").cloned().unwrap_or(Value::Null);
-    let imu = obs.get("imu_gate").cloned().unwrap_or(Value::Null);
-    json_reply(
-        200,
-        json!({
-            "observations": obs,
-            "torque_safety": torque_safety,
-            "imu_gate": imu,
-            "audio": ctx.audio.snapshot(deadline),
-            "camera": ctx.media.main_health(),
-            "tactile": ctx.tactile.summary(deadline),
-            "system": ctx.system.sample(deadline),
-        }),
-    )
 }
 
 fn handle_setup_imu_level_check(observations: &Sources) -> HttpResponse {
@@ -2031,26 +1986,10 @@ fn manual_operation(
             .filter(|joint| !joint.is_empty())
             .map(|joint| JogOperation::Acquire(joint.into()))
             .ok_or_else(|| problem(400, "Select a joint.")),
-        ControlAction::JogAcquireMulti => {
-            let joints: Vec<String> = serde_json::from_value(control_body(request)?)
-                .map_err(|_| problem(400, "Supply a JSON array of joint names."))?;
-            if joints.is_empty() || joints.iter().any(String::is_empty) {
-                return Err(problem(400, "Select one or more non-empty joint names."));
-            }
-            Ok(JogOperation::AcquireMulti(joints))
-        }
         ControlAction::JogPosition => control_body(request)?
             .as_f64()
             .map(JogOperation::Position)
             .ok_or_else(|| problem(400, "Enter a position in radians.")),
-        ControlAction::JogPositions => {
-            let targets: Vec<JointPosition> = serde_json::from_value(control_body(request)?)
-                .map_err(|_| problem(400, "Supply a JSON array of joint position targets."))?;
-            if targets.is_empty() {
-                return Err(problem(400, "Supply at least one joint position target."));
-            }
-            Ok(JogOperation::Positions(targets))
-        }
         ControlAction::GimbalAcquire => Ok(JogOperation::AcquireGimbal),
         ControlAction::GimbalCalibrate => Ok(JogOperation::Gimbal(GimbalCommand::Calibrate)),
         ControlAction::GimbalHome => Ok(JogOperation::Gimbal(GimbalCommand::Home)),
@@ -4807,7 +4746,6 @@ mod tests {
                 .unwrap(),
             ),
             recorder: None,
-            backend_label: None,
             origin: origin.clone(),
             pages: RenderedPages {
                 index: String::new(),

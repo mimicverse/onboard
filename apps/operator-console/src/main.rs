@@ -44,7 +44,6 @@ use server::{ResponseAction, ServerConfig, json_reply, problem};
 enum Invocation {
     Serve,
     Qualification,
-    HttpRoutes,
     Motion,
     Activation,
 }
@@ -151,11 +150,6 @@ fn main() -> Result<()> {
 
 fn parse_invocation(args: &[OsString]) -> (Invocation, &[OsString]) {
     match args {
-        [flag, projection, rest @ ..]
-            if flag == "check-config" && projection == "--http-routes" =>
-        {
-            (Invocation::HttpRoutes, rest)
-        }
         [flag, projection, rest @ ..] if flag == "check-config" && projection == "--motion" => {
             (Invocation::Motion, rest)
         }
@@ -250,25 +244,6 @@ fn handle_early_check(
     motion: Option<&task_actions::MotionActions>,
 ) -> Result<bool> {
     match invocation {
-        Invocation::HttpRoutes => {
-            let origin = configuration
-                .http
-                .public_origin
-                .context("Set --public-origin for the HTTPS route report")?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema_version": 1,
-                    "public_origin": origin,
-                    "console": {
-                        "upstream_address": configuration.http.listen,
-                        "upstream_host": server::authority(configuration.http.listen),
-                    },
-                    "lanes": [],
-                })
-            );
-            Ok(true)
-        }
         Invocation::Motion => {
             let motion = motion.context("Motion actions are unavailable in this console")?;
             println!("{}", serde_json::to_string(&motion.projection())?);
@@ -541,7 +516,6 @@ fn serve_console(
             media: media_hub,
             tactile: tactile_hub,
             recorder: recorder_http,
-            backend_label: media.backend_label.map(ToOwned::to_owned),
             origin: origin.clone(),
             pages: RenderedPages {
                 index: page,

@@ -25,9 +25,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 pub use jog::Operation as JogOperation;
-pub use onboard_robot_control_sdk::{
-    GimbalCommand, GimbalJointTarget, JointPosition, TeachingMode,
-};
+pub use onboard_robot_control_sdk::{GimbalCommand, GimbalJointTarget, TeachingMode};
 
 #[derive(Clone)]
 pub struct Scope {

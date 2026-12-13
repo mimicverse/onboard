@@ -196,9 +196,7 @@ port (`127.0.0.1:0`) for local software tests.
 ### Configure HTTPS and HTTP workers
 
 To publish the Console through a TLS proxy, set `--public-origin <https-origin>`
-with a fixed private Console port. Run `onboard-console check-config --http-routes`
-with the same application arguments to obtain the public origin and private upstream
-address and host (`lanes` is empty because every route is served on the primary port).
+with a fixed private Console port (every route is served on the primary port).
 
 The proxy validates the public Host, forwards HTTP/1.1 and WebSocket upgrades to the
 private listener, sets the actual upstream Host, and preserves the browser's Origin
