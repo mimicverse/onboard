@@ -5,15 +5,31 @@ SPDX-License-Identifier: GPL-3.0-only
 
 import {
   BROWSER_READ_TIMEOUT_MS,
-  FEEDBACK_REFRESH_MS,
   call,
   consoleInstance,
   element,
   formatMeasurement,
   isConsoleChanged,
+  setText,
   showConsoleRestart,
 } from "./api.js";
 import { services } from "./bus.js";
+
+const TACTILE_REFRESH_MS = 500;
+
+function syncTextList(list, rows) {
+  while (list.children.length > rows.length) {
+    list.lastElementChild.remove();
+  }
+  for (let index = 0; index < rows.length; index++) {
+    let item = list.children[index];
+    if (!item) {
+      item = document.createElement("li");
+      list.append(item);
+    }
+    if (item.textContent !== rows[index]) item.textContent = rows[index];
+  }
+}
 
 function showPreviewState(status, text, state) {
   status.dataset.state = state;
@@ -21,16 +37,269 @@ function showPreviewState(status, text, state) {
   status.hidden = !text;
 }
 
+const FMP4_RECONNECT_EOF_MS = 150;
+const FMP4_RECONNECT_ERR_MIN_MS = 400;
+const FMP4_RECONNECT_ERR_MAX_MS = 2000;
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Play a single fMP4 MSE HTTP stream attempt and automatically re-fetch + re-initialize
+ * `MediaSource` / `SourceBuffer` whenever the server ends the stream (for example after a
+ * same-connection HEVC/AVC SPS codec change) or a transient read interruption occurs.
+ */
+export async function runFmp4ReconnectLoop({
+  signal,
+  shouldStop = () => false,
+  format,
+  fetchStream,
+  attachMediaSource,
+  detachMediaSource,
+  isTypeSupported,
+  onState,
+  eofDelayMs = FMP4_RECONNECT_EOF_MS,
+  errMinDelayMs = FMP4_RECONNECT_ERR_MIN_MS,
+  errMaxDelayMs = FMP4_RECONNECT_ERR_MAX_MS,
+}) {
+  let errBackoffMs = errMinDelayMs;
+  while (!signal.aborted && !shouldStop()) {
+    let resp;
+    try {
+      resp = await fetchStream(signal);
+    } catch {
+      if (signal.aborted || shouldStop()) return;
+      onState("Reconnecting hardware video…", "stale");
+      await sleepAbortable(errBackoffMs, signal);
+      errBackoffMs = Math.min(errBackoffMs * 2, errMaxDelayMs);
+      continue;
+    }
+    if (signal.aborted || shouldStop()) return;
+    if (!resp?.ok || !resp.body) {
+      onState("Hardware video stream unavailable", "unavailable");
+      return;
+    }
+    const serverCodec = resp.headers?.get?.("X-Camera-Codec")?.trim();
+    if (!serverCodec) {
+      onState(`Missing SPS codec metadata for ${format} MSE`, "unavailable");
+      return;
+    }
+    const mime = `video/mp4; codecs="${serverCodec}"`;
+    if (!isTypeSupported(mime)) {
+      onState(`Browser does not support ${format} (${serverCodec}) MSE`, "unavailable");
+      return;
+    }
+    let receivedChunk = false;
+    let outcome = "eof";
+    try {
+      outcome = await attachMediaSource(mime, resp.body, {
+        onFirstChunk: () => {
+          receivedChunk = true;
+          errBackoffMs = errMinDelayMs;
+        },
+        onLive: () => onState(`Live (${format})`, "available"),
+      });
+    } catch {
+      outcome = "error";
+    } finally {
+      detachMediaSource();
+    }
+    if (signal.aborted || shouldStop()) return;
+    if (outcome === "unsupported") {
+      onState("MSE buffer init failed", "unavailable");
+      return;
+    }
+    onState(
+      outcome === "eof" ? "Reinitializing hardware video…" : "Hardware video interrupted",
+      "stale",
+    );
+    const delayMs = outcome === "eof" && receivedChunk ? eofDelayMs : errBackoffMs;
+    if (outcome !== "eof" || !receivedChunk) {
+      errBackoffMs = Math.min(errBackoffMs * 2, errMaxDelayMs);
+    }
+    await sleepAbortable(delayMs, signal);
+  }
+}
+
 function initRemoteCameras(cameraStoppers) {
   for (const source of document.querySelectorAll("[data-preview-origin]")) {
     const panel = source.dataset.previewPanel ? element(source.dataset.previewPanel) : source;
     const mirroredStatus = panel !== source ? element("camera-source-status") : undefined;
     let worker;
+    let fmp4Controller;
+    let fmp4ObjectUrl;
+    let healthTimer;
     const pendingSamples = new Set();
     const cameraToggle = panel.querySelector("button");
     const status = panel.querySelector('[role="status"]');
     const sample = source.querySelector('[id$="-sample"]');
     const origin = source.dataset.previewOrigin;
+    const videoEl = mirroredStatus ? element("camera-video") : null;
+
+    function detachFmp4Element() {
+      if (videoEl) {
+        videoEl.pause();
+        videoEl.removeAttribute("src");
+        videoEl.load();
+        videoEl.hidden = true;
+      }
+      if (fmp4ObjectUrl) {
+        URL.revokeObjectURL(fmp4ObjectUrl);
+        fmp4ObjectUrl = undefined;
+      }
+    }
+
+    function stopFmp4() {
+      if (fmp4Controller) {
+        fmp4Controller.abort();
+        fmp4Controller = undefined;
+      }
+      detachFmp4Element();
+    }
+
+    function stopHealthPoll() {
+      if (healthTimer !== undefined) {
+        clearTimeout(healthTimer);
+        healthTimer = undefined;
+      }
+    }
+
+    async function pollCameraHealth() {
+      if (!mirroredStatus || (!worker && !fmp4Controller) || document.hidden || isConsoleChanged()) {
+        return;
+      }
+      try {
+        const { status: code, value } = await call(`${origin}/api/media/camera/health`, {
+          signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+        });
+        if (code === 200 && value?.connected && sample) {
+          sample.hidden = false;
+          sample.textContent = `${value.codec ?? ""} · ${value.width}×${value.height} · ${value.fps} fps · ${value.bitrate_kbps} kbps · drops ${value.dropped_total}`;
+        }
+      } catch {
+        // Health telemetry is best-effort.
+      } finally {
+        if ((worker || fmp4Controller) && !document.hidden && !isConsoleChanged()) {
+          healthTimer = setTimeout(pollCameraHealth, 2000);
+        }
+      }
+    }
+
+    async function startFmp4Stream(format) {
+      if (!videoEl || typeof MediaSource === "undefined") {
+        showState("Browser lacks MediaSource for hardware video", "unavailable");
+        return;
+      }
+      stopFmp4();
+      const controller = new AbortController();
+      fmp4Controller = controller;
+      await runFmp4ReconnectLoop({
+        signal: controller.signal,
+        shouldStop: () => fmp4Controller !== controller || document.hidden || isConsoleChanged(),
+        format,
+        fetchStream: (signal) =>
+          fetch(
+            `${origin}/api/media/camera/video.mp4?instance=${encodeURIComponent(consoleInstance)}`,
+            { signal },
+          ),
+        isTypeSupported: (mime) => MediaSource.isTypeSupported(mime),
+        onState: (text, state) => {
+          if (!controller.signal.aborted && fmp4Controller === controller) {
+            showState(text, state);
+          }
+        },
+        detachMediaSource: () => detachFmp4Element(),
+        attachMediaSource: (mime, body, { onFirstChunk, onLive }) =>
+          new Promise((resolve) => {
+            const mediaSource = new MediaSource();
+            fmp4ObjectUrl = URL.createObjectURL(mediaSource);
+            videoEl.src = fmp4ObjectUrl;
+            videoEl.hidden = false;
+            const onAbort = () => resolve("aborted");
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            mediaSource.addEventListener(
+              "sourceopen",
+              async () => {
+                let sourceBuffer;
+                try {
+                  sourceBuffer = mediaSource.addSourceBuffer(mime);
+                  sourceBuffer.mode = "segments";
+                } catch {
+                  controller.signal.removeEventListener("abort", onAbort);
+                  resolve("unsupported");
+                  return;
+                }
+                const queue = [];
+                let flushing = false;
+                const flush = () => {
+                  if (
+                    flushing ||
+                    !queue.length ||
+                    sourceBuffer.updating ||
+                    controller.signal.aborted
+                  ) {
+                    return;
+                  }
+                  flushing = true;
+                  try {
+                    if (videoEl.buffered.length > 0) {
+                      const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+                      if (end - videoEl.currentTime > 1.5) videoEl.currentTime = end - 0.1;
+                      const start = videoEl.buffered.start(0);
+                      if (end - start > 10) {
+                        sourceBuffer.remove(start, end - 4);
+                        flushing = false;
+                        return;
+                      }
+                    }
+                    sourceBuffer.appendBuffer(queue.shift());
+                  } catch {
+                    flushing = false;
+                  }
+                };
+                sourceBuffer.addEventListener("updateend", () => {
+                  flushing = false;
+                  flush();
+                });
+                let result = "eof";
+                try {
+                  onLive();
+                  void videoEl.play().catch(() => {});
+                  const reader = body.getReader();
+                  for (;;) {
+                    const { value, done } = await reader.read();
+                    if (done || controller.signal.aborted) break;
+                    onFirstChunk();
+                    if (queue.length < 32) queue.push(value);
+                    flush();
+                  }
+                } catch {
+                  result = "error";
+                } finally {
+                  controller.signal.removeEventListener("abort", onAbort);
+                }
+                resolve(controller.signal.aborted ? "aborted" : result);
+              },
+              { once: true },
+            );
+          }),
+      });
+    }
 
     function showEnabled(enabled) {
       if (mirroredStatus) cameraToggle.setAttribute("aria-pressed", String(enabled));
@@ -47,6 +316,8 @@ function initRemoteCameras(cameraStoppers) {
 
     function stopPreview(text = mirroredStatus ? "" : "Stopped", state = "checking") {
       for (const finish of [...pendingSamples]) finish(undefined);
+      stopHealthPoll();
+      stopFmp4();
       if (worker) {
         worker.terminate();
         worker = undefined;
@@ -89,7 +360,7 @@ function initRemoteCameras(cameraStoppers) {
         stopPreview("Reload this tab to view the camera.", "unavailable");
         return;
       }
-      if (worker) {
+      if (worker || fmp4Controller) {
         stopPreview();
         return;
       }
@@ -108,6 +379,16 @@ function initRemoteCameras(cameraStoppers) {
             showConsoleRestart();
             return;
           }
+          if (data.fmp4 && videoEl) {
+            worker.terminate();
+            worker = undefined;
+            const next = canvas.cloneNode(false);
+            next.hidden = true;
+            canvas.replaceWith(next);
+            void startFmp4Stream(data.format);
+            void pollCameraHealth();
+            return;
+          }
           canvas.hidden = data.sequence == null;
           showState(
             canvas.hidden ? "No current frame" : "Live",
@@ -123,9 +404,14 @@ function initRemoteCameras(cameraStoppers) {
         worker.postMessage({ canvas: surface, consoleInstance, mediaOrigin: origin }, [surface]);
         showState("Connecting", "checking");
         showEnabled(true);
+        if (mirroredStatus) void pollCameraHealth();
       } catch {
         stopPreview("Camera display is unavailable.", "unavailable");
       }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (worker) worker.postMessage({ paused: document.hidden });
     });
   }
 }
@@ -242,7 +528,13 @@ function initTactilePanels() {
     );
     const mask = (value) => `0x${value.toString(16).padStart(4, "0")}`;
 
+    let refreshTimer;
+    let refreshInFlight = false;
+    let stopped = false;
     const refresh = async () => {
+      if (stopped || refreshInFlight || document.hidden || isConsoleChanged()) return;
+      refreshTimer = undefined;
+      refreshInFlight = true;
       try {
         const { status: code, value } = await call(`${address}/api/tactile`, {
           signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
@@ -282,18 +574,22 @@ function initTactilePanels() {
               const contact =
                 sample.pressed_mask == null
                   ? "unknown"
-                  : sample.pressed_mask & (1 << index)
+                  : (BigInt(sample.pressed_mask) & (1n << BigInt(index))) !== 0n
                     ? "pressed"
                     : "released";
               const force =
-                strength.state === "present" ? ` · Strength ${strength.raw[index]} raw` : "";
+                strength.state === "present"
+                  ? Array.isArray(strength.delta) && Number.isFinite(strength.delta[index])
+                    ? ` · Strength ${strength.raw[index]} raw (filt ${strength.filtered?.[index] ?? "—"} · base ${strength.baseline?.[index] ?? "—"} · Δ${strength.delta[index]})`
+                    : ` · Strength ${strength.raw[index]} raw`
+                  : "";
               return `${point} · Index ${index} · Key ${keyCodes[index]} · ${contact}${force}`;
             }),
             ...sample.changes
               .filter((change) => electrodes.has(change.electrode))
               .map(
                 (change) =>
-                  `${electrodes.get(change.electrode)} ${change.pressed ? "pressed" : "released"} · evdev ${change.raw_evdev_ns} ns`,
+                  `${electrodes.get(change.electrode)} ${change.pressed ? "pressed" : "released"} · raw ${change.raw_evdev_ns} ns`,
               ),
           ];
           if (strength.state === "present") {
@@ -307,17 +603,11 @@ function initTactilePanels() {
             );
           }
         }
-        source.textContent = `${identity.stream} · I²C ${identity.bus}:${mask(identity.address)} · ${identity.binding}`;
+        setText(source, `${identity.stream} · I²C ${identity.bus}:${mask(identity.address)} · ${identity.binding}`);
         source.hidden = false;
         reading.hidden = false;
         sampleDetails.hidden = false;
-        samples.replaceChildren(
-          ...rows.map((text) => {
-            const item = document.createElement("li");
-            item.textContent = text;
-            return item;
-          }),
-        );
+        syncTextList(samples, rows);
         const degraded =
           identity.kind === "touch" &&
           (sample.lost_events ||
@@ -326,18 +616,127 @@ function initTactilePanels() {
             sample.strength.over_current ||
             sample.strength.out_of_range_mask);
         status.dataset.state = degraded ? "stale" : "available";
-        status.textContent = degraded ? "Partial reading" : "Current";
+        setText(status, degraded ? "Partial reading" : "Current");
+        if (identity.kind === "touch") {
+          window.dispatchEvent(
+            new CustomEvent("onboard-tactile", {
+              detail: { stream: identity.stream, pressedMask: sample.pressed_mask ?? 0 },
+            }),
+          );
+        }
       } catch {
         status.dataset.state = "stale";
-        status.textContent = "Unavailable";
+        setText(status, "Unavailable");
         source.hidden = true;
         reading.hidden = true;
         sampleDetails.hidden = true;
         samples.replaceChildren();
       } finally {
-        if (!isConsoleChanged()) setTimeout(refresh, FEEDBACK_REFRESH_MS);
+        refreshInFlight = false;
+        if (!stopped && !isConsoleChanged() && !document.hidden) {
+          refreshTimer = setTimeout(refresh, TACTILE_REFRESH_MS);
+        } else {
+          refreshTimer = undefined;
+        }
       }
     };
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+      } else if (!stopped && !isConsoleChanged() && !refreshInFlight && refreshTimer === undefined) {
+        void refresh();
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      stopped = true;
+      clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+    });
+    void refresh();
+  }
+}
+
+function initVisionTactilePanels() {
+  for (const row of document.querySelectorAll("[data-vision-tactile-side]")) {
+    const side = row.dataset.visionTactileSide;
+    const origin = row.dataset.visionTactileOrigin || "";
+    const status = row.querySelector(".tactile-reading");
+    const confirmBtn = row.querySelector(".vision-tactile-confirm");
+    const resetBtn = row.querySelector(".vision-tactile-reset");
+    let timer;
+    let inFlight = false;
+    let stopped = false;
+
+    const render = (value) => {
+      if (!status) return;
+      if (!value || typeof value !== "object") {
+        setText(status, "Unavailable");
+        return;
+      }
+      const state = value.state || (value.ok === false ? "error" : "ready");
+      const detail = value.message || value.detail || (value.reference_ready ? "Reference ready" : "");
+      setText(status, detail ? `${state} · ${detail}` : String(state));
+    };
+
+    const refresh = async () => {
+      if (stopped || document.hidden || isConsoleChanged() || inFlight) return;
+      inFlight = true;
+      try {
+        const { status: code, value } = await call(`${origin}/api/tactile/vision/${encodeURIComponent(side)}`, {
+          signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+        });
+        if (code === 200) render(value);
+        else setText(status, value?.detail || "Unavailable");
+      } catch {
+        setText(status, "Unavailable");
+      } finally {
+        inFlight = false;
+        if (!stopped && !document.hidden && !isConsoleChanged()) {
+          timer = setTimeout(refresh, 1000);
+        } else {
+          timer = undefined;
+        }
+      }
+    };
+
+    const sendAction = async (action) => {
+      if (isConsoleChanged()) return;
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (resetBtn) resetBtn.disabled = true;
+      try {
+        const { status: code, value } = await call(
+          `${origin}/api/tactile/vision/${encodeURIComponent(side)}/${action}`,
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+          },
+        );
+        if (code === 200) render(value);
+        else setText(status, value?.detail || `Action ${action} failed.`);
+      } catch {
+        setText(status, `Action ${action} failed.`);
+      } finally {
+        if (confirmBtn) confirmBtn.disabled = false;
+        if (resetBtn) resetBtn.disabled = false;
+      }
+    };
+
+    confirmBtn?.addEventListener("click", () => void sendAction("confirm-reference"));
+    resetBtn?.addEventListener("click", () => void sendAction("reset"));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else if (!stopped && !isConsoleChanged() && !inFlight && timer === undefined) {
+        void refresh();
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      stopped = true;
+      clearTimeout(timer);
+      timer = undefined;
+    });
     void refresh();
   }
 }
@@ -351,4 +750,5 @@ export function initMedia() {
   };
   window.addEventListener("pagehide", () => services.stopMainCamera());
   initTactilePanels();
+  initVisionTactilePanels();
 }

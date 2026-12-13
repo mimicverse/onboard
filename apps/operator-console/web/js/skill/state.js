@@ -156,13 +156,13 @@ export class SkillStore {
     this.manualActions = new Set();
     this.switchFeedback = new Set();
     this.lease = undefined;
+    this.zeroConfirmationRequired = false;
     this.support = undefined;
     this.deviceFeedback = undefined;
     this.completing = false;
     this.switching = undefined;
     this.message = "";
     this.voiceFeedback = undefined;
-    this.cancelVoiceRelay = undefined;
   }
 
   skillName(id) {
@@ -311,7 +311,6 @@ export class SkillStore {
   canSwitchTo(targetSkill, hasActiveSpeedScope) {
     const hasConfirmedActiveRun =
       this.task?.state === "Active" &&
-      this.dom.simulation &&
       Boolean(this.lease) &&
       this.original?.action === "submit" &&
       !this.isTaskStateUnconfirmed() &&

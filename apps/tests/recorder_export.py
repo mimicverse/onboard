@@ -16,6 +16,9 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+if not __debug__:
+    raise SystemExit("CI verification scripts must not run under Python optimized mode (-O)")
+
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()

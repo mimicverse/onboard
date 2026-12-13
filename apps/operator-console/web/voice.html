@@ -16,6 +16,10 @@ SPDX-License-Identifier: GPL-3.0-only
       <summary>Voice details</summary>
       <button id="voice-monitor" class="secondary assistant-toggle" type="button" aria-pressed="false">Monitor audio</button>
       <p id="voice-monitor-status" class="source-detail" role="status" hidden></p>
+      <form id="voice-text-form" class="voice-text-row">
+        <input id="voice-text-input" type="text" aria-label="Send text message to voice assistant" placeholder="Send text turn…" autocomplete="off" disabled>
+        <button id="voice-text-send" class="secondary" type="submit" disabled>Send</button>
+      </form>
       <dl class="source-detail" aria-live="polite">
         <div hidden><dt>Model action</dt><dd id="voice-action"></dd></div>
         <div hidden><dt>Execution feedback</dt><dd id="voice-execution"></dd></div>

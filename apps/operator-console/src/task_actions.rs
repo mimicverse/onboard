@@ -24,9 +24,9 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    http_lane::{HttpResponse, Request, http_header, json_reply, problem},
     model::Model,
     realtime::{SkillCommands, Turn},
+    server::{HttpResponse, Request, json_reply, problem},
 };
 
 #[derive(Deserialize)]
@@ -264,7 +264,7 @@ impl MotionActions {
             .then_some(action)
     }
 
-    pub(super) fn accepts_catalog(&self, request: &Request<'_>) -> bool {
+    pub(super) fn accepts_catalog(&self, request: &Request) -> bool {
         request
             .header("X-Motion-Catalog")
             .is_some_and(|revision| revision == self.config_sha256)
@@ -330,15 +330,11 @@ impl MotionActions {
 
     pub(super) fn handle(
         &self,
-        task: &Client,
-        request: &Request<'_>,
-        deadline: Instant,
-        commands: Option<&SkillCommands>,
-        owner: Option<&Owner>,
-        simulation: Option<&Model>,
+        ctx: &MotionContext<'_>,
+        request: &Request,
     ) -> Result<HttpResponse> {
         let selecting = matches!(
-            request.path,
+            request.path.as_str(),
             "/api/motion/switch/prepare" | "/api/motion/start/prepare"
         ) || (request.path == "/api/motion/prepare"
             && request.header("Content-Type") == Some("text/plain"));
@@ -348,64 +344,76 @@ impl MotionActions {
                 "The skill catalog has changed. Reload before selecting a skill.",
             ));
         }
-        let voice = match parse_voice_run(request, commands, deadline) {
+        let voice = match parse_voice_run(request, ctx.commands, ctx.deadline) {
             Ok(voice) => voice,
             Err(response) => return Ok(response),
         };
         if request.path.starts_with("/api/motion/switch/") {
-            let (Some(owner), Some(_)) = (owner, simulation) else {
-                return Ok(problem(404, "Skill switching requires a simulation."));
+            let Some(owner) = ctx.owner else {
+                return Ok(problem(404, "Skill switching is unavailable."));
             };
-            return self.handoff(task, owner, request);
+            return self.handoff(ctx.task, owner, request, ctx.admission);
         }
         if request.path.starts_with("/api/motion/start/") {
-            let Some(owner) = owner else {
+            let Some(owner) = ctx.owner else {
                 return Ok(problem(404, "Continuous locomotion is unavailable."));
             };
             return self.start(
-                task,
-                owner,
+                &manual::StartContext {
+                    task: ctx.task,
+                    owner,
+                    simulation: ctx.simulation.map(|model| (model, ctx.deadline)),
+                    voice: voice.as_ref(),
+                    admission: ctx.admission,
+                },
                 request,
-                simulation.map(|model| (model, deadline)),
-                voice.as_ref(),
             );
         }
         if let Some(execution) = request.path.strip_prefix("/api/motion/recover-handback/") {
-            return handle_recover_handback(task, request, execution);
+            return handle_recover_handback(ctx.task, request, execution);
         }
-        match (request.path, request.header("Content-Type")) {
+        match (request.path.as_str(), request.header("Content-Type")) {
             ("/api/motion/prepare", Some("text/plain")) => {
                 let Ok(skill) = str::from_utf8(&request.body) else {
                     return Ok(problem(400, "Select a configured motion action."));
                 };
-                self.prepare(task, skill, owner, None)
+                self.prepare(ctx.task, skill, ctx.owner, None)
             }
-            ("/api/motion/prepare", Some("application/json")) => {
-                self.prepare_realtime(task, &request.body, deadline, commands, owner)
-            }
+            ("/api/motion/prepare", Some("application/json")) => self.prepare_realtime(
+                ctx.task,
+                &request.body,
+                ctx.deadline,
+                ctx.commands,
+                ctx.owner,
+                ctx.admission,
+            ),
             ("/api/motion/submit", Some("application/octet-stream")) => self.handle_submit(
                 &SubmitContext {
-                    task,
-                    deadline,
-                    commands,
-                    owner,
-                    simulation,
+                    task: ctx.task,
+                    deadline: ctx.deadline,
+                    commands: ctx.commands,
+                    owner: ctx.owner,
+                    simulation: ctx.simulation,
                     voice: voice.as_ref(),
+                    admission: ctx.admission,
+                    emergency_stop: ctx.emergency_stop,
                 },
                 request,
             ),
             ("/api/motion/cancel" | "/api/motion/withdraw", Some("application/octet-stream")) => {
-                handle_cancel_or_withdraw(task, request, owner, voice.as_ref())
+                handle_cancel_or_withdraw(
+                    ctx.task,
+                    request,
+                    ctx.owner,
+                    voice.as_ref(),
+                    ctx.emergency_stop,
+                )
             }
             _ => Ok(problem(404, "This task action is unavailable.")),
         }
     }
 
-    fn handle_submit(
-        &self,
-        ctx: &SubmitContext<'_>,
-        request: &Request<'_>,
-    ) -> Result<HttpResponse> {
+    fn handle_submit(&self, ctx: &SubmitContext<'_>, request: &Request) -> Result<HttpResponse> {
         let Some(submission) = decode_exact::<SubmitTask>(&request.body) else {
             return Ok(problem(400, "Invalid task submission."));
         };
@@ -428,6 +436,15 @@ impl MotionActions {
             let Some(voice) = ctx.voice else {
                 return Ok(problem(403, "The original voice turn is required."));
             };
+            if !ctx
+                .admission
+                .is_some_and(|guard| voice.commands.verify_open_epoch(&voice.turn, guard.epoch()))
+            {
+                return Ok(problem(
+                    423,
+                    "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+                ));
+            }
             if voice.commands.retained(&voice.turn)?.as_deref() != Some(&request.body) {
                 return Ok(problem(409, "The submission differs from this voice turn."));
             }
@@ -440,11 +457,9 @@ impl MotionActions {
             let token = request.header("X-Motion-Session");
             let parsed_predecessor = predecessor.map(|number| number.parse::<u64>().ok());
             let authorized = ctx.owner.and_then(|owner| match parsed_predecessor {
-                Some(Some(from)) => {
-                    owner.authorize_run(token, Some(from), ctx.simulation.is_some())
-                }
+                Some(Some(from)) => owner.authorize_run(token, Some(from)),
                 Some(None) => None,
-                None => owner.authorize_run(token, None, ctx.simulation.is_some()),
+                None => owner.authorize_run(token, None),
             });
             if !authorized.is_some_and(|(id, skill)| {
                 Some(&id) == submission.request_id.as_ref() && skill == action.selection_id
@@ -485,12 +500,74 @@ impl MotionActions {
                 }
             }
         }
-        project_response(
-            ctx.task
-                .submit_task(submission)
-                .map(|receipt| Ok(project_receipt(receipt))),
-        )
-        .map(crate::routes::task_response)
+        #[cfg(test)]
+        if let Some(owner) = ctx.owner {
+            owner
+                .emergency_stop()
+                .fire_test_hook("motion_submit_before_write");
+        }
+        if ctx
+            .admission
+            .is_some_and(|guard| guard.verify_still_open().is_err())
+        {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
+        let tracked_id = if driver == OrchestrationMode::ExecutorDriven {
+            if let Some(guard) = ctx.admission {
+                let id_clone = id.clone();
+                let tracked = match ctx
+                    .emergency_stop
+                    .track_finite_submission(guard.epoch(), id_clone.clone())
+                {
+                    Ok(false) => {
+                        // Reclaim naturally finished & device-settled finite tasks before rejecting.
+                        reclaim_settled_finite_submissions(ctx.emergency_stop, ctx.task);
+                        ctx.emergency_stop
+                            .track_finite_submission(guard.epoch(), id_clone.clone())
+                    }
+                    other => other,
+                };
+                match tracked {
+                    Ok(true) => Some(id_clone),
+                    Ok(false) => {
+                        return Ok(problem(
+                            503,
+                            "Too many active finite tasks are pending completion.",
+                        ));
+                    }
+                    Err(_) => {
+                        return Ok(problem(
+                            423,
+                            "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+                        ));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let submit_result = ctx.task.submit_task(submission);
+        if let Some(tracked) = &tracked_id {
+            match &submit_result {
+                Ok(receipt) => {
+                    ctx.emergency_stop
+                        .bind_finite_task_id(tracked, receipt.task_id);
+                }
+                Err(ClientError::Rejected(failure))
+                    if submission_never_admitted(failure.code()) =>
+                {
+                    ctx.emergency_stop.untrack_finite_submission(tracked);
+                }
+                _ => {}
+            }
+        }
+        project_response(submit_result.map(|receipt| Ok(project_receipt(receipt))))
+            .map(crate::routes::task_response)
     }
 
     fn prepare(
@@ -545,6 +622,7 @@ impl MotionActions {
         deadline: Instant,
         commands: Option<&SkillCommands>,
         owner: Option<&Owner>,
+        admission: Option<&crate::control::AdmissionGuard>,
     ) -> Result<HttpResponse> {
         let Some(realtime) = commands else {
             return Ok(problem(
@@ -555,6 +633,14 @@ impl MotionActions {
         let Ok(turn) = serde_json::from_slice::<Turn>(bytes) else {
             return Ok(problem(400, "A Realtime turn handle is required."));
         };
+        if !turn.recovery_only
+            && !admission.is_some_and(|guard| realtime.verify_open_epoch(&turn, guard.epoch()))
+        {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
         if let Some(bytes) = realtime.retained(&turn)? {
             let Some(submission) = decode_exact::<SubmitTask>(&bytes) else {
                 return Ok(problem(
@@ -593,7 +679,7 @@ impl MotionActions {
                 "The retained Realtime request directory is full.",
             ));
         }
-        let skill = match realtime.resolve(&turn, deadline) {
+        let skill = match realtime.resolve(&turn, admission.map(|guard| guard.epoch()), deadline) {
             Ok(Some(SelectedMotion {
                 motion: Motion::Start { skill_id },
                 ..
@@ -613,31 +699,43 @@ impl MotionActions {
     }
 }
 
+pub(super) struct MotionContext<'a> {
+    pub(super) task: &'a Client,
+    pub(super) deadline: Instant,
+    pub(super) commands: Option<&'a SkillCommands>,
+    pub(super) owner: Option<&'a Owner>,
+    pub(super) simulation: Option<&'a Model>,
+    pub(super) admission: Option<&'a crate::control::AdmissionGuard>,
+    pub(super) emergency_stop: &'a crate::control::EmergencyStop,
+}
+
 struct SubmitContext<'a> {
     task: &'a Client,
     deadline: Instant,
-    commands: Option<&'a SkillCommands<'a>>,
+    commands: Option<&'a SkillCommands>,
     owner: Option<&'a Owner>,
     simulation: Option<&'a Model>,
     voice: Option<&'a VoiceRun<'a>>,
+    admission: Option<&'a crate::control::AdmissionGuard>,
+    emergency_stop: &'a crate::control::EmergencyStop,
 }
 
 struct VoiceRun<'a> {
-    commands: &'a SkillCommands<'a>,
+    commands: &'a SkillCommands,
     turn: Turn,
     deadline: Instant,
 }
 
 fn parse_voice_run<'a>(
-    request: &Request<'_>,
-    commands: Option<&'a SkillCommands<'a>>,
+    request: &Request,
+    commands: Option<&'a SkillCommands>,
     deadline: Instant,
 ) -> std::result::Result<Option<VoiceRun<'a>>, HttpResponse> {
     let Some(ticket) = request.header("X-Voice-Turn") else {
         return Ok(None);
     };
     if !matches!(
-        request.path,
+        request.path.as_str(),
         "/api/motion/start/prepare"
             | "/api/motion/start/submit"
             | "/api/motion/cancel"
@@ -654,7 +752,7 @@ fn parse_voice_run<'a>(
             "A configured Voice command and valid turn are required.",
         );
         return Err(if request.path == "/api/motion/cancel" {
-            response.with_header(http_header("X-Voice-Cancel", "rejected"))
+            response.with_header("X-Voice-Cancel", "rejected")
         } else {
             response
         });
@@ -671,7 +769,7 @@ fn parse_voice_run<'a>(
 
 fn handle_recover_handback(
     task: &Client,
-    request: &Request<'_>,
+    request: &Request,
     execution: &str,
 ) -> Result<HttpResponse> {
     let Ok(execution @ 1..) = execution.parse::<u64>() else {
@@ -719,46 +817,51 @@ fn handle_recover_handback(
 
 fn handle_cancel_or_withdraw(
     task: &Client,
-    request: &Request<'_>,
+    request: &Request,
     owner: Option<&Owner>,
     voice: Option<&VoiceRun<'_>>,
+    emergency_stop: &crate::control::EmergencyStop,
 ) -> Result<HttpResponse> {
     let Some(submission) = decode_exact::<RequestId>(&request.body)
         .filter(|id| id.kind() == OperationKind::SubmitTask)
     else {
         let response = problem(400, "An original task submission ID is required.");
         return Ok(if voice.is_some() {
-            response.with_header(http_header("X-Voice-Cancel", "rejected"))
+            response.with_header("X-Voice-Cancel", "rejected")
         } else {
             response
         });
     };
     if let Some(voice) = voice
-        && !matches!(voice.resolve(&submission)?, Some(Motion::Cancel))
+        && !matches!(voice.resolve(&submission, None)?, Some(Motion::Cancel))
     {
         return Ok(
             problem(409, "The voice turn did not cancel this original run.")
-                .with_header(http_header("X-Voice-Cancel", "rejected")),
+                .with_header("X-Voice-Cancel", "rejected"),
         );
     }
     let explicit = request.path == "/api/motion/cancel";
-    let result = withdraw_original(task, owner, &submission, explicit);
+    let result = withdraw_original(task, owner, &submission, explicit, Some(emergency_stop));
     if voice.is_some() {
         let response = result.unwrap_or_else(|error| {
             eprintln!("Voice cancellation task request: {error:#}");
             problem(503, "Task Runtime is unavailable.")
         });
-        return Ok(response.with_header(http_header("X-Voice-Cancel", "accepted")));
+        return Ok(response.with_header("X-Voice-Cancel", "accepted"));
     }
     result
 }
 
 impl VoiceRun<'_> {
-    fn resolve(&self, parent: &RequestId) -> Result<Option<Motion>> {
+    fn resolve(
+        &self,
+        parent: &RequestId,
+        expected_open_epoch: Option<u64>,
+    ) -> Result<Option<Motion>> {
         let expected = format!("{:x}", Sha256::digest(parent.encode_to_vec()));
         Ok(self
             .commands
-            .resolve(&self.turn, self.deadline)?
+            .resolve(&self.turn, expected_open_epoch, self.deadline)?
             .filter(|selected| selected.run_request_sha256.as_ref() == Some(&expected))
             .map(|selected| selected.motion))
     }
@@ -797,6 +900,76 @@ fn prepare_submission(
     Ok((id, bytes))
 }
 
+/// Failure codes returned by `SubmitTask`, `WithdrawSubmission`, or `QueryTask(Submission)`
+/// that authoritatively prove the submission never created a task or device grant.
+///
+/// `FailureCode::Forbidden` is intentionally EXCLUDED: Skill Runtime returns `Forbidden`
+/// (`undisclosed()`) when a prior task still holds an active device obligation whose details
+/// are not visible to the current access scope, so `Forbidden` never proves settlement.
+pub(crate) fn submission_never_admitted(code: FailureCode) -> bool {
+    matches!(
+        code,
+        FailureCode::NotAdmitted
+            | FailureCode::InvalidRequest
+            | FailureCode::ReleaseMismatch
+            | FailureCode::CapacityUnavailable
+            | FailureCode::Cancelled
+            | FailureCode::BindingMismatch
+            | FailureCode::Configuration
+    )
+}
+
+/// Single authoritative settlement predicate shared across both finite (`ExecutorDriven`)
+/// and manual (`ApplicationDriven`) submissions on `WithdrawSubmission` or `QueryTask(Submission)`.
+///
+/// (`Expired` is returned by Skill Runtime only after `query_until_ms` AND only when
+/// `request_has_device_obligation` is false; `Forbidden` is never treated as settled.)
+pub(crate) fn submission_settled_without_task(code: FailureCode) -> bool {
+    submission_never_admitted(code) || code == FailureCode::Expired
+}
+
+pub(crate) fn reconcile_finite_submission(
+    emergency_stop: &crate::control::EmergencyStop,
+    task: &Client,
+    id: &RequestId,
+) -> bool {
+    if !emergency_stop.is_tracking_finite_submission(id) {
+        return false;
+    }
+    let settled = match task.query_task(TaskQuery::Submission(id.clone())) {
+        Ok(record) => {
+            if let Some(receipt) = &record.receipt {
+                emergency_stop.bind_finite_task_id(id, receipt.task_id);
+            }
+            matches!(
+                crate::task_device::is_record_settled(task, record),
+                Ok(true)
+            )
+        }
+        Err(ClientError::Rejected(failure)) if submission_settled_without_task(failure.code()) => {
+            true
+        }
+        Err(_) => false,
+    };
+    if settled {
+        emergency_stop.untrack_finite_submission(id);
+    }
+    settled
+}
+
+pub(crate) fn reclaim_settled_finite_submissions(
+    emergency_stop: &crate::control::EmergencyStop,
+    task: &Client,
+) -> usize {
+    let mut reclaimed = 0;
+    for id in emergency_stop.snapshot_finite_submissions() {
+        if reconcile_finite_submission(emergency_stop, task, &id) {
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
 fn manual_execution(record: &TaskRecord) -> Option<u64> {
     let receipt = record.receipt.as_ref()?;
     if receipt.orchestration_mode() != OrchestrationMode::ApplicationDriven {
@@ -810,6 +983,7 @@ fn withdraw_original(
     owner: Option<&Owner>,
     original: &RequestId,
     explicit: bool,
+    emergency_stop: Option<&crate::control::EmergencyStop>,
 ) -> Result<HttpResponse> {
     if let Some(owner) = owner {
         owner.begin_withdrawal(original);
@@ -823,6 +997,22 @@ fn withdraw_original(
     let result = task.withdraw_submission(original.clone());
     if let Some(owner) = owner {
         owner.observe_withdrawal(original, &result);
+    }
+    if let Some(estop) = emergency_stop {
+        match &result {
+            Ok(SubmissionWithdrawal::PreventedAdmission) => {
+                estop.untrack_finite_submission(original);
+            }
+            Ok(SubmissionWithdrawal::Task(record))
+                if matches!(
+                    crate::task_device::is_record_settled(task, (**record).clone()),
+                    Ok(true)
+                ) =>
+            {
+                estop.untrack_finite_submission(original);
+            }
+            _ => {}
+        }
     }
     // A Start can be admitted between the original lookup and withdrawal.
     if explicit

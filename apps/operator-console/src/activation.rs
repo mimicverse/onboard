@@ -42,8 +42,8 @@ pub(super) fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-pub(super) fn serve(listener: UnixListener, task: &TaskHttp<'_>, timeout: Duration) {
-    let motion = task.motion.as_ref().map(MotionActions::projection);
+pub(super) fn serve(listener: UnixListener, task: &TaskHttp, timeout: Duration) {
+    let motion = task.motion.as_deref().map(MotionActions::projection);
     for connection in listener.incoming() {
         let mut connection = match connection {
             Ok(connection) => connection,
@@ -79,8 +79,8 @@ pub(super) fn serve(listener: UnixListener, task: &TaskHttp<'_>, timeout: Durati
     }
 }
 
-fn preflight(task: &TaskHttp<'_>, timeout: Duration) -> Value {
-    let Some(endpoint) = task.endpoint else {
+fn preflight(task: &TaskHttp, timeout: Duration) -> Value {
+    let Some(endpoint) = task.endpoint.as_deref() else {
         return json!({"state": "unreachable"});
     };
     let Ok(client) = Client::new(endpoint, timeout) else {

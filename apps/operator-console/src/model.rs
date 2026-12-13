@@ -244,6 +244,24 @@ impl Model {
         Ok(bytes)
     }
 
+    pub fn binding(&self) -> &str {
+        &self.manifest.binding
+    }
+
+    pub fn has_pose_socket(&self) -> bool {
+        self.pose_socket.is_some()
+    }
+
+    pub fn read_pose_value(&self, deadline: Instant) -> Option<serde_json::Value> {
+        let path = self.pose_socket.as_deref()?;
+        let bytes = self.read_pose(path, deadline).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn feedback_joints(&self) -> BTreeSet<String> {
+        self.manifest.joints.keys().cloned().collect()
+    }
+
     pub fn asset(
         &self,
         name: &str,

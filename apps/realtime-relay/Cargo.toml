@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
+repository = "https://github.com/mimicverse/onboard"
+description = "Isolated WebSocket realtime voice relay for Onboard"
 publish = false
 
 [dependencies]

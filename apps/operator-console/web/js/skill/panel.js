@@ -57,108 +57,28 @@ export function initSkillPanel() {
   const store = new SkillStore(dom, saved);
   const { select, start, cancel, commandForm, command, sendCommand, recover, retry } = dom;
 
-  let speedCtrl;
-  let handbackCtrl;
-  let switchCtrl;
-  let voiceCtrl;
-  let execution;
-
-  const renderer = createSkillRenderer(store, {
-    isSendingSpeed: () => speedCtrl.isSending(),
-    settleStage: (current, id, state) => speedCtrl.settleStage(current, id, state),
-    activeSpeedScope: () => speedCtrl.activeSpeedScope(),
-    renderSpeed: () => speedCtrl.render(),
-  });
-
-  const lifecycle = createSkillLifecycle(store, {
-    updateUI: () => renderer.updateUI(),
-    display: (text, detail) => renderer.display(text, detail),
-    showStageHistory: () => renderer.showStageHistory(),
-    showPreviousCancellations: () => handbackCtrl.showPreviousCancellations(),
-    showMotionHandback: (task, refreshing, fresh, until) =>
-      handbackCtrl.showMotionHandback(task, refreshing, fresh, until),
-    setFocusTarget: (target) => speedCtrl.setFocusTarget(target),
-    isSendingSpeed: () => speedCtrl.isSending(),
-  });
-
-  execution = createSkillExecution(store, {
-    updateUI: () => renderer.updateUI(),
-    display: (text, detail) => renderer.display(text, detail),
-    showRunDetail: (detail) => renderer.showRunDetail(detail),
-    retain: (value) => lifecycle.retain(value),
-    dropLease: () => lifecycle.dropLease(),
-    startHeartbeats: (response) => lifecycle.startHeartbeats(response),
-    readSupport: (selected) => lifecycle.readSupport(selected),
-    setSkillTask: (value, kind, selectRecord) => lifecycle.setSkillTask(value, kind, selectRecord),
-    settleNoTask: (text, detail, settled) => lifecycle.settleNoTask(text, detail, settled),
-    settleClosedOriginal: (result) => lifecycle.settleClosedOriginal(result),
-    showUncertain: (current, detail) => lifecycle.showUncertain(current, detail),
-    settleTask: (record, selectRecord) => lifecycle.settleTask(record, selectRecord),
-    recoverVoicePrepare: (current) => voiceCtrl.recoverVoicePrepare(current),
-    readVoiceCancellation: (task, current) => voiceCtrl.readVoiceCancellation(task, current),
-    sendVoiceCancellation: (turn) => voiceCtrl.sendVoiceCancellation(turn),
-    readRetainedSwitch: () => switchCtrl.readRetainedSwitch(),
-    restorePreviousCancellation: (current) => handbackCtrl.restorePreviousCancellation(current),
-    recheckPreviousWorld: (current) => handbackCtrl.recheckPreviousWorld(current),
-    showMotionHandback: (task, refreshing, fresh, until) =>
-      handbackCtrl.showMotionHandback(task, refreshing, fresh, until),
-    requireTaskHandback: (forStart) => handbackCtrl.requireTaskHandback(forStart),
-    settleStage: (current, id, state) => speedCtrl.settleStage(current, id, state),
-    setSpeedStatus: (text) => speedCtrl.setSpeedStatus(text),
-    setFocusTarget: (target) => speedCtrl.setFocusTarget(target),
-    sendSpeed: () => speedCtrl.sendSpeed(),
-  });
-
-  voiceCtrl = createVoiceBridge(store, {
-    retain: (value) => lifecycle.retain(value),
-    startHeartbeats: (response) => lifecycle.startHeartbeats(response),
-    display: (text, detail) => renderer.display(text, detail),
-    updateUI: () => renderer.updateUI(),
-    readSupport: (selected) => lifecycle.readSupport(selected),
-    setSkillTask: (value, kind, selectRecord) => lifecycle.setSkillTask(value, kind, selectRecord),
-    showUncertain: (current, detail) => lifecycle.showUncertain(current, detail),
-    showMotionHandback: (task, refreshing, fresh, until) =>
-      handbackCtrl.showMotionHandback(task, refreshing, fresh, until),
-    findOriginal: () => execution.findOriginal(),
-    sendOriginal: (allowed, firstReply) => execution.sendOriginal(allowed, firstReply),
-    prepareStage: (skill, allowed) => execution.prepareStage(skill, allowed),
-    withdraw: (kind, voiceTurn) => execution.withdraw(kind, voiceTurn),
-    startMotion: (operation) => execution.startMotion(operation),
-    rememberWithdrawal: (kind, voiceTurn) => execution.rememberWithdrawal(kind, voiceTurn),
-    activeSpeedScope: () => speedCtrl.activeSpeedScope(),
-    canAdjustSpeed: () => speedCtrl.canAdjustSpeed(),
-    clampSpeed: (field, value) => speedCtrl.clampSpeed(field, value),
-    enqueueSpeed: (scope, target, zero, turn) => speedCtrl.enqueueSpeed(scope, target, zero, turn),
-  });
-
-  speedCtrl = createSpeedController(store, {
-    updateUI: () => renderer.updateUI(),
-    display: (text, detail) => renderer.display(text, detail),
-    showRunDetail: (detail) => renderer.showRunDetail(detail),
-    sendStage: (focusMode, initialSpeedAttempt) => execution.sendStage(focusMode, initialSpeedAttempt),
-    retain: (value) => lifecycle.retain(value),
-  });
-
-  handbackCtrl = createHandbackController(store, {
-    updateUI: () => renderer.updateUI(),
-    scheduleRefresh: () => lifecycle.scheduleRefresh(),
-    showRunDetail: (detail) => renderer.showRunDetail(detail),
-    retain: (value) => lifecycle.retain(value),
-    storeOriginal: (value) => lifecycle.storeOriginal(value),
-    run: (operation) => execution.run(operation),
-    findOriginal: () => execution.findOriginal(),
-    dropLease: () => lifecycle.dropLease(),
-  });
-
-  switchCtrl = createSwitchController(store, {
-    updateUI: () => renderer.updateUI(),
-    display: (text, detail) => renderer.display(text, detail),
-    showRunDetail: (detail) => renderer.showRunDetail(detail),
-    retain: (value) => lifecycle.retain(value),
-    setSkillTask: (value, kind, selectRecord) => lifecycle.setSkillTask(value, kind, selectRecord),
-    findOriginal: () => execution.findOriginal(),
-    discardSpeedInput: (discardZero) => speedCtrl.discardSpeedInput(discardZero),
-  });
+  const callbacks = {};
+  const renderer = createSkillRenderer(store, callbacks);
+  const lifecycle = createSkillLifecycle(store, callbacks);
+  const execution = createSkillExecution(store, callbacks);
+  const voiceCtrl = createVoiceBridge(store, callbacks);
+  const speedCtrl = createSpeedController(store, callbacks);
+  const handbackCtrl = createHandbackController(store, callbacks);
+  const switchCtrl = createSwitchController(store, callbacks);
+  Object.assign(
+    callbacks,
+    renderer,
+    lifecycle,
+    execution,
+    voiceCtrl,
+    speedCtrl,
+    handbackCtrl,
+    switchCtrl,
+    {
+      isSendingSpeed: speedCtrl.isSending,
+      renderSpeed: speedCtrl.render,
+    },
+  );
 
   // Register public service hooks on the explicit bus.
   services.updateSkillActions = () => renderer.updateUI();
@@ -201,8 +121,16 @@ export function initSkillPanel() {
   // DOM & lifecycle event listeners.
   window.addEventListener("pagehide", lifecycle.leaveMotion);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) lifecycle.leaveMotion();
-    else if (store.pendingCancelRefresh || store.task?.state === "Active") {
+    if (document.hidden) {
+      const activeOwnedRun =
+        Boolean(store.lease) &&
+        (store.original?.action === "submit" || Boolean(store.switching));
+      if (activeOwnedRun) {
+        speedCtrl.holdZeroSpeed();
+      } else {
+        lifecycle.leaveMotion();
+      }
+    } else if (store.pendingCancelRefresh || store.task?.state === "Active") {
       lifecycle.scheduleRefresh();
     } else if (
       store.isManualCancellationPending() &&
@@ -383,4 +311,81 @@ export function initSkillPanel() {
     store.restoringRun = false;
     renderer.updateUI();
   })();
+
+  const reclaimBtn = element("skill-reclaim-hold");
+  if (reclaimBtn) {
+    let holdTimer;
+    let holdStopped = false;
+    const pollHoldState = async () => {
+      if (holdStopped || document.hidden || isConsoleChanged()) return;
+      holdTimer = undefined;
+      if (store.lease) {
+        reclaimBtn.hidden = true;
+      } else {
+        try {
+          const { status: code, value } = await call("/api/motion/hold-state", {
+            signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+          });
+          if (code === 200 && value?.reclaimable) {
+            reclaimBtn.textContent = value.skill
+              ? `Resume upright hold (${value.skill})`
+              : "Resume upright hold";
+            reclaimBtn.hidden = false;
+          } else {
+            reclaimBtn.hidden = true;
+          }
+        } catch {
+          reclaimBtn.hidden = true;
+        }
+      }
+      if (!holdStopped && !document.hidden && !isConsoleChanged()) {
+        holdTimer = setTimeout(pollHoldState, 2000);
+      }
+    };
+    reclaimBtn.addEventListener("click", async () => {
+      if (reclaimBtn.disabled || isConsoleChanged()) return;
+      reclaimBtn.disabled = true;
+      try {
+        const { status: code, value } = await call("/api/motion/reclaim", {
+          method: "POST",
+          signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+        });
+        if (code === 200 && value?.session && Array.isArray(value.original)) {
+          reclaimBtn.hidden = true;
+          lifecycle.retain({
+            original: value.original,
+            skill: value.skill,
+            manual: true,
+            action: "submit",
+            instance: consoleInstance,
+          });
+          lifecycle.startHeartbeats({
+            session: value.session,
+            heartbeat_ms: value.heartbeat_ms,
+          });
+          renderer.display("Reclaimed upright hold. Refreshing run state…");
+          void execution.run(execution.findOriginal);
+        } else {
+          renderer.display(value?.detail || "Upright hold could not be reclaimed.");
+        }
+      } catch {
+        renderer.display("Could not contact Console to reclaim upright hold.");
+      } finally {
+        reclaimBtn.disabled = false;
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(holdTimer);
+        holdTimer = undefined;
+      } else if (!holdStopped && holdTimer === undefined) {
+        void pollHoldState();
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      holdStopped = true;
+      clearTimeout(holdTimer);
+    });
+    void pollHoldState();
+  }
 }

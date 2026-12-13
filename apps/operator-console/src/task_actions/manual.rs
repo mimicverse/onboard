@@ -26,11 +26,11 @@ use super::{
     prepare_submission, prepared, simulation_not_ready,
 };
 use crate::{
-    http_lane::{HttpResponse, Request, json_reply, problem},
     model::Model,
     motion_session::Owner,
     routes::task_response,
-    task_device::{exchange, manual_walk},
+    server::{HttpResponse, Request, json_reply, problem},
+    task_device::{exchange, manual_status, manual_walk},
 };
 
 #[derive(Deserialize)]
@@ -59,6 +59,14 @@ struct AuthorizedRun<'a> {
     initial: Value,
 }
 
+pub(super) struct StartContext<'a> {
+    pub(super) task: &'a Client,
+    pub(super) owner: &'a Owner,
+    pub(super) simulation: Option<(&'a Model, Instant)>,
+    pub(super) voice: Option<&'a VoiceRun<'a>>,
+    pub(super) admission: Option<&'a crate::control::AdmissionGuard>,
+}
+
 struct HandoffOrigin<'a> {
     token: &'a str,
     parent: &'a RequestId,
@@ -67,6 +75,111 @@ struct HandoffOrigin<'a> {
 }
 
 impl MotionActions {
+    pub(crate) fn hold_upright_on_idle(
+        &self,
+        task: &Client,
+        original: &RequestId,
+        skill: &str,
+    ) -> crate::motion_session::HoldOutcome {
+        use crate::motion_session::HoldOutcome;
+        let record = match task.query_task(TaskQuery::Submission(original.clone())) {
+            Ok(record) => record,
+            Err(ClientError::Rejected(failure))
+                if crate::motion_session::closed_without_admission(failure.code()) =>
+            {
+                return HoldOutcome::WithdrawOrFinish;
+            }
+            Err(_) => return HoldOutcome::Retry,
+        };
+        if record.state() != onboard_task_api::task::TaskState::Active {
+            return HoldOutcome::WithdrawOrFinish;
+        }
+        let Some(method) = self.manual_method(skill) else {
+            return HoldOutcome::WithdrawOrFinish;
+        };
+        let Some(step) = record.next_step else {
+            return HoldOutcome::Retry;
+        };
+        if step == 0 && record.executions.is_empty() {
+            return HoldOutcome::WithdrawOrFinish;
+        }
+        if step == 0 {
+            return HoldOutcome::PendingConfirm;
+        }
+        let Some(&origin) = record.executions.first() else {
+            return HoldOutcome::PendingConfirm;
+        };
+        match &method.command {
+            Command::ManualTransition => {
+                let status = match manual_status(task, origin) {
+                    Ok(Some(status)) => status,
+                    Ok(None) => return HoldOutcome::PendingConfirm,
+                    Err(_) => return HoldOutcome::Retry,
+                };
+                if status.mode != method.control_mode {
+                    return HoldOutcome::WithdrawOrFinish;
+                }
+                return match status.phase {
+                    onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+                        if status.powered_handoff_ready == Some(true) =>
+                    {
+                        HoldOutcome::ConfirmedHeld
+                    }
+                    onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+                    | onboard_robot_control_sdk::ManualLocomotionPhase::Transitioning => {
+                        HoldOutcome::PendingConfirm
+                    }
+                    _ => HoldOutcome::WithdrawOrFinish,
+                };
+            }
+            Command::ManualWalk { .. } => {}
+            _ => return HoldOutcome::WithdrawOrFinish,
+        }
+        let live = match manual_walk(task, origin) {
+            Ok(Some(live)) => live,
+            Ok(None) => return HoldOutcome::PendingConfirm,
+            Err(_) => return HoldOutcome::Retry,
+        };
+        let zero = Velocity {
+            forward_mm_per_s: 0,
+            lateral_mm_per_s: 0,
+            yaw_mrad_per_s: 0,
+        };
+        if let Some(outcome) = classify_walk_hold(&method.control_mode, &live, &zero) {
+            return outcome;
+        }
+        let Some(receipt) = record.receipt.as_ref() else {
+            return HoldOutcome::Retry;
+        };
+        let discovery = match exchange(
+            task,
+            Operation::Discover(Discover {
+                task_id: receipt.task_id,
+                release: receipt.release.clone(),
+            }),
+        ) {
+            Ok(Outcome::Discovery(discovery)) if discovery.release == receipt.release => discovery,
+            _ => return HoldOutcome::Retry,
+        };
+        let Ok(start) = prepare_start(
+            discovery,
+            original,
+            receipt.task_id,
+            step,
+            method,
+            zero.target(),
+            None,
+        ) else {
+            return HoldOutcome::Retry;
+        };
+        match exchange(task, Operation::Start(start)) {
+            // ExecutionReceipt only proves Task accepted the zero-velocity Start; do NOT report
+            // ConfirmedHeld until Control adopts zero velocity and confirms fresh stopped feedback.
+            Ok(Outcome::ExecutionReceipt(_)) => HoldOutcome::PendingConfirm,
+            _ => HoldOutcome::Retry,
+        }
+    }
+
     fn manual_method(&self, selection: &str) -> Option<&Action> {
         self.selection(selection)
             .filter(|action| action.is_manual())
@@ -76,7 +189,8 @@ impl MotionActions {
         &self,
         task: &Client,
         owner: &Owner,
-        request: &Request<'_>,
+        request: &Request,
+        admission: Option<&crate::control::AdmissionGuard>,
     ) -> Result<HttpResponse> {
         let token = request.header("X-Motion-Session").unwrap_or_default();
         let Some((parent, source)) = owner.authorize(Some(token), false) else {
@@ -90,7 +204,7 @@ impl MotionActions {
             return Ok(problem(400, "The original execution is required."));
         };
         if request.path == "/api/motion/switch/adopt" {
-            return self.adopt_handoff(task, owner, request, token, from);
+            return self.adopt_handoff(task, owner, request, token, from, admission);
         }
         let origin = HandoffOrigin {
             token,
@@ -98,16 +212,17 @@ impl MotionActions {
             source: &source,
             from,
         };
-        self.prepare_handoff(task, owner, request, &origin)
+        self.prepare_handoff(task, owner, request, &origin, admission)
     }
 
     fn adopt_handoff(
         &self,
         task: &Client,
         owner: &Owner,
-        request: &Request<'_>,
+        request: &Request,
         token: &str,
         from: u64,
+        estop_admission: Option<&crate::control::AdmissionGuard>,
     ) -> Result<HttpResponse> {
         let Some(id) = decode_exact::<RequestId>(&request.body) else {
             return Ok(problem(400, "The prepared successor request is required."));
@@ -133,6 +248,12 @@ impl MotionActions {
             .context("Missing successor selection")?;
         let confirmation =
             crate::task_device::confirmed_adoption(task, from, execution, &action.control_mode)?;
+        if estop_admission.is_some_and(|guard| guard.verify_still_open().is_err()) {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
         if confirmation && !owner.adopt_successor(token, &id) {
             return Ok(problem(409, "The motion session closed during the switch."));
         }
@@ -143,8 +264,9 @@ impl MotionActions {
         &self,
         task: &Client,
         owner: &Owner,
-        request: &Request<'_>,
+        request: &Request,
         origin: &HandoffOrigin<'_>,
+        estop_admission: Option<&crate::control::AdmissionGuard>,
     ) -> Result<HttpResponse> {
         let Some(action) = std::str::from_utf8(&request.body)
             .ok()
@@ -175,22 +297,37 @@ impl MotionActions {
         };
         let (next, bytes) = prepare_submission(action, admission, &self.config_sha256)?;
         let prepared = prepared(&next, bytes);
-        Ok(
-            match owner.reserve_successor(
-                origin.token,
-                origin.parent,
-                origin.from,
-                next,
-                &action.selection_id,
-                prepared,
-            ) {
-                Some(value) => json_reply(200, value),
-                None => problem(409, "Another switch is pending or the session has closed."),
-            },
-        )
+        if estop_admission.is_some_and(|guard| guard.verify_still_open().is_err()) {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
+        let reserved = owner.reserve_successor(
+            origin.token,
+            origin.parent,
+            origin.from,
+            next,
+            &action.selection_id,
+            prepared,
+        );
+        #[cfg(test)]
+        owner
+            .emergency_stop()
+            .fire_test_hook("motion_successor_after_reserve");
+        if estop_admission.is_some_and(|guard| guard.verify_still_open().is_err()) {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
+        Ok(match reserved {
+            Some(value) => json_reply(200, value),
+            None => problem(409, "Another switch is pending or the session has closed."),
+        })
     }
 
-    pub(crate) fn original_start(task: &Client, request: &Request<'_>) -> Result<HttpResponse> {
+    pub(crate) fn original_start(task: &Client, request: &Request) -> Result<HttpResponse> {
         let Some(id) =
             decode_exact::<RequestId>(&request.body).filter(|id| id.kind() == OperationKind::Start)
         else {
@@ -221,25 +358,14 @@ impl MotionActions {
         Ok(task_response(project_response(result)?))
     }
 
-    pub(super) fn start(
-        &self,
-        task: &Client,
-        owner: &Owner,
-        request: &Request<'_>,
-        simulation: Option<(&Model, Instant)>,
-        voice: Option<&VoiceRun>,
-    ) -> Result<HttpResponse> {
-        let run = match self.authorize_manual_run(task, owner, request, simulation)? {
+    pub(super) fn start(&self, ctx: &StartContext<'_>, request: &Request) -> Result<HttpResponse> {
+        let run = match self.authorize_manual_run(ctx.task, ctx.owner, request)? {
             Ok(run) => run,
             Err(response) => return Ok(response),
         };
-        match request.path {
-            "/api/motion/start/prepare" => {
-                self.prepare_manual_start(task, &run, request, simulation, voice)
-            }
-            "/api/motion/start/submit" => {
-                self.submit_manual_start(task, owner, &run, request, simulation, voice)
-            }
+        match request.path.as_str() {
+            "/api/motion/start/prepare" => self.prepare_manual_start(ctx, &run, request),
+            "/api/motion/start/submit" => self.submit_manual_start(ctx, &run, request),
             _ => Ok(problem(404, "Unknown manual run operation.")),
         }
     }
@@ -248,8 +374,7 @@ impl MotionActions {
         &'a self,
         task: &Client,
         owner: &Owner,
-        request: &'a Request<'_>,
-        simulation: Option<(&Model, Instant)>,
+        request: &'a Request,
     ) -> Result<std::result::Result<AuthorizedRun<'a>, HttpResponse>> {
         let token = request.header("X-Motion-Session");
         let source = request.header("X-Motion-Predecessor");
@@ -257,8 +382,8 @@ impl MotionActions {
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|id| *id > 0);
         let authorized = match (source, predecessor) {
-            (Some(_), Some(from)) => owner.authorize_run(token, Some(from), simulation.is_some()),
-            (None, None) => owner.authorize_run(token, None, simulation.is_some()),
+            (Some(_), Some(from)) => owner.authorize_run(token, Some(from)),
+            (None, None) => owner.authorize_run(token, None),
             _ => None,
         };
         let Some((id, skill)) = authorized else {
@@ -301,22 +426,32 @@ impl MotionActions {
 
     fn prepare_manual_start(
         &self,
-        task: &Client,
+        ctx: &StartContext<'_>,
         run: &AuthorizedRun<'_>,
-        request: &Request<'_>,
-        simulation: Option<(&Model, Instant)>,
-        voice: Option<&VoiceRun>,
+        request: &Request,
     ) -> Result<HttpResponse> {
+        let task = ctx.task;
+        let voice = ctx.voice;
+        if let Some(voice) = voice
+            && !ctx
+                .admission
+                .is_some_and(|guard| voice.commands.verify_open_epoch(&voice.turn, guard.epoch()))
+        {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
         let Some(step) = run.record.next_step else {
             return Ok(problem(409, "The original run is not accepting commands."));
         };
         let target = if step == 0 {
-            match resolve_initial_target(run, request, simulation.is_some(), voice.is_some()) {
+            match resolve_initial_target(run, request, voice.is_some()) {
                 Ok(target) => target,
                 Err(response) => return Ok(response),
             }
         } else {
-            match resolve_walk_update_target(task, run, request, voice)? {
+            match resolve_walk_update_target(task, run, request, voice, ctx.admission)? {
                 Ok(target) => target,
                 Err(response) => return Ok(response),
             }
@@ -360,20 +495,26 @@ impl MotionActions {
 
     fn submit_manual_start(
         &self,
-        task: &Client,
-        owner: &Owner,
+        ctx: &StartContext<'_>,
         run: &AuthorizedRun<'_>,
-        request: &Request<'_>,
-        simulation: Option<(&Model, Instant)>,
-        voice: Option<&VoiceRun>,
+        request: &Request,
     ) -> Result<HttpResponse> {
-        if let Some(voice) = voice
-            && voice.commands.retained(&voice.turn)?.as_deref() != Some(&request.body)
-        {
-            return Ok(problem(
-                409,
-                "The Start differs from the request prepared for this voice turn.",
-            ));
+        if let Some(voice) = ctx.voice {
+            if !ctx
+                .admission
+                .is_some_and(|guard| voice.commands.verify_open_epoch(&voice.turn, guard.epoch()))
+            {
+                return Ok(problem(
+                    423,
+                    "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+                ));
+            }
+            if voice.commands.retained(&voice.turn)?.as_deref() != Some(&request.body) {
+                return Ok(problem(
+                    409,
+                    "The Start differs from the request prepared for this voice turn.",
+                ));
+            }
         }
         let Some(start) = decode_exact::<Start>(&request.body) else {
             return Ok(problem(400, "Invalid Start request."));
@@ -394,8 +535,7 @@ impl MotionActions {
         };
         if start.task_id != receipt.task_id
             || start.handoff_from_execution_id != run.predecessor
-            || (start.handoff_from_execution_id.is_some()
-                && (simulation.is_none() || start.step != 0))
+            || (start.handoff_from_execution_id.is_some() && start.step != 0)
             || start.release != receipt.release
             || start.entry_id != run.method.entry_id
             || start.binding.as_ref().is_none_or(|binding| {
@@ -409,34 +549,56 @@ impl MotionActions {
                 "The Start does not match this original run and skill.",
             ));
         }
-        let current = owner.authorize_run(run.token, run.predecessor, simulation.is_some());
+        let current = ctx.owner.authorize_run(run.token, run.predecessor);
         if !current.is_some_and(|(current, _)| current == run.id) {
             return Ok(problem(409, "The original run closed before Start."));
         }
-        if let Some(rejection) = check_start_availability(task, run, &start, simulation)? {
+        #[cfg(test)]
+        ctx.owner
+            .emergency_stop()
+            .fire_test_hook("motion_start_before_write");
+        if ctx
+            .admission
+            .is_some_and(|guard| guard.verify_still_open().is_err())
+        {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
+        }
+        if let Some(rejection) = check_start_availability(ctx.task, run, &start, ctx.simulation)? {
             return Ok(rejection);
+        }
+        if ctx
+            .admission
+            .is_some_and(|guard| guard.verify_still_open().is_err())
+        {
+            return Ok(problem(
+                423,
+                "Emergency stop is latched. Clear E-Stop before starting or controlling motion.",
+            ));
         }
         let operation = if run.predecessor.is_some() {
             Operation::StartSupportedHandoff(start)
         } else {
             Operation::Start(start)
         };
-        let result =
-            project_response(exchange(task, operation).and_then(|outcome| match outcome {
+        let result = project_response(exchange(ctx.task, operation).and_then(
+            |outcome| match outcome {
                 Outcome::ExecutionReceipt(receipt) => Ok(Ok(json!({
                     "execution_id": receipt.execution_id.to_string(),
                     "step": receipt.step,
                 }))),
                 _ => Err(ClientError::UnexpectedOutcome),
-            }))?;
+            },
+        ))?;
         Ok(task_response(result))
     }
 }
 
 fn resolve_initial_target(
     run: &AuthorizedRun<'_>,
-    request: &Request<'_>,
-    has_simulation: bool,
+    request: &Request,
     has_voice: bool,
 ) -> std::result::Result<Value, HttpResponse> {
     if has_voice {
@@ -446,7 +608,7 @@ fn resolve_initial_target(
         ));
     }
     let content = request.header("Content-Type");
-    if content == Some("application/json") && has_simulation {
+    if content == Some("application/json") {
         let Ok(handoff) = serde_json::from_slice::<ManualHandoff>(&request.body) else {
             return Err(problem(
                 400,
@@ -476,8 +638,9 @@ fn resolve_initial_target(
 fn resolve_walk_update_target(
     task: &Client,
     run: &AuthorizedRun<'_>,
-    request: &Request<'_>,
+    request: &Request,
     voice: Option<&VoiceRun>,
+    admission: Option<&crate::control::AdmissionGuard>,
 ) -> Result<std::result::Result<Value, HttpResponse>> {
     if run.predecessor.is_some()
         || request.header("Content-Type") != Some("application/json")
@@ -506,10 +669,11 @@ fn resolve_walk_update_target(
             let original = start.request_id.context("Missing original Start ID")?;
             return Ok(Err(json_reply(200, prepared(&original, bytes))));
         }
-        if !update
-            .target
-            .matches_voice(voice.resolve(&run.id)?.as_ref())
-        {
+        if !update.target.matches_voice(
+            voice
+                .resolve(&run.id, admission.map(|guard| guard.epoch()))?
+                .as_ref(),
+        ) {
             return Ok(Err(problem(
                 409,
                 "The requested speed differs from the voice turn or original run.",
@@ -704,4 +868,202 @@ fn prepare_start(
         release: discovery.release,
         step,
     })
+}
+
+/// Returns `Some(outcome)` when hold state is already decided, or `None` when a zero-velocity
+/// command should be dispatched.
+fn classify_walk_hold(
+    expected_mode: &str,
+    live: &crate::task_device::ManualWalk,
+    zero: &Velocity,
+) -> Option<crate::motion_session::HoldOutcome> {
+    use crate::motion_session::HoldOutcome;
+    if live.status.mode != expected_mode {
+        return Some(HoldOutcome::WithdrawOrFinish);
+    }
+    let adopted_zero = live.status.last_adoption.as_ref().is_some_and(|adoption| {
+        adoption.transaction.generation == live.status.device_generation
+            && adoption.commanded_velocity.is_some_and(|vel| {
+                vel.forward_m_per_s == 0.0 && vel.lateral_m_per_s == 0.0 && vel.yaw_rad_per_s == 0.0
+            })
+    });
+    let fresh_stopped = live.status.phase
+        == onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+        && live.status.powered_handoff_ready == Some(true);
+    if adopted_zero && fresh_stopped {
+        return Some(HoldOutcome::ConfirmedHeld);
+    }
+    if adopted_zero {
+        return Some(HoldOutcome::PendingConfirm);
+    }
+    if !live.permits(&zero.walk_target()) {
+        return Some(HoldOutcome::WithdrawOrFinish);
+    }
+    None
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use onboard_robot_control_sdk::{
+        BodyVelocity, BootTime, DeviceTransaction, ManualLocomotionPhase, ManualLocomotionStatus,
+        ManualMotionAdoption,
+    };
+    use onboard_skill_execution_sdk::execution::WalkControl;
+
+    fn sample_walk(
+        mode: &str,
+        phase: ManualLocomotionPhase,
+        powered_handoff_ready: Option<bool>,
+        last_adoption: Option<ManualMotionAdoption>,
+        forward_bounds: Vec<f64>,
+    ) -> crate::task_device::ManualWalk {
+        crate::task_device::ManualWalk::for_test(
+            ManualLocomotionStatus {
+                grant: 1,
+                device_generation: 7,
+                mode: mode.into(),
+                phase,
+                powered_handoff_ready,
+                last_adoption,
+                observed_at: BootTime {
+                    boot: "boot-1".into(),
+                    ns: 100,
+                },
+                authorized_until: BootTime {
+                    boot: "boot-1".into(),
+                    ns: 500,
+                },
+            },
+            WalkControl {
+                forward_m_per_s: forward_bounds,
+                lateral_m_per_s: vec![-0.2, 0.2],
+                yaw_rad_per_s: vec![-0.5, 0.5],
+            },
+        )
+    }
+
+    fn zero_vel() -> Velocity {
+        Velocity {
+            forward_mm_per_s: 0,
+            lateral_mm_per_s: 0,
+            yaw_mrad_per_s: 0,
+        }
+    }
+
+    fn adoption(generation: u64, forward: f64) -> ManualMotionAdoption {
+        ManualMotionAdoption {
+            number: 2,
+            transaction: DeviceTransaction {
+                generation,
+                request: 5,
+            },
+            adopted_at: BootTime {
+                boot: "boot-1".into(),
+                ns: 90,
+            },
+            commanded_velocity: Some(BodyVelocity {
+                forward_m_per_s: forward,
+                lateral_m_per_s: 0.0,
+                yaw_rad_per_s: 0.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn hold_rejects_mode_mismatch_and_unpermitted_zero_velocity() {
+        use crate::motion_session::HoldOutcome;
+        let mismatch = sample_walk(
+            "quadrupedal_walk",
+            ManualLocomotionPhase::Supporting,
+            Some(true),
+            Some(adoption(7, 0.0)),
+            vec![-0.5, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &mismatch, &zero_vel()),
+            Some(HoldOutcome::WithdrawOrFinish)
+        );
+
+        let zero_disallowed = sample_walk(
+            "bipedal_walk",
+            ManualLocomotionPhase::Walking,
+            Some(false),
+            Some(adoption(7, 0.2)),
+            vec![0.1, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &zero_disallowed, &zero_vel()),
+            Some(HoldOutcome::WithdrawOrFinish)
+        );
+    }
+
+    #[test]
+    fn hold_requires_same_generation_zero_adoption_and_fresh_stopped_feedback() {
+        use crate::motion_session::HoldOutcome;
+        // Non-zero velocity with zero permitted must submit zero velocity (never report Held).
+        let moving = sample_walk(
+            "bipedal_walk",
+            ManualLocomotionPhase::Walking,
+            Some(false),
+            Some(adoption(7, 0.2)),
+            vec![-0.5, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &moving, &zero_vel()),
+            None
+        );
+
+        // Zero velocity adopted on wrong generation is NOT confirmed.
+        let wrong_gen = sample_walk(
+            "bipedal_walk",
+            ManualLocomotionPhase::Supporting,
+            Some(true),
+            Some(adoption(6, 0.0)),
+            vec![-0.5, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &wrong_gen, &zero_vel()),
+            None
+        );
+
+        // Zero velocity adopted on same generation but still Walking / not stopped -> PendingConfirm.
+        let decelerating = sample_walk(
+            "bipedal_walk",
+            ManualLocomotionPhase::Walking,
+            Some(false),
+            Some(adoption(7, 0.0)),
+            vec![-0.5, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &decelerating, &zero_vel()),
+            Some(HoldOutcome::PendingConfirm)
+        );
+
+        // Supporting without fresh stopped proof -> PendingConfirm.
+        let stale = sample_walk(
+            "bipedal_walk",
+            ManualLocomotionPhase::Supporting,
+            Some(false),
+            Some(adoption(7, 0.0)),
+            vec![-0.5, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &stale, &zero_vel()),
+            Some(HoldOutcome::PendingConfirm)
+        );
+
+        // Same-generation zero adoption + Supporting + fresh stopped feedback -> ConfirmedHeld.
+        let confirmed = sample_walk(
+            "bipedal_walk",
+            ManualLocomotionPhase::Supporting,
+            Some(true),
+            Some(adoption(7, 0.0)),
+            vec![-0.5, 0.5],
+        );
+        assert_eq!(
+            classify_walk_hold("bipedal_walk", &confirmed, &zero_vel()),
+            Some(HoldOutcome::ConfirmedHeld)
+        );
+    }
 }

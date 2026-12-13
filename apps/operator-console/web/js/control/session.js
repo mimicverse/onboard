@@ -160,6 +160,8 @@ export function createSessionController(store, callbacks) {
     if (current === store.session) forgetControl(current);
   }
 
+  const MAX_CONTROL_PULSE_FAILURES = 3;
+
   async function pulseControl(current) {
     if (current.writing) await current.writing.catch(() => {});
     if (store.session !== current || current.closing) return;
@@ -167,6 +169,7 @@ export function createSessionController(store, callbacks) {
       closeControl(current).catch(() => {});
       return;
     }
+    let rejected = false;
     try {
       const grant = current.grant;
       const nextPulse = performance.now() + current.heartbeat_ms;
@@ -176,7 +179,11 @@ export function createSessionController(store, callbacks) {
         signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
       });
       const reply = await current.pulse;
-      if (!reply.ok && reply.status !== 429) throw new Error("Control session expired");
+      if (!reply.ok && reply.status !== 429) {
+        rejected = [401, 403, 404, 409].includes(reply.status);
+        throw new Error("Control session expired");
+      }
+      current.pulseFailures = 0;
       if (store.session === current && !current.closing) {
         if (reply.ok && updateGrant(current, grant, reply.headers)) {
           if (!store.busy) {
@@ -191,6 +198,14 @@ export function createSessionController(store, callbacks) {
       }
     } catch {
       if (store.session !== current || current.closing) return;
+      current.pulseFailures = (current.pulseFailures ?? 0) + 1;
+      if (!rejected && current.pulseFailures < MAX_CONTROL_PULSE_FAILURES) {
+        current.timer = setTimeout(
+          () => pulseControl(current),
+          Math.min(current.heartbeat_ms, 500),
+        );
+        return;
+      }
       forgetControl(current);
       if (!store.busy && !status.textContent) status.textContent = "Control session ended.";
     } finally {

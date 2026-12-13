@@ -25,23 +25,35 @@ SPDX-License-Identifier: GPL-3.0-only
         <span class="backend"><!-- backend --></span>
         <strong id="target-address"></strong>
         <span class="service-status">Skill service <strong id="connection" class="status" role="status" data-state="checking">Checking</strong></span>
+        <span id="system-health-pill" class="system-pill mono-num" hidden></span>
+        <button id="emergency-stop" class="estop-button" type="button" data-estop-state="ready" title="Stop active Console control and motion sessions and latch admission block">Emergency stop</button>
+        <button id="emergency-stop-clear" class="estop-clear-button" type="button" hidden title="Clear latched emergency stop once the robot is safe">Clear stop</button>
+        <a class="setup-link" href="/setup">Setup</a>
         <details id="target-picker">
           <summary>Change target</summary>
           <form id="target-form">
+            <div class="target-discovered-block">
+              <div class="target-discovered-head">
+                <span class="target-section-title">Discovered targets</span>
+                <button id="target-rescan" class="secondary target-rescan" type="button">Rescan</button>
+              </div>
+              <p id="target-scan-status" class="target-hint" role="status">Open to scan nearby targets.</p>
+              <ul id="target-discovered" class="target-list" hidden></ul>
+            </div>
             <fieldset class="target-options">
-              <legend>Target</legend>
+              <legend>Manual target</legend>
               <label {{robot-target-hidden}}><input type="radio" name="target" value="robot" {{robot-target-disabled}}> Real robot</label>
               <label><input type="radio" name="target" value="simulation"> Local MuJoCo</label>
             </fieldset>
             <div id="target-robot" hidden>
-              <label for="target-input">Robot IP</label>
-              <input id="target-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-describedby="robot-target-help" disabled>
-              <p id="robot-target-help">Enter the IP for the robot’s HTTPS Console.</p>
+              <label for="target-input">Robot address</label>
+              <input id="target-input" type="text" inputmode="url" placeholder="192.0.2.10:8088" autocomplete="off" spellcheck="false" aria-describedby="robot-target-help" disabled>
+              <p id="robot-target-help">Enter a robot IP, IP:port (uses http unless :443), or http(s)://IP[:port].</p>
             </div>
             <div id="target-simulation" hidden>
               <label for="target-port">Local Console port</label>
               <input id="target-port" type="number" inputmode="numeric" min="1" max="65535" step="1" aria-describedby="simulation-target-help" disabled>
-              <p id="simulation-target-help">Use the port printed by your local launcher. <a href="https://github.com/mimicverse/onboard/releases/latest" target="_blank" rel="noreferrer">Onboard releases</a></p>
+              <p id="simulation-target-help">Enter any local MuJoCo Console port, or select a discovered target above. <a href="https://github.com/mimicverse/onboard/releases/latest" target="_blank" rel="noreferrer">Onboard releases</a></p>
             </div>
             <button id="target-switch" type="submit" disabled>Switch target</button>
             <p id="target-message" role="status"></p>
@@ -75,6 +87,25 @@ SPDX-License-Identifier: GPL-3.0-only
       </table>
       <!-- observations -->
     </section>
+
+    <details id="motor-curves" class="support" {{curves-hidden}}>
+      <summary>Motor telemetry curves</summary>
+      <div class="curve-toolbar">
+        <label for="curve-joint">Joint
+          <select id="curve-joint" aria-label="Select joint for telemetry curve"></select>
+        </label>
+        <button id="curve-pause" class="secondary" type="button">Pause</button>
+        <button id="curve-clear" class="secondary" type="button">Clear</button>
+        <span id="curve-readout" class="source-detail mono-num">—</span>
+      </div>
+      <canvas id="curve-canvas" class="curve-canvas" width="640" height="210" role="img" aria-label="Motor telemetry time-series chart"></canvas>
+    </details>
+
+    <details id="system-telemetry" class="support">
+      <summary><!-- system-telemetry-title --></summary>
+      <pre id="system-summary" class="source-detail mono-num">Waiting for system telemetry…</pre>
+      <canvas id="system-curve-canvas" class="curve-canvas system-curve-canvas" width="640" height="140" role="img" aria-label="System CPU, memory, and thermal chart"></canvas>
+    </details>
 
     <details id="task-support" class="support">
       <summary>Run history</summary>

@@ -97,6 +97,7 @@ export async function verifyVoiceMonitor(session, { evidence }) {
   await evaluate(`${field("voice-monitor")}.closest("details").open = true`);
   assert.equal(await pressed("voice-open", false), true);
   assert.equal(await pressed("voice-monitor", false), true);
+  assert.equal(await evaluate(`${field("voice-ws-toggle")} === null`), true);
   const laptopCamera = await evaluate(`Boolean(${field("laptop-camera-toggle")})`);
   if (laptopCamera) {
     await press("laptop-camera-toggle");
@@ -112,7 +113,10 @@ export async function verifyVoiceMonitor(session, { evidence }) {
   assert.equal((await snapshot()).opens, 0);
   await evaluate("voiceMonitorReplay.deny = false");
   await press("voice-open");
-  await until(() => evaluate("voiceMonitorReplay.inputs.includes(1)"), "the first microphone turn");
+  await until(() => evaluate("voiceMonitorReplay.audioChunks > 0"), "the first binary PCM16 microphone upload");
+  assert.equal(await pressed("voice-open", true), true);
+  assert.equal(await pressed("voice-monitor", true), true);
+  await until(() => evaluate('voiceMonitorReplay.output?.state === "running"'), "auto-enabled local playback");
   if (laptopCamera) {
     await until(() => evaluate(`!${field("voice-camera-sharing")}.hidden
       && voiceMonitorReplay.images.some(item => item.picture)`), "a frame from the visible Assistant camera");
@@ -121,49 +125,68 @@ export async function verifyVoiceMonitor(session, { evidence }) {
       && voiceMonitorReplay.images.at(-1)?.picture === false`), "camera sharing to clear while Voice stays on");
     assert.equal(await pressed("voice-open", true), true);
   }
-  await evaluate("voiceMonitorReplay.complete = 1");
-  await until(() => evaluate("voiceMonitorReplay.inputs.includes(2)"), "the next microphone turn while audio is muted");
+
+  // Turn 1: full-duplex audio playback + instant speech_started barge-in.
+  await evaluate("voiceMonitorReplay.emitTurn(1)");
   await text("voice-you", "Input 1");
   await text("voice-assistant", "Output 1");
-  assert.equal((await snapshot()).playbacks, 0);
-
-  await press("voice-monitor");
-  await until(() => evaluate('voiceMonitorReplay.output?.state === "running"'), "local playback enabled");
+  await until(async () => (await snapshot()).playbacks === 1, "first reply playback on the local speaker");
+  await evaluate("voiceMonitorReplay.emitBargeIn()");
+  await until(async () => (await snapshot()).stopped >= 1, "barge-in stopping playback immediately");
   assert.equal(await pressed("voice-open", true), true);
-  await evaluate("voiceMonitorReplay.complete = 2");
-  await until(async () => (await snapshot()).playbacks > 0, "the second reply on the local audio player");
-  await text("voice-action", "bipedal_walk");
-  await until(() => evaluate(`${field("voice-execution")}.textContent.includes("Task 101")`),
-    "the same turn's accepted task");
-  assert.equal((await snapshot()).opens, 2);
+
+  // Mute Monitor audio: suppresses playback while microphone keeps streaming.
   await press("voice-monitor");
   assert.equal(await pressed("voice-monitor", false), true);
   assert.equal(await pressed("voice-open", true), true);
-  await until(async () => (await snapshot()).stopped > 0, "the playing audio stopping");
-  await until(() => evaluate("voiceMonitorReplay.inputs.includes(3)"), "microphone listening after monitor mute");
+  const chunksBeforeMute = (await snapshot()).audioChunks;
+  await evaluate("voiceMonitorReplay.emitTurn(2, { skillTool: true })");
   await text("voice-you", "Input 2");
   await text("voice-assistant", "Output 2");
+  await text("voice-action", "bipedal_walk");
+  await until(() => evaluate(`${field("voice-execution")}.textContent.includes("Task 101")`),
+    "the closed-loop skill tool execution");
+  await until(() => evaluate('voiceMonitorReplay.toolResults.some(r => r.call_id === "call-skill-2")'),
+    "skill tool_result sent back over WebSocket");
+  await until(() => evaluate(`voiceMonitorReplay.audioChunks > ${chunksBeforeMute}`),
+    "microphone continuing to stream while monitor audio is muted");
+  assert.equal((await snapshot()).playbacks, 1);
 
+  // Unmute Monitor audio + direct hardware tool + output suspend/resume.
   await press("voice-monitor");
-  await until(() => evaluate('voiceMonitorReplay.output?.state === "running"'), "the next local playback context");
-  await evaluate("voiceMonitorReplay.complete = 3");
-  await until(async () => (await snapshot()).playbacks === 2, "the third reply scheduled before an output suspension");
+  await until(() => evaluate('voiceMonitorReplay.output?.state === "running"'), "re-enabled local playback");
+  await evaluate("voiceMonitorReplay.emitTurn(3, { hardwareTool: true })");
+  await until(async () => (await snapshot()).playbacks === 2, "third reply scheduled after unmute");
+  await text("voice-action", "Emergency stop");
+  await text("voice-execution", "Emergency stop confirmed.");
+  const stoppedBeforeSuspend = (await snapshot()).stopped;
   await evaluate("voiceMonitorReplay.output.suspend()", true);
-  await until(() => evaluate("voiceMonitorReplay.inputs.includes(4)"), "the microphone opening a turn while output is suspended");
+  await until(async () => (await snapshot()).stopped > stoppedBeforeSuspend, "scheduled audio stopping on output suspend");
   assert.equal(await pressed("voice-monitor", true), true);
-  assert.ok((await snapshot()).stopped >= 2);
   await evaluate("voiceMonitorReplay.output.resume()", true);
-  assert.equal(await pressed("voice-open", true), true);
-  await press("voice-monitor");
 
-  const { opens, playbacks, stopped, writes, images } = await snapshot();
-  assert.equal(opens, 4);
+  // Text turn on the same unified WebSocket.
+  await evaluate(`${field("voice-text-input")}.value = "Check status";
+    ${field("voice-text-form")}.requestSubmit();`);
+  await text("voice-assistant", "Reply to: Check status");
+  assert.deepEqual((await snapshot()).texts, ["Check status"]);
+
+  const { opens, playbacks, stopped, writes, images, contexts, toolResults, texts } = await snapshot();
+  assert.equal(opens, 1);
   assert.equal(playbacks, 2);
   assert.deepEqual(writes, ["/api/motion/prepare", "/api/motion/submit"]);
+  assert.equal(toolResults.length, 1);
+  const parsedToolResult = toolResults[0].result;
+  assert.equal(parsedToolResult.ok, true);
+  assert.equal(parsedToolResult.status, "dispatched");
+  if (laptopCamera) {
+    assert.equal(contexts[0]?.camera_sharing, true);
+    assert.equal(contexts.at(-1)?.camera_sharing, false);
+  }
   await press("voice-open");
   await until(() => evaluate('voiceMonitorReplay.track.readyState === "ended"'), "the mic stopping with Voice");
   await writeFile(join(evidence, "voice-monitor.json"),
-    JSON.stringify({ denial, opens, playbacks, stopped, writes, images }, null, 2));
+    JSON.stringify({ denial, opens, playbacks, stopped, writes, images, contexts, toolResults, texts }, null, 2));
   await checkNarrowLayout();
   await evaluate(`${field("assistant")}.scrollIntoView({ block: "center" })`);
   await screenshot("voice-monitor.png");

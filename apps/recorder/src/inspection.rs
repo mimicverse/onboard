@@ -332,13 +332,16 @@ impl Inspection {
                 let mut source_event = None;
                 if channel.message_encoding == PROTOBUF {
                     let schema = channel.schema.as_ref().context("Missing Protobuf schema")?;
-                    let record =
-                        decode_protobuf(&self.protobuf[&schema.id], &data).with_context(|| {
-                            format!(
-                                "Decode Protobuf payload on channel {} at sequence {}",
-                                channel.topic, header.sequence,
-                            )
-                        })?;
+                    let descriptor = self
+                        .protobuf
+                        .get(&schema.id)
+                        .with_context(|| format!("Unknown Protobuf schema {}", schema.id))?;
+                    let record = decode_protobuf(descriptor, &data).with_context(|| {
+                        format!(
+                            "Decode Protobuf payload on channel {} at sequence {}",
+                            channel.topic, header.sequence,
+                        )
+                    })?;
                     if schema.name == capture::MESSAGE_TYPE {
                         source_event = capture::observe(
                             &mut entry.source_coverage,
@@ -405,8 +408,9 @@ pub(crate) fn read_archive(
     deadline: Option<Instant>,
     mut visit: impl FnMut(ArchiveEntry<'_>) -> Result<()>,
 ) -> Result<Summary> {
+    const MAX_MCAP_RECORD_BYTES: usize = 64 * 1024 * 1024;
     let options = LinearReaderOptions::default()
-        .with_record_length_limit(isize::MAX as usize)
+        .with_record_length_limit(MAX_MCAP_RECORD_BYTES)
         .with_check_finishes_after_end_magic(true)
         .with_emit_chunks(true)
         .with_validate_data_section_crc(true)

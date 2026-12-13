@@ -68,7 +68,8 @@ stage_dirs+=("$relay_stage")
     prepare_application "$relay_stage"
     run_stage_cargo "$relay_stage" clippy --locked --offline --all-targets \
         -p onboard-realtime-relay -p onboard-realtime-wire -- -D warnings
-    run_stage_cargo "$relay_stage" test --locked --offline --all-targets \
+    ONBOARD_JOINT_CONSOLE_BIN="$output/task/onboard-console" \
+        run_stage_cargo "$relay_stage" test --locked --offline --all-targets \
         -p onboard-realtime-relay -p onboard-realtime-wire
     build_stage_release "$relay_stage"
     install -m755 "$relay_stage/target/release/onboard-realtime-relay" "$output/"
@@ -85,4 +86,4 @@ run_stage_cargo "$stage" clippy --locked --offline --all-targets \
 run_stage_cargo "$stage" test --locked --offline --all-targets \
     -p onboard-recorder -p onboard-operator-client
 build_stage_release "$stage"
-"${RECORDER_CHECK_PYTHON:-python3}" -B tests/recorder.py "$stage/target/release/onboard-recorder" "$@"
+"${RECORDER_CHECK_PYTHON:-$app_python}" -B tests/recorder.py "$stage/target/release/onboard-recorder" "$@"

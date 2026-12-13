@@ -5,13 +5,10 @@ SPDX-License-Identifier: GPL-3.0-only
 
 import {
   BROWSER_READ_TIMEOUT_MS,
-  FEEDBACK_REFRESH_MS,
   STARTUP_READ_RETRY_MS,
-  call,
   consoleFetch,
   element,
   formatMeasurement,
-  isConsoleChanged,
   mediaOrigin,
 } from "./api.js";
 import { services } from "./bus.js";
@@ -355,13 +352,15 @@ export function initRobot() {
       uniform mat4 model;
       uniform mat4 view;
       uniform highp int pass;
+      uniform float floorZ;
       out vec3 surface;
       out vec3 lightingNormal;
       void main() {
         surface = (model * vec4(position, 1.0)).xyz;
         if (pass == 2) {
-          surface.xy += surface.z * vec2(-0.30, 0.36);
-          surface.z = 0.00015;
+          float lift = max(0.0, surface.z - floorZ);
+          surface.xy += lift * vec2(-0.30, 0.36);
+          surface.z = floorZ + 0.00015;
         }
         gl_Position = view * vec4(surface, 1.0);
         lightingNormal = transpose(inverse(mat3(model))) * normal;
@@ -437,7 +436,7 @@ export function initRobot() {
     assert(gl.getProgramParameter(program, gl.LINK_STATUS), "Could not link model shaders");
     gl.useProgram(program);
     return Object.fromEntries(
-      ["model", "view", "color", "picking", "pass", "eye"].map((name) => [
+      ["model", "view", "color", "picking", "pass", "eye", "floorZ"].map((name) => [
         name,
         gl.getUniformLocation(program, name),
       ]),
@@ -451,12 +450,16 @@ export function initRobot() {
     const sources = new Set(
       [...robot.links.values()].flatMap(({ visuals }) => visuals.map(({ source }) => source)),
     );
-    const meshBytes = new Map();
-    for (const source of sources) {
-      if (source !== unitCylinder) {
-        meshBytes.set(source, await load(source, (response) => response.arrayBuffer()));
-      }
-    }
+    const meshBytes = new Map(
+      await Promise.all(
+        [...sources]
+          .filter((source) => source !== unitCylinder)
+          .map(async (source) => [
+            source,
+            await load(source, (response) => response.arrayBuffer()),
+          ]),
+      ),
+    );
     const worldView = canvas.dataset.pose === "world";
     const floorVertices = new Float32Array(
       [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]].flatMap(([x, y]) => [
@@ -480,7 +483,7 @@ export function initRobot() {
             : meshBuffer(gl, meshBytes.get(source));
         geometry.set(source, buffer);
       }
-      floor = worldView ? uploadGeometry(gl, floorVertices, box([-1, -1, 0], [1, 1, 0])) : undefined;
+      floor = uploadGeometry(gl, floorVertices, box([-1, -1, 0], [1, 1, 0]));
       uniforms = makeProgram(gl);
       gl.enable(gl.DEPTH_TEST);
       gl.enableVertexAttribArray(0);
@@ -639,10 +642,12 @@ export function initRobot() {
         gl.uniformMatrix4fv(uniforms.model, false, model);
       }
 
-      if (floor && frameCenter) {
+      const floorZ = worldView ? 0 : bounds.center[2] - bounds.half[2];
+      gl.uniform1f(uniforms.floorZ, floorZ);
+      if (floor && (!worldView || frameCenter)) {
         gl.uniform1i(uniforms.pass, 1);
         gl.uniform3f(uniforms.color, 0, 0, 0);
-        bindMesh(floor, multiply(translation([center[0], center[1], 0]), scale([far, far, 1])));
+        bindMesh(floor, multiply(translation([center[0], center[1], floorZ]), scale([far, far, 1])));
         gl.drawArrays(gl.TRIANGLES, 0, floor.vertices);
         if (!picking) {
           gl.uniform1i(uniforms.pass, 2);
@@ -684,6 +689,15 @@ export function initRobot() {
       }
     }
 
+    let drawFrame;
+    function scheduleDraw() {
+      if (drawFrame !== undefined || contextLost) return;
+      drawFrame = requestAnimationFrame(() => {
+        drawFrame = undefined;
+        draw();
+      });
+    }
+
     function updateSelection() {
       const next = selectedMotor();
       element("view-help").textContent =
@@ -692,7 +706,7 @@ export function initRobot() {
           : "Drag to orbit · Scroll to zoom";
       if (next === selected) return;
       selected = next;
-      draw();
+      scheduleDraw();
     }
     window.addEventListener("onboard-motor-selection", updateSelection);
     updateSelection();
@@ -736,18 +750,18 @@ export function initRobot() {
     function orbit(dx, dy) {
       yaw += dx;
       pitch = Math.max(-Math.PI + 0.04, Math.min(-0.04, pitch + dy));
-      draw();
+      scheduleDraw();
     }
     function magnify(factor) {
       zoom = Math.max(0.5, Math.min(3, zoom * factor));
-      draw();
+      scheduleDraw();
     }
     function resetView() {
       yaw = defaultYaw;
       pitch = defaultPitch;
       zoom = 1;
       if (frameCenter) cameraCenter = frameCenter.slice();
-      draw();
+      scheduleDraw();
     }
 
     const zoomIn = element("robot-zoom-in");
@@ -757,7 +771,7 @@ export function initRobot() {
       const enabled = follow.getAttribute("aria-pressed") !== "true";
       follow.setAttribute("aria-pressed", String(enabled));
       if (enabled && frameCenter) cameraCenter = frameCenter.slice();
-      draw();
+      scheduleDraw();
     });
     turn.addEventListener("click", () => orbit(Math.PI / 4, 0));
     zoomIn.addEventListener("click", () => magnify(1.25));
@@ -793,7 +807,9 @@ export function initRobot() {
       drag.moved = true;
       drag.x = event.clientX;
       drag.y = event.clientY;
-      orbit((dx * Math.PI) / canvas.clientWidth, (dy * Math.PI) / canvas.clientHeight);
+      if (canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+        orbit((dx * Math.PI) / canvas.clientWidth, (dy * Math.PI) / canvas.clientHeight);
+      }
     });
     canvas.addEventListener("pointerup", (event) => {
       if (event.pointerId !== drag?.id) return;
@@ -837,12 +853,48 @@ export function initRobot() {
           project(next, name, reading.Measured?.position_rad);
         }
       }
+      const gimbalSource = value?.gimbal_observation ?? value;
+      const gimbal =
+        gimbalSource?.gimbal_recently_received && !gimbalSource?.gimbal?.fault
+          ? gimbalSource.gimbal
+          : undefined;
+      const projectGimbal = (name, deg) => {
+        if (!Number.isFinite(deg)) return;
+        const joint = map.get(name);
+        if (joint && !next.has(joint.name)) {
+          project(next, name, (deg * Math.PI) / 180);
+        }
+      };
+      if (gimbal?.body_joints) {
+        // Unified body-relative coordinate frame across all 3 head axes when bound to body.
+        const bj = gimbal.body_joints;
+        projectGimbal("head_yaw_joint", bj.yaw_deg ?? bj.yaw_target_deg ?? gimbal.estimate?.yaw_deg);
+        projectGimbal(
+          "head_pitch_joint",
+          bj.pitch_deg ?? bj.pitch_target_deg ?? gimbal.estimate?.pitch_deg,
+        );
+        projectGimbal("head_roll_joint", bj.roll_deg);
+      } else if (gimbal?.estimate) {
+        projectGimbal("head_yaw_joint", gimbal.estimate.yaw_deg);
+        projectGimbal("head_pitch_joint", gimbal.estimate.pitch_deg);
+      }
+      const q = paired ? value?.body_feedback?.orientation_wxyz : undefined;
+      const qNorm =
+        Array.isArray(q) && q.length === 4 && q.every(Number.isFinite) ? Math.hypot(...q) : 0;
+      const validQuat = qNorm > 0.5;
+      const nextRoot = validQuat
+        ? worldTransform(zero, q.map((component) => component / qNorm))
+        : identity;
+      const rootChanged = nextRoot.some((component, index) => component !== rootTransform[index]);
       const changed =
+        rootChanged ||
         next.size !== positions.size ||
         [...next].some(([name, angle]) => positions.get(name) !== angle);
+      rootTransform = nextRoot;
       positions = next;
+      const orientationLabel = validQuat ? "IMU orientation" : "relative to base";
       const label = next.size
-        ? `${next.size} ${next.size === 1 ? "joint" : "joints"} · relative to base${value.feedback_fresh ? "" : " · age unknown"}`
+        ? `${next.size} ${next.size === 1 ? "joint" : "joints"} · ${orientationLabel}${value.feedback_fresh ? "" : " · age unknown"}`
         : value?.connected && !paired
           ? "Reference pose · source mismatch"
           : value?.connected
@@ -851,7 +903,7 @@ export function initRobot() {
       viewStatus(next.size ? "available" : "stale", label);
       if (changed) {
         bounds = measure(positions, rootTransform);
-        draw();
+        scheduleDraw();
       }
     }
 
@@ -892,18 +944,19 @@ export function initRobot() {
         motionSource.textContent = "Robot pose feed";
         setMotionStatus(state, label);
       }
-      let refreshTimer;
-      let refreshInFlight = false;
-      async function refresh() {
-        if (refreshInFlight || document.hidden || isConsoleChanged()) return;
-        refreshTimer = undefined;
-        refreshInFlight = true;
+      function updateWorldPose(frame) {
+        if (!frame) {
+          services.showMotorMeasurements();
+          clearMotionSample("unavailable", "Pose source unavailable");
+          viewStatus(
+            "unavailable",
+            lastSample === undefined
+              ? "Reference pose · source unavailable"
+              : "Last world pose · source unavailable",
+          );
+          return;
+        }
         try {
-          const result = await call(root + "pose", {
-            signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
-          });
-          if (result.status !== 200) throw new Error("World pose unavailable");
-          const frame = result.value;
           const sample = BigInt(frame.sampled_at_ns);
           if (lastSample !== undefined && sample < lastSample) {
             throw new Error("World pose out of order");
@@ -936,7 +989,7 @@ export function initRobot() {
               height.textContent = `Base height · ${formatMeasurement(frame.root_position_m[2], " m")}`;
             }
             lastSample = sample;
-            draw();
+            scheduleDraw();
             const base = element("robot-base");
             base.textContent = `Last base XYZ (m) · ${frame.root_position_m.map((value) => formatMeasurement(value)).join(", ")}`;
             base.hidden = false;
@@ -959,27 +1012,12 @@ export function initRobot() {
               ? "Reference pose · source unavailable"
               : "Last world pose · source unavailable",
           );
-        } finally {
-          refreshInFlight = false;
-          if (!isConsoleChanged() && !document.hidden) {
-            refreshTimer = setTimeout(refresh, FEEDBACK_REFRESH_MS);
-          } else {
-            refreshTimer = undefined;
-          }
         }
       }
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden) {
-          if (refreshTimer !== undefined) {
-            clearTimeout(refreshTimer);
-            refreshTimer = undefined;
-          }
-        } else if (!isConsoleChanged() && !refreshInFlight && refreshTimer === undefined) {
-          void refresh();
-        }
-      });
       status.textContent = "Reference pose · awaiting world pose";
-      void refresh();
+      window.addEventListener("onboard-observations", (event) => {
+        updateWorldPose(event.detail?.world_pose ?? null);
+      });
     } else {
       window.addEventListener("onboard-observations", (event) => update(event.detail));
       update();
@@ -990,8 +1028,12 @@ export function initRobot() {
         savedStatus = { state: status.dataset.state ?? "", text: status.textContent };
       }
       contextLost = true;
+      if (drawFrame !== undefined) {
+        cancelAnimationFrame(drawFrame);
+        drawFrame = undefined;
+      }
       pickTarget = undefined;
-      turn.disabled = true;
+      turn.disabled = zoomIn.disabled = zoomOut.disabled = fitView.disabled = true;
       status.dataset.state = "unavailable";
       status.textContent = "3D view context lost";
     });
@@ -999,7 +1041,7 @@ export function initRobot() {
       try {
         setupGlResources();
         contextLost = false;
-        turn.disabled = false;
+        turn.disabled = zoomIn.disabled = zoomOut.disabled = fitView.disabled = false;
         if (savedStatus) {
           if (savedStatus.state) status.dataset.state = savedStatus.state;
           else delete status.dataset.state;

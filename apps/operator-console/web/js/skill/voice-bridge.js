@@ -71,17 +71,26 @@ export function createVoiceBridge(store, callbacks) {
     const result = await store
       .postOriginalId("/api/motion/cancel", id, { "X-Voice-Turn": turn })
       .catch(() => undefined);
-    if (!current()) return;
+    if (!current()) {
+      return {
+        ok: false,
+        status: "unknown",
+        message: "Voice cancellation superseded by a state change.",
+      };
+    }
     const authority = result?.headers.get("X-Voice-Cancel");
     if (authority === "accepted") {
       callbacks.rememberWithdrawal("cancel", turn);
-      await callbacks.sendOriginal(undefined, result);
-      return;
+      return await callbacks.sendOriginal(undefined, result);
     }
     if (authority === "rejected" && !retrying) {
       retainVoiceCancellationTurn(undefined);
       callbacks.display("Voice cancellation was rejected.", result.value?.detail);
-      return;
+      return {
+        ok: false,
+        status: "rejected",
+        message: result.value?.detail || "Voice cancellation was rejected.",
+      };
     }
     // A lost reply may have passed authorization. Read the same original before any explicit retry.
     const currentSaved = store.original;
@@ -89,18 +98,33 @@ export function createVoiceBridge(store, callbacks) {
     if (store.original === currentSaved && current() && authority === "rejected") {
       retry.hidden = true;
       callbacks.display(
-        "The original voice cancellation is unconfirmed. Use Cancel skill if needed.",
+        "The original voice cancellation is unconfirmed. Use Cancel if needed.",
         result.value?.detail,
       );
+      return {
+        ok: false,
+        status: "unknown",
+        message: result.value?.detail || "The original voice cancellation is unconfirmed.",
+      };
     }
+    return {
+      ok: false,
+      status: "unknown",
+      message: "Voice cancellation outcome is unconfirmed. Check Run details.",
+    };
   }
 
-  function runVoiceSkill(turn, current, cancelVoice) {
+  function runVoiceSkill(turn, current) {
     const available = () => current() && !isConsoleChanged() && !services.controlInUse();
     if (sendCommand.disabled || !available()) return undefined;
     return callbacks.startMotion(async () => {
-      if (!available()) return;
-      store.cancelVoiceRelay = cancelVoice;
+      if (!available()) {
+        return {
+          ok: false,
+          status: "rejected",
+          message: "Voice skill start is unavailable in the current state.",
+        };
+      }
       callbacks.retain({
         turn,
         action: "prepare",
@@ -118,23 +142,42 @@ export function createVoiceBridge(store, callbacks) {
           AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
         )
         .catch(() => undefined);
-      if (isConsoleChanged()) return;
+      if (isConsoleChanged()) {
+        return { ok: false, status: "unknown", message: "The Console restarted." };
+      }
       if (store.original !== intended) {
         if (store.original?.turn === turn) await callbacks.findOriginal();
-        return;
+        return {
+          ok: false,
+          status: "unknown",
+          message: "Voice request state changed before prepare completed.",
+        };
       }
       if (!available()) {
         callbacks.retain({ ...intended, action: "cancel_prepare" });
         await callbacks.findOriginal();
-        return;
+        return {
+          ok: false,
+          status: "rejected",
+          message: "Voice request was cancelled before submission.",
+        };
       }
       if (result?.status !== 200) {
         if (result?.status === 503) void checkRuntime();
+        const detail =
+          result?.value?.detail ||
+          (result?.status
+            ? `Skill prepare failed (HTTP ${result.status}).`
+            : "Skill prepare request failed or timed out.");
         callbacks.display(
           "The voice request is unconfirmed. Check the original request in Run details.",
-          result?.value.detail,
+          detail,
         );
-        return;
+        return {
+          ok: false,
+          status: result?.status >= 400 && result.status < 500 ? "rejected" : "unknown",
+          message: detail,
+        };
       }
       callbacks.retain({
         ...result.value,
@@ -145,14 +188,33 @@ export function createVoiceBridge(store, callbacks) {
       });
       if (result.value.manual && !result.value.session) {
         await callbacks.findOriginal();
-        return;
+        return {
+          ok: false,
+          status: "unknown",
+          message: "Manual session token was missing after prepare.",
+        };
       }
       if (result.value.manual) callbacks.startHeartbeats(result.value);
-      await callbacks.sendOriginal(available);
-      if (result.value.manual && store.original?.turn === turn && store.original.action === "submit") {
-        if (available()) await callbacks.prepareStage(result.value.skill, available);
-        else await callbacks.withdraw("withdraw");
+      const submitOutcome = await callbacks.sendOriginal(available);
+      if (!submitOutcome?.ok) {
+        return submitOutcome ?? {
+          ok: false,
+          status: "unknown",
+          message: "Skill submission did not confirm.",
+        };
       }
+      if (result.value.manual && store.original?.turn === turn && store.original.action === "submit") {
+        if (available()) {
+          return await callbacks.prepareStage(result.value.skill, available);
+        }
+        await callbacks.withdraw("withdraw");
+        return {
+          ok: false,
+          status: "rejected",
+          message: "Voice skill was withdrawn before starting motion.",
+        };
+      }
+      return submitOutcome;
     });
   }
 
@@ -193,9 +255,9 @@ export function createVoiceBridge(store, callbacks) {
       };
     };
 
-    services.runVoiceMotion = (turn, motion, context, current, cancelVoice) => {
+    services.runVoiceMotion = (turn, motion, context, current) => {
       if (motion.kind === "start") {
-        return context?.startAvailable ? runVoiceSkill(turn, current, cancelVoice) : undefined;
+        return context?.startAvailable ? runVoiceSkill(turn, current) : undefined;
       }
       if (
         !current() ||
