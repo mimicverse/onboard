@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
-release_tag = "model/M3.2/5ac79bfc5dbd4009d63007dcf9be338f77171f0f"
-source_commit = "55dd62a683c66d3fc45d8c69e00392436e634333"
+release_tag = "model/M3.2/4491e9ae30d717d1a7634cc4e614d47b35656ea0"
+source_commit = "b6919ff1c30ea18c6c77d527dc34f697b2b393a4"
 urdf_archive = "m3.2-urdf.tar.gz"
-urdf_sha256 = "36b1e087ff364027884a2ed02848dc818fd1290131f7c2968a180165e14e274e"
+urdf_sha256 = "c19542730e4a8d128bff132771c122d5ae03308cb3738f13029245bc8e60c93c"
 mjcf_archive = "m3.2-mjcf.tar.gz"
-mjcf_sha256 = "67c11294cc8f29000563f3fae031f89d2beea4b982b6b25d59bcd7075ef960c0"
+mjcf_sha256 = "d7fd4a0c9370ed8babfe84659e7efee5c32a17285462fc869afc3add35db6473"
