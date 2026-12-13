@@ -13,11 +13,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use onboard_operator_client::{camera, tactile::Config as TactileConfig, tactile::Kind};
 
-use crate::{
-    control::Scope,
-    http_lane::{Binding, Lane},
-    realtime,
-};
+use crate::{control::Scope, realtime};
 
 pub(super) struct CameraPreview<'a> {
     pub config: camera::Config,
@@ -30,26 +26,26 @@ pub(super) struct HttpConfig<'a> {
     pub public_origin: Option<&'a str>,
     pub timeout: Duration,
     pub workers: NonZeroUsize,
-    pub lanes: Vec<Binding>,
 }
 
-pub(super) struct ControlConfig<'a> {
-    pub scopes: Vec<Scope<'a>>,
+pub(super) struct ControlConfig {
+    pub scopes: Vec<Scope>,
     pub idle_timeout: Option<Duration>,
     pub simulation_reset: bool,
 }
 
 pub(super) struct ObservationConfig<'a> {
     pub body: Option<(&'a Path, Option<Duration>)>,
-    pub gimbal: Option<(&'a Path, &'a str)>,
+    pub gimbal: Option<(&'a Path, String)>,
 }
 
 #[derive(Default)]
 pub(super) struct MediaConfig<'a> {
     pub camera: Option<CameraPreview<'a>>,
     pub tactile_previews: BTreeMap<&'a str, CameraPreview<'a>>,
-    pub tactile_states: BTreeMap<&'a str, (Kind, TactileConfig)>,
+    pub tactile_states: BTreeMap<&'a str, TactileConfig>,
     pub touch_displays: BTreeMap<&'a str, BTreeMap<u8, &'a str>>,
+    pub vision_tactile: BTreeMap<String, PathBuf>,
     pub model: Option<&'a Path>,
     pub robot_pose_socket: Option<&'a Path>,
     pub backend_label: Option<&'a str>,
@@ -67,12 +63,14 @@ pub(super) struct TaskConfig<'a> {
 
 pub(super) struct Configuration<'a> {
     pub http: HttpConfig<'a>,
-    pub control: ControlConfig<'a>,
+    pub control: ControlConfig,
     pub observation: ObservationConfig<'a>,
     pub media: MediaConfig<'a>,
     pub task: TaskConfig<'a>,
     pub realtime: Option<realtime::Config<'a>>,
     pub recorder: Option<PathBuf>,
+    pub audio_socket: Option<PathBuf>,
+    pub board_monitor_socket: Option<PathBuf>,
 }
 
 struct ParsedPrefix<'a> {
@@ -80,7 +78,6 @@ struct ParsedPrefix<'a> {
     task_endpoint: Option<&'a Path>,
     timeout: Duration,
     http_workers: NonZeroUsize,
-    lane_start_port: Option<u16>,
     idle_timeout: Option<Duration>,
     control_and_observation: &'a [OsString],
     profile: &'a [OsString],
@@ -96,6 +93,8 @@ struct ProfileOptions<'a> {
     realtime: Option<realtime::Config<'a>>,
     public_origin: Option<&'a str>,
     recorder: Option<PathBuf>,
+    audio_socket: Option<PathBuf>,
+    board_monitor_socket: Option<PathBuf>,
 }
 
 pub(super) fn parse(args: &[OsString]) -> Result<Configuration<'_>> {
@@ -115,21 +114,12 @@ pub(super) fn parse(args: &[OsString]) -> Result<Configuration<'_>> {
     )?;
     validate_profile_constraints(prefix.listen, prefix.task_endpoint, &profile)?;
 
-    let lanes = build_lanes(
-        prefix.listen,
-        prefix.lane_start_port,
-        &profile.media,
-        profile.recorder.is_some(),
-        profile.public_origin.is_some(),
-    )?;
-
     Ok(Configuration {
         http: HttpConfig {
             listen: prefix.listen,
             public_origin: profile.public_origin,
             timeout: prefix.timeout,
             workers: prefix.http_workers,
-            lanes,
         },
         control: ControlConfig {
             scopes,
@@ -146,6 +136,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<Configuration<'_>> {
         },
         realtime: profile.realtime,
         recorder: profile.recorder,
+        audio_socket: profile.audio_socket,
+        board_monitor_socket: profile.board_monitor_socket,
     })
 }
 
@@ -162,12 +154,6 @@ fn parse_prefix(args: &[OsString]) -> Result<ParsedPrefix<'_>> {
         _ => bail!("{USAGE}"),
     };
     let http_workers: NonZeroUsize = parse_text(workers_arg, "HTTP worker count")?;
-    let (lane_start_port, options) = match options {
-        [flag, first, rest @ ..] if flag == "--http-lane-start-port" => {
-            (Some(parse_text(first, "HTTP lane start port")?), rest)
-        }
-        _ => (None, options),
-    };
     let (idle_timeout, options) = match options {
         [flag, value, rest @ ..] if flag == "--control-idle-ms" => {
             let idle: NonZeroU32 = parse_text(value, "Control idle period")?;
@@ -187,7 +173,6 @@ fn parse_prefix(args: &[OsString]) -> Result<ParsedPrefix<'_>> {
         task_endpoint,
         timeout: Duration::from_millis(timeout_ms),
         http_workers,
-        lane_start_port,
         idle_timeout,
         control_and_observation,
         profile,
@@ -202,6 +187,9 @@ fn is_profile_flag(arg: &OsString) -> bool {
                 | "--tactile-preview"
                 | "--tactile-state"
                 | "--tactile-electrode"
+                | "--vision-tactile"
+                | "--audio-socket"
+                | "--board-monitor-socket"
                 | "--robot-preview"
                 | "--robot-pose-socket"
                 | "--simulation-reset"
@@ -238,16 +226,25 @@ fn parse_listen_address(raw: &OsString) -> Result<SocketAddr> {
 
 fn parse_control_and_observations(
     mut rest: &[OsString],
-) -> Result<(Vec<Scope<'_>>, ObservationConfig<'_>)> {
+) -> Result<(Vec<Scope>, ObservationConfig<'_>)> {
     let mut scopes = Vec::new();
     while let [flag, name, socket, binding, mode, remaining @ ..] = rest
         && flag == "--control-scope"
     {
         scopes.push(Scope {
-            name: name.to_str().context("Control scope must be text")?,
-            socket: Path::new(socket),
-            binding: binding.to_str().context("Control binding must be text")?,
-            mode: mode.to_str().context("Control mode must be text")?,
+            name: name
+                .to_str()
+                .context("Control scope must be text")?
+                .to_owned(),
+            socket: PathBuf::from(socket),
+            binding: binding
+                .to_str()
+                .context("Control binding must be text")?
+                .to_owned(),
+            mode: mode
+                .to_str()
+                .context("Control mode must be text")?
+                .to_owned(),
         });
         rest = remaining;
     }
@@ -281,13 +278,13 @@ fn parse_control_and_observations(
 }
 
 fn parse_gimbal_binding<'a>(
-    scopes: &[Scope<'a>],
+    scopes: &[Scope],
     next: &'a [OsString],
-) -> Result<(&'a str, &'a [OsString])> {
+) -> Result<(String, &'a [OsString])> {
     let scope_binding = scopes
         .iter()
         .find(|scope| scope.name == "gimbal")
-        .map(|scope| scope.binding);
+        .map(|scope| scope.binding.as_str());
     match next {
         [binding, rest @ ..] if !binding.as_encoded_bytes().starts_with(b"--") => {
             let binding = binding
@@ -298,17 +295,19 @@ fn parse_gimbal_binding<'a>(
                     && scope_binding.is_none_or(|expected| expected == binding),
                 "Gimbal observation binding must match the configured gimbal scope"
             );
-            Ok((binding, rest))
+            Ok((binding.to_owned(), rest))
         }
         _ => Ok((
-            scope_binding.context("Specify the expected binding for the Gimbal observation")?,
+            scope_binding
+                .context("Specify the expected binding for the Gimbal observation")?
+                .to_owned(),
             next,
         )),
     }
 }
 
 fn validate_control_and_observations(
-    scopes: &[Scope<'_>],
+    scopes: &[Scope],
     idle_timeout: Option<Duration>,
     http_workers: NonZeroUsize,
     observation: &ObservationConfig<'_>,
@@ -324,11 +323,12 @@ fn validate_control_and_observations(
         );
     }
     let body_socket = observation.body.map(|(path, _)| path);
-    let gimbal_socket = observation.gimbal.map(|(path, _)| path);
+    let gimbal_socket = observation.gimbal.as_ref().map(|(path, _)| *path);
     ensure!(
         (body_socket.is_none() || body_socket != gimbal_socket)
             && scopes.iter().all(|scope| {
-                Some(scope.socket) != body_socket && Some(scope.socket) != gimbal_socket
+                Some(scope.socket.as_path()) != body_socket
+                    && Some(scope.socket.as_path()) != gimbal_socket
             }),
         "Each observation stream requires a separate socket"
     );
@@ -466,6 +466,49 @@ fn parse_profile_options<'a>(
                 next
             }
             [flag, path, next @ ..]
+                if flag == "--audio-socket" && profile.audio_socket.is_none() =>
+            {
+                let path = Path::new(path);
+                ensure!(
+                    path.is_absolute(),
+                    "Audio provider socket path must be absolute"
+                );
+                profile.audio_socket = Some(path.to_owned());
+                next
+            }
+            [flag, path, next @ ..]
+                if flag == "--board-monitor-socket" && profile.board_monitor_socket.is_none() =>
+            {
+                let path = Path::new(path);
+                ensure!(
+                    path.is_absolute(),
+                    "Board monitor socket path must be absolute"
+                );
+                profile.board_monitor_socket = Some(path.to_owned());
+                next
+            }
+            [flag, side, path, next @ ..] if flag == "--vision-tactile" => {
+                let side = side.to_str().context("Vision tactile side must be text")?;
+                ensure!(
+                    matches!(side, "left" | "right"),
+                    "Vision tactile side must be left or right"
+                );
+                let path = Path::new(path);
+                ensure!(
+                    path.is_absolute(),
+                    "Vision tactile socket path must be absolute"
+                );
+                ensure!(
+                    profile
+                        .media
+                        .vision_tactile
+                        .insert(side.to_owned(), path.to_owned())
+                        .is_none(),
+                    "Repeated vision tactile side"
+                );
+                next
+            }
+            [flag, path, next @ ..]
                 if flag == "--activation-readiness" && profile.activation_readiness.is_none() =>
             {
                 let path = Path::new(path);
@@ -590,7 +633,7 @@ fn parse_tactile_state<'a>(
     bus: &'a OsString,
     address: &'a OsString,
     sensory_endpoints: &mut BTreeSet<&'a Path>,
-) -> Result<(&'a str, (Kind, TactileConfig))> {
+) -> Result<(&'a str, TactileConfig)> {
     ensure!(
         sensory_endpoints.insert(Path::new(socket)),
         "Repeated sensor socket"
@@ -603,7 +646,7 @@ fn parse_tactile_state<'a>(
     let bus_number: u32 = parse_text(bus, "tactile I2C bus")?;
     let address_number: u16 = parse_text(address, "tactile I2C address")?;
     let config = TactileConfig::new(Path::new(socket), kind, stream, bus_number, address_number)?;
-    Ok((stream, (kind, config)))
+    Ok((stream, config))
 }
 
 fn parse_realtime_turns<'a>(
@@ -676,7 +719,7 @@ fn validate_profile_constraints(
             .media
             .tactile_states
             .get(stream)
-            .is_some_and(|(kind, _)| matches!(kind, Kind::Touch))),
+            .is_some_and(|config| matches!(config.kind(), Kind::Touch))),
         "Displayed electrodes require a configured contact stream"
     );
     ensure!(
@@ -701,70 +744,11 @@ fn validate_profile_constraints(
         profile.media.robot_pose_socket.is_none() || profile.media.model.is_some(),
         "Robot pose socket requires a robot preview manifest"
     );
-    Ok(())
-}
-
-fn build_lanes(
-    listen: SocketAddr,
-    first: Option<u16>,
-    media: &MediaConfig<'_>,
-    has_recorder: bool,
-    public: bool,
-) -> Result<Vec<Binding>> {
-    let media_lane = match (media.camera.is_some(), media.model.is_some()) {
-        (true, true) => Some(Lane::CameraAndModel),
-        (true, false) => Some(Lane::Camera),
-        (false, true) => Some(Lane::Model),
-        (false, false) => None,
-    };
-    let roles = media_lane
-        .into_iter()
-        .chain(media.tactile_previews.keys().map(|_| Lane::Camera))
-        .chain(media.tactile_states.keys().map(|_| Lane::Tactile))
-        .chain(has_recorder.then_some(Lane::Recorder))
-        .collect::<Vec<_>>();
-    lane_bindings(listen, first, roles, public)
-}
-
-fn lane_bindings(
-    listen: SocketAddr,
-    first: Option<u16>,
-    roles: Vec<Lane>,
-    public: bool,
-) -> Result<Vec<Binding>> {
-    let count = roles.len();
     ensure!(
-        !public || listen.port() != 0,
+        profile.public_origin.is_none() || listen.port() != 0,
         "Set a fixed private Console port for HTTPS"
     );
-    if let Some(first) = first {
-        let end = usize::from(first) + count;
-        ensure!(
-            first != 0 && count != 0 && end <= usize::from(u16::MAX) + 1,
-            "HTTP lane port range must fit the configured lanes"
-        );
-        ensure!(
-            !(usize::from(first)..end).contains(&usize::from(listen.port())),
-            "HTTP lane port range overlaps the console port"
-        );
-    } else {
-        ensure!(
-            count == 0 || (listen.ip().is_loopback() && !public),
-            "Set --http-lane-start-port for the configured board or HTTPS lanes"
-        );
-    }
-    Ok(roles
-        .into_iter()
-        .enumerate()
-        .map(|(offset, lane)| {
-            let port = first.map_or(0, |first| first + offset as u16);
-            Binding {
-                address: SocketAddr::new(listen.ip(), port),
-                lane,
-                public,
-            }
-        })
-        .collect())
+    Ok(())
 }
 
 fn valid_https_origin(origin: &str) -> bool {
@@ -825,4 +809,38 @@ fn valid_https_origin(origin: &str) -> bool {
         .is_ok_and(|number| number != 0 && number != 443 && number.to_string() == port)
 }
 
-pub(super) const USAGE: &str = "Usage: onboard-console <http-address> [<runtime-socket>] <io-timeout-ms> --http-workers <count> [--http-lane-start-port <port>] [--control-idle-ms <ms>] [--control-scope <name> <socket> <binding> <mode> ...] [--observation-socket <absolute-path> [--observation-local-max-age-ms <ms>]] [--gimbal-observation-socket <absolute-path> [<binding>]] [--camera-preview <socket> <stream> <sensor> <max-frame-bytes>] [--tactile-preview <left|right> <socket> <stream> <max-frame-bytes>]... [--tactile-state <pressure|touch> <socket> <stream> <i2c-bus> <i2c-address>]... [--tactile-electrode <stream> <index> <point>]... [--robot-preview <absolute-model-manifest> [--robot-pose-socket <absolute-socket>]] [--simulation-reset] [--backend-label <label>] [--camera-label <label>] [--local-camera-preview] [--disable-robot-target] [--recorder-control <absolute-socket>] [--motion-actions <absolute-profile>] [--realtime-turns <absolute-relay-socket> <relay-uid> [<absolute-state-directory> <retained-turns> <retention-ms>] [--assistant-descriptions <absolute-path>]] [--public-origin <https-origin>] [--activation-readiness <absolute-socket>]";
+pub(super) const USAGE: &str = "\
+Usage:
+  onboard-console [check-config [--http-routes | --motion | --activation]] \\
+      <http-address> [<runtime-socket>] <io-timeout-ms> --http-workers <count> [OPTIONS]
+  onboard-console -h | --help
+  onboard-console -V | --version
+
+Control & observations:
+  --control-idle-ms <ms>
+  --control-scope <name> <socket> <binding> <mode> ...
+  --observation-socket <absolute-path> [--observation-local-max-age-ms <ms>]
+  --gimbal-observation-socket <absolute-path> [<binding>]
+  --simulation-reset
+
+Media, tactile & board telemetry:
+  --camera-preview <socket> <stream> <sensor> <max-frame-bytes>
+  --tactile-preview <left|right> <socket> <stream> <max-frame-bytes>
+  --tactile-state <pressure|touch> <socket> <stream> <i2c-bus> <i2c-address>
+  --tactile-electrode <stream> <index> <point>
+  --vision-tactile <left|right> <absolute-socket>
+  --audio-socket <absolute-socket>
+  --board-monitor-socket <absolute-socket>
+  --robot-preview <absolute-model-manifest> [--robot-pose-socket <absolute-socket>]
+  --recorder-control <absolute-socket>
+
+Tasks, voice & presentation:
+  --motion-actions <absolute-profile>
+  --assistant-descriptions <absolute-path>
+  --activation-readiness <absolute-socket>
+  --realtime-turns <absolute-relay-socket> <relay-uid> [<absolute-state-directory> <retained-turns> <retention-ms>]
+  --backend-label <label>
+  --camera-label <label>
+  --local-camera-preview
+  --disable-robot-target
+  --public-origin <https-origin>";

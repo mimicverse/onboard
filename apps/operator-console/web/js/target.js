@@ -3,50 +3,62 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 */
 
-import { BROWSER_READ_TIMEOUT_MS, consoleFetch, element } from "./api.js";
+import { BROWSER_READ_TIMEOUT_MS, call, consoleFetch, element } from "./api.js";
 import { services } from "./bus.js";
 
-function robotTarget(input) {
-  const host = !input.startsWith("[") && input.split(":").length > 2 ? `[${input}]` : input;
-  const address = new URL(`https://${host}`);
-  if (!/^\d+\.\d+\.\d+\.\d+$|^\[/.test(address.hostname) || /[\\/\s?#@]/.test(input)) {
-    throw Error("Enter the robot’s IP address.");
+export function parseRobotTarget(raw) {
+  const input = raw.trim();
+  if (!input || /[\s?#@\\]/.test(input)) {
+    throw Error("Enter a robot IP, IP:port, or http(s):// address.");
+  }
+  let candidate;
+  if (/^https?:\/\//i.test(input)) {
+    candidate = input;
+  } else {
+    const bareIpv6 = !input.startsWith("[") && input.split(":").length > 2;
+    const hostPort = bareIpv6 ? `[${input}]` : input;
+    const explicitPort = !bareIpv6 && /:\d+$/.test(hostPort);
+    const scheme = explicitPort && !hostPort.endsWith(":443") ? "http" : "https";
+    candidate = `${scheme}://${hostPort}`;
+  }
+  const address = new URL(candidate);
+  if (
+    !["http:", "https:"].includes(address.protocol) ||
+    (address.pathname && address.pathname !== "/") ||
+    address.search ||
+    address.hash ||
+    !/^\d+\.\d+\.\d+\.\d+$|^\[/.test(address.hostname)
+  ) {
+    throw Error("Enter a robot IP, IP:port, or http(s):// address.");
   }
   return address.origin;
 }
 
+function formatHost(origin) {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
+
 export function initTargetPicker() {
   element("target-address").textContent = location.host;
+  const picker = element("target-picker");
   const targetForm = element("target-form");
+  const discoveredList = element("target-discovered");
+  const scanStatus = element("target-scan-status");
+  const rescanButton = element("target-rescan");
+  const robotRadio = targetForm.querySelector('[name="target"][value="robot"]');
+  const allowRobot = Boolean(robotRadio && !robotRadio.disabled);
 
-  targetForm.addEventListener("change", (event) => {
-    if (event.target.name !== "target") return;
-    const selected = targetForm.elements.target.value;
-    for (const [kind, input] of [
-      ["robot", "target-input"],
-      ["simulation", "target-port"],
-    ]) {
-      const active = selected === kind;
-      element(`target-${kind}`).hidden = !active;
-      element(input).disabled = !active;
-      element(input).required = active;
-    }
-    element("target-switch").disabled = !selected;
-    element("target-message").textContent = "";
-  });
-
-  targetForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
+  async function switchToOrigin(address) {
     const main = document.querySelector("main");
     const submit = element("target-switch");
-    if (main.inert || submit.disabled) return;
+    if (main.inert) return;
     const message = element("target-message");
+    const previousSubmitDisabled = submit.disabled;
     try {
-      const selected = targetForm.elements.target.value;
-      const address =
-        selected === "robot"
-          ? robotTarget(element("target-input").value.trim())
-          : `http://127.0.0.1:${element("target-port").valueAsNumber}`;
       if (new URL(address).origin === location.origin) {
         throw Error("This is the current Console.");
       }
@@ -65,6 +77,7 @@ export function initTargetPicker() {
       main.inert = true;
       targetForm.querySelector("fieldset").disabled = true;
       submit.disabled = true;
+      if (rescanButton) rescanButton.disabled = true;
       message.textContent = "Checking the current target…";
       await services.checkMotionBeforeSwitch();
       if (element("control")) {
@@ -84,9 +97,124 @@ export function initTargetPicker() {
     } catch (error) {
       main.inert = false;
       targetForm.querySelector("fieldset").disabled = false;
-      submit.disabled = false;
+      submit.disabled = previousSubmitDisabled;
+      if (rescanButton) rescanButton.disabled = false;
       message.textContent =
         error instanceof TypeError ? "Check the Console address and connection." : error.message;
+    }
+  }
+
+  function renderDiscovered(liveTargets) {
+    const merged = [];
+    const seen = new Set();
+    for (const target of liveTargets) {
+      if (!target?.origin || seen.has(target.origin)) continue;
+      if (target.kind === "robot" && !allowRobot) continue;
+      seen.add(target.origin);
+      merged.push(target);
+    }
+    if (!merged.length) {
+      discoveredList.hidden = true;
+      discoveredList.replaceChildren();
+      scanStatus.textContent = "No nearby targets found. Enter a target manually below.";
+      scanStatus.hidden = false;
+      return;
+    }
+    const items = merged.map((target) => {
+      const li = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "target-choice";
+      button.disabled = Boolean(target.current);
+      const top = document.createElement("span");
+      top.className = "target-choice-main";
+      const label = document.createElement("strong");
+      label.textContent = target.label;
+      const badge = document.createElement("span");
+      badge.className = "target-badge";
+      badge.dataset.kind = target.current ? "current" : target.kind;
+      badge.textContent = target.current
+        ? "Current"
+        : target.kind === "simulation"
+          ? "Local MuJoCo"
+          : "Robot";
+      top.append(label, badge);
+      const host = document.createElement("span");
+      host.className = "target-choice-host";
+      host.textContent = formatHost(target.origin);
+      button.append(top, host);
+      if (!target.current) {
+        button.addEventListener("click", () => {
+          void switchToOrigin(target.origin);
+        });
+      }
+      li.append(button);
+      return li;
+    });
+    discoveredList.replaceChildren(...items);
+    discoveredList.hidden = false;
+    const otherCount = merged.filter((t) => !t.current).length;
+    scanStatus.textContent = otherCount
+      ? `Found ${otherCount} other ${otherCount === 1 ? "target" : "targets"}. Select to switch or enter manually below.`
+      : "Only this Console is currently visible. Enter another target manually below.";
+    scanStatus.hidden = false;
+  }
+
+  let scanning = false;
+  async function scanTargets() {
+    if (scanning || !discoveredList) return;
+    scanning = true;
+    if (rescanButton) rescanButton.disabled = true;
+    scanStatus.textContent = "Scanning nearby targets…";
+    scanStatus.hidden = false;
+    try {
+      const { status, value } = await call("/api/targets", {
+        signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+      });
+      renderDiscovered(status === 200 && Array.isArray(value?.targets) ? value.targets : []);
+    } catch {
+      renderDiscovered([]);
+    } finally {
+      scanning = false;
+      if (rescanButton && !document.querySelector("main").inert) rescanButton.disabled = false;
+    }
+  }
+
+  picker?.addEventListener("toggle", () => {
+    if (picker.open) void scanTargets();
+  });
+  rescanButton?.addEventListener("click", () => {
+    void scanTargets();
+  });
+
+  targetForm.addEventListener("change", (event) => {
+    if (event.target.name !== "target") return;
+    const selected = targetForm.elements.target.value;
+    for (const [kind, input] of [
+      ["robot", "target-input"],
+      ["simulation", "target-port"],
+    ]) {
+      const active = selected === kind;
+      element(`target-${kind}`).hidden = !active;
+      element(input).disabled = !active;
+      element(input).required = active;
+    }
+    element("target-switch").disabled = !selected;
+    element("target-message").textContent = "";
+  });
+
+  targetForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (element("target-switch").disabled) return;
+    const selected = targetForm.elements.target.value;
+    try {
+      const address =
+        selected === "robot"
+          ? parseRobotTarget(element("target-input").value)
+          : `http://127.0.0.1:${element("target-port").valueAsNumber}`;
+      await switchToOrigin(address);
+    } catch (error) {
+      element("target-message").textContent = error.message;
     }
   });
 

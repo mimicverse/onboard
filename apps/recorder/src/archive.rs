@@ -4,9 +4,15 @@
 use std::{
     cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
-    fs::{File, OpenOptions},
+    ffi::CString,
+    fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,36 +28,63 @@ use rustix::{
     io::Errno,
 };
 use serde::Deserialize;
-use tempfile::{NamedTempFile, TempPath};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 
 pub const PROTOBUF: &str = "protobuf";
 
 pub struct Archive<'a> {
     writer: mcap::Writer<ArchiveSink<'a>>,
-    output: &'a Path,
+    output: PathBuf,
+    written: Arc<AtomicU64>,
 }
 
 impl<'a> Archive<'a> {
-    pub fn create(output: &'a Path) -> Result<Self> {
-        Self::create_with_budget(output, None)
+    pub fn create(output: &Path) -> Result<Self> {
+        Self::create_inner(output, None, None)
     }
 
-    pub fn create_with_budget(output: &'a Path, remaining: Option<&'a Cell<u64>>) -> Result<Self> {
+    pub fn create_with_budget(output: &Path, remaining: Option<&'a Cell<u64>>) -> Result<Self> {
+        Self::create_inner(output, remaining, None)
+    }
+
+    pub fn create_chunked(output: &Path, chunk_size: u64) -> Result<Self> {
+        ensure!(
+            chunk_size >= 4096,
+            "MCAP chunk size must be at least 4096 bytes"
+        );
+        Self::create_inner(output, None, Some(chunk_size))
+    }
+
+    fn create_inner(
+        output: &Path,
+        remaining: Option<&'a Cell<u64>>,
+        chunk_size: Option<u64>,
+    ) -> Result<Self> {
         let temporary = NamedTempFile::new_in(parent_dir(output))
             .with_context(|| format!("Create temporary archive for {}", output.display()))?;
-        let file = if remaining.is_some() {
-            ArchiveFile::Append {
-                path: temporary.into_temp_path(),
-                position: 0,
-            }
-        } else {
-            ArchiveFile::Open(temporary)
+        let options = match chunk_size {
+            Some(size) => WriteOptions::new()
+                .use_chunks(true)
+                .chunk_size(Some(size))
+                .compression(None),
+            None => WriteOptions::new().use_chunks(false),
         };
-        let writer = WriteOptions::new().use_chunks(false).create(ArchiveSink {
-            file: BufWriter::new(file),
+        let written = Arc::new(AtomicU64::new(0));
+        let writer = options.create(ArchiveSink {
+            file: BufWriter::new(temporary),
             remaining,
+            written: Arc::clone(&written),
         })?;
-        Ok(Self { writer, output })
+        Ok(Self {
+            writer,
+            output: output.to_path_buf(),
+            written,
+        })
+    }
+
+    pub fn written_bytes(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     pub fn channel(
@@ -83,8 +116,26 @@ impl<'a> Archive<'a> {
     }
 
     pub fn publish(self) -> Result<()> {
-        let output = self.output;
-        publish_archive(self.finish()?, output)
+        let output = self.output.clone();
+        publish_archive(self.finish()?, &output)
+    }
+
+    /// Finalize, fsync, and compute exact byte size and SHA-256 digest on the staging
+    /// temporary file BEFORE publishing it to its final destination path.
+    pub fn stage_with_digest(self) -> Result<StagedArchive> {
+        let output = self.output.clone();
+        let mut temporary = self.finish()?;
+        temporary.as_file().sync_all()?;
+        temporary.rewind()?;
+        let mut hasher = Sha256::new();
+        let bytes = io::copy(temporary.as_file_mut(), &mut hasher)?;
+        let sha256 = format!("{:x}", hasher.finalize());
+        Ok(StagedArchive {
+            temporary,
+            output,
+            bytes,
+            sha256,
+        })
     }
 
     fn finish(mut self) -> Result<NamedTempFile> {
@@ -93,9 +144,62 @@ impl<'a> Archive<'a> {
             .into_inner()
             .file
             .into_inner()
-            .map_err(|error| error.into_error())?
-            .into_temporary()
+            .map_err(|error| error.into_error().into())
     }
+}
+
+/// An MCAP archive that has been finalized, fsynced, and hashed on disk in a temporary file,
+/// ready for crash-safe publication. Dropping without `publish()` removes the staging file.
+pub struct StagedArchive {
+    temporary: NamedTempFile,
+    output: PathBuf,
+    bytes: u64,
+    sha256: String,
+}
+
+impl StagedArchive {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Atomically link the finalized, fsynced staging file to its destination path without
+    /// overwriting an existing archive. Callers that record publication durably before syncing
+    /// the parent directory should call `persist_file()` followed by `sync_output_dir()`.
+    pub fn persist_file(self) -> Result<PathBuf> {
+        self.temporary
+            .persist_noclobber(&self.output)
+            .with_context(|| format!("Publish archive {}", self.output.display()))?;
+        Ok(self.output)
+    }
+
+    #[cfg(test)]
+    pub fn publish(self) -> Result<()> {
+        let output = self.persist_file()?;
+        sync_directory(parent_dir(&output))
+    }
+}
+
+pub fn sync_output_dir(path: &Path) -> Result<()> {
+    sync_directory(parent_dir(path))
+}
+
+pub fn available_bytes(directory: &Path) -> Result<u64> {
+    let c_path =
+        CString::new(directory.as_os_str().as_bytes()).context("Invalid archive directory path")?;
+    // SAFETY: statvfs struct is plain old data and initialized by libc::statvfs on success.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is valid writable storage.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
+    ensure!(
+        rc == 0,
+        "Failed to query filesystem space: {}",
+        io::Error::last_os_error()
+    );
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 fn publish_archive(temporary: NamedTempFile, output: &Path) -> Result<()> {
@@ -113,20 +217,20 @@ pub fn sync_directory(path: &Path) -> Result<()> {
 }
 
 struct ArchiveSink<'a> {
-    file: BufWriter<ArchiveFile>,
+    file: BufWriter<NamedTempFile>,
     remaining: Option<&'a Cell<u64>>,
+    written: Arc<AtomicU64>,
 }
 
 impl Write for ArchiveSink<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // Unchunked projection appends records. Charge bytes before they reach the buffer
-        // so all concurrently open shards use the same budget.
         if let Some(remaining) = self.remaining
             && bytes.len() as u64 > remaining.get()
         {
             return Err(io::Error::other("Archive exceeds staging budget"));
         }
         let written = self.file.write(bytes)?;
+        self.written.fetch_add(written as u64, Ordering::Relaxed);
         if let Some(remaining) = self.remaining {
             remaining.set(remaining.get() - written as u64);
         }
@@ -141,57 +245,6 @@ impl Write for ArchiveSink<'_> {
 impl Seek for ArchiveSink<'_> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.file.seek(to)
-    }
-}
-
-enum ArchiveFile {
-    Open(NamedTempFile),
-    Append { path: TempPath, position: u64 },
-}
-
-impl ArchiveFile {
-    fn into_temporary(self) -> Result<NamedTempFile> {
-        match self {
-            Self::Open(file) => Ok(file),
-            Self::Append { path, .. } => {
-                let file = OpenOptions::new().write(true).open(&path)?;
-                Ok(NamedTempFile::from_parts(file, path))
-            }
-        }
-    }
-}
-
-impl Write for ArchiveFile {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Open(file) => file.write(bytes),
-            Self::Append { path, position } => {
-                // Export scratch is private. Retain the path and close its descriptor
-                // between buffer flushes so the topic count does not consume the FD limit.
-                let count = OpenOptions::new().append(true).open(path)?.write(bytes)?;
-                *position += count as u64;
-                Ok(count)
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Open(file) => file.flush(),
-            Self::Append { .. } => Ok(()),
-        }
-    }
-}
-
-impl Seek for ArchiveFile {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        match self {
-            Self::Open(file) => file.seek(to),
-            Self::Append { position, .. } if to == SeekFrom::Current(0) => Ok(*position),
-            Self::Append { .. } => Err(io::Error::other(
-                "Projected archives only support appending",
-            )),
-        }
     }
 }
 
@@ -336,6 +389,18 @@ pub fn decode_protobuf(message_type: &MessageDescriptor, payload: &[u8]) -> Resu
 }
 
 pub fn record_descriptor(file: &str, message: &str, fields: &[(i32, &str, Type)]) -> Vec<u8> {
+    let spec: Vec<_> = fields
+        .iter()
+        .map(|&(number, name, kind)| (number, name, Label::Optional, kind))
+        .collect();
+    record_descriptor_labeled(file, message, &spec)
+}
+
+pub fn record_descriptor_labeled(
+    file: &str,
+    message: &str,
+    fields: &[(i32, &str, Label, Type)],
+) -> Vec<u8> {
     FileDescriptorSet {
         file: vec![FileDescriptorProto {
             name: Some(file.into()),
@@ -345,10 +410,10 @@ pub fn record_descriptor(file: &str, message: &str, fields: &[(i32, &str, Type)]
                 name: Some(message.into()),
                 field: fields
                     .iter()
-                    .map(|&(number, name, kind)| FieldDescriptorProto {
+                    .map(|&(number, name, label, kind)| FieldDescriptorProto {
                         name: Some(name.into()),
                         number: Some(number),
-                        label: Some(Label::Optional as i32),
+                        label: Some(label as i32),
                         r#type: Some(kind as i32),
                         ..Default::default()
                     })

@@ -3,7 +3,15 @@
 # shellcheck shell=bash
 
 app_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-app_toolchain=$(python3 -B - "$app_root/../rust-toolchain.toml" <<'PYTHON'
+if [[ -n ${PYTHON:-} ]]; then
+    app_python="$PYTHON"
+elif command -v python3.12 >/dev/null 2>&1; then
+    app_python=$(command -v python3.12)
+else
+    echo "Python 3.12 is required (set PYTHON or install python3.12)." >&2
+    exit 1
+fi
+app_toolchain=$("$app_python" -B - "$app_root/../rust-toolchain.toml" <<'PYTHON'
 import sys
 import tomllib
 with open(sys.argv[1], "rb") as lock:
@@ -25,14 +33,14 @@ select_application() {
 prepare_application() {
     local stage=$1
     shift
-    python3 -B "$app_root/../build/archives.py" prepare "$app_directory/Cargo.lock" "$stage" "$@"
+    "$app_python" -B "$app_root/../build/archives.py" prepare "$app_directory/Cargo.lock" "$stage" "$@"
     app_build_root="$stage/source"
     (
         cd "$app_directory" || exit 1
         cargo "+$app_toolchain" --config "$stage/cargo.toml" metadata \
             --locked --offline --format-version 1
     ) > "$stage/application-metadata.json"
-    python3 -B - "$app_root" "$app_directory" "$stage" <<'PYTHON'
+    "$app_python" -B - "$app_root" "$app_directory" "$stage" <<'PYTHON'
 import json
 from pathlib import Path
 import shutil

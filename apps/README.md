@@ -17,7 +17,9 @@ The **Recorder** captures authorized observations in a separate process. Recordi
 
 ## Reference task client
 
-For local verification, `tests/task-client.sh --build-only <output-directory>`
+Set `ONBOARD_SDK_DIR` to the absolute directory containing the four checksum-verified
+versioned SDK `.crate` archives from the matching release. For local verification,
+`ONBOARD_SDK_DIR=/absolute/path/to/release-sdks tests/task-client.sh --build-only <output-directory>`
 builds the Task CLI and Console for the build host.
 
 Each application has its own Cargo manifest and lockfile. The build stages its locked dependencies and sibling libraries in a temporary workspace so that moving the checkout preserves crate identities.
@@ -108,8 +110,8 @@ parsed file and its available selections. Each resolved row identifies the insta
 library, entry, contract, method version, device binding and Control mode.
 Use the release launcher for Linux simulation. It generates those identities from
 the installed library and its deployment bindings before starting the Console.
-A standalone simulation Console rejects action rows that lack these identities.
-Board Task configurations can continue using their existing action file.
+A Console configured with `--motion-actions` rejects any action row that lacks
+these verified identities, in both simulation and board deployments.
 
 The browser and Voice select by the opaque row ID. The Console sends the
 method to Task, verifies the discovered entry and binding for manual Start, and
@@ -139,7 +141,7 @@ The four bundled starting poses enable **Single motor**. In **Single motor contr
 
 Check **Configured range**, then drag **Target** to command the selected motor. Selecting an axis only reads its configuration. **Measured position** shows feedback from the simulator, and a missing reading is shown as unavailable. Select **Release control** to hand the grant back. Use **Authorization and receipts** to look up the original operation or release number if its outcome is unclear.
 
-Closing or hiding the tab requests protective settlement. If its heartbeat stops, the Console withdraws the original authority through Skill Execution and checks handback. A new tab can look up the original receipts. Set `--control-idle-ms <ms>` for manual motion over the Task socket. Supply a `--control-scope` only for a direct Control session.
+Closing the tab (`pagehide`) or hiding an unsubmitted preparation requests protective settlement. Hiding or blurring the tab during an active run commands zero walking velocity while keeping upright support active; when browser heartbeats stop on hardware without `--simulation-reset`, the Console commands board-local zero velocity and holds upright until explicit cancellation or tab return (under `--simulation-reset`, idle expiry withdraws the original authority through Skill Execution and checks handback). A new tab can look up the original receipts. Set `--control-idle-ms <ms>` for manual motion over the Task socket. Supply a `--control-scope` only for a direct Control session.
 
 For a dedicated loopback MuJoCo run started from protected main, pass the
 printed Console URL on stdin to the Chromium driver. Use a separate qualified
@@ -182,44 +184,37 @@ readiness require the Task socket. Set the
 `onboard-console` profile entry's `version` to `task-api-v1`, as recorded by
 the ARM64 build.
 
-Add
-`--http-lane-start-port <port>` after the worker count when the profile
-enables media or Recorder. The same board address serves those bounded lanes on
-consecutive ports starting at that value. Ports are allocated to Camera and
-Robot 3D together, each tactile camera in left/right order, each tactile
-snapshot stream in name order, and Recorder. Omitted lanes use no ports.
+All Console surfaces — web UI, observations NDJSON stream, camera fMP4/MJPEG/NV12
+endpoints, 3D robot assets, tactile & vision-tactile states, Recorder control,
+board health telemetry (`--board-monitor-socket`), direct audio (`--audio-socket`),
+and full-duplex realtime voice WebSocket (`/api/realtime/ws`) — share that single
+same-origin TCP port without auxiliary lane ports or CORS preflights.
 
-Allow the control port and configured lane ports on the operator network.
-Use loopback with automatic ports for local software tests.
+Allow the Console port on the operator network. Use loopback with an automatic
+port (`127.0.0.1:0`) for local software tests.
 
 ### Configure HTTPS and HTTP workers
 
 To publish the Console through a TLS proxy, set `--public-origin <https-origin>`
-and fixed private ports. Run `onboard-console check-config --http-routes` with
-the same application arguments to obtain the public origin, private upstream
-addresses and hosts, and the enabled lanes' URL prefixes, paths, and methods.
-The prefix ends at its private port segment. A reported path ending in a slash
-matches descendants. Other paths match exactly.
+with a fixed private Console port. Run `onboard-console check-config --http-routes`
+with the same application arguments to obtain the public origin and private upstream
+address and host (`lanes` is empty because every route is served on the primary port).
 
-The proxy validates the public Host, routes each reported prefix to its
-private listener, removes exactly that prefix, sets the actual upstream Host,
-and preserves the browser's Origin and X-Console-Instance. It rejects unknown
-lane prefixes and keeps private listeners reachable only from the proxy.
-A same-origin lane GET may omit Origin. Requests that supply Origin and all
-writes require the exact Console origin. State-changing requests name the
-instance that served the current page. Reload the page if that Console has
-restarted.
+The proxy validates the public Host, forwards HTTP/1.1 and WebSocket upgrades to the
+private listener, sets the actual upstream Host, and preserves the browser's Origin
+and X-Console-Instance. A same-origin GET may omit Origin. Requests that supply
+Origin and all writes require the exact Console origin. State-changing requests and
+streams name the instance that served the current page. Reload the page if that
+Console has restarted.
 
-Each connection has one request and response with a shared I/O deadline.
-Requests with a body use an explicit Content-Length. The worker count selects
-how many primary connections can be served at once. The host provides the
-primary TCP listen queue.
+The primary HTTP/1.1 listener supports keep-alive connections and WebSocket
+upgrades, applying a per-request I/O deadline and explicit `Content-Length` for
+request bodies. The worker count selects how many concurrent primary requests
+can be served at once. The host provides the primary TCP listen queue.
 
-Media and Recorder keep independent listeners.
-Control scopes and Motion each require at least three primary workers.
-This lets a Task read and a Control request run while a separate worker
-handles control session close.
-Task reads and network writes do not hold the Control session lock.
+Control scopes and Motion each require at least three primary workers so that
+Task reads, Control requests, and control-session close can proceed
+concurrently. Task reads and network writes do not hold the Control session lock.
 
 Task
 requests and device handback reads have one provider exchange slot each.
@@ -244,13 +239,13 @@ Enable the grant release panel with `--control-idle-ms <ms> --control-scope join
 
 Open a control session in the browser. Enter the existing grant ID and a new release number from that source’s operation namespace. The Console confirms the configured mode on the same provider connection when the session opens and on each heartbeat. A timely confirmation renews the idle period. The browser schedules heartbeats from the last send time, with at most one in flight. Each HTTP request has its own I/O deadline. When the idle period expires, the provider connection closes.
 
-If the reply is lost, enter the original number and select **Look up release**. The provider checks the source and grant, then returns the disposition, device generation and handback evidence. See the [grant release check](docs/software-acceptance.md#grant-release) to exercise this path.
+If the reply is lost, enter the original number and select **Look up release**. The provider checks the source and grant, then returns the disposition, device generation and handback evidence. See the [grant release and observations check](docs/software-acceptance.md#grant-release-and-observations) to exercise this path.
 
 Append `--observation-socket /absolute/path/to/observations.sock` to enable the observation panel. To enable both panels, supply `--control-scope` and `--observation-socket` with distinct paths. Robot Control authorizes the Console process on the observation socket. The process keeps one subscription for its browser sessions and reconnects after the configured I/O interval.
 
 The panel shows the provider binding and boot ID, source time, joint feedback, device generation, and the latest receipt. The sample age is unavailable by default. If Onboard places the two processes in the same monotonic clock domain, it can supply `--observation-local-max-age-ms <ms>`. The Console then uses the provider's finish time and checks the boot ID before comparing it with the local monotonic clock.
 
-On disconnect the panel reports unknown coverage and clears the disconnected stream's values. See the [observation check](docs/software-acceptance.md#robot-control-observations).
+On disconnect the panel reports unknown coverage and clears the disconnected stream's values. See the [grant release and observations check](docs/software-acceptance.md#grant-release-and-observations).
 
 ### Camera and Robot 3D
 
@@ -271,16 +266,24 @@ Start and stop
 preview from the browser. The Console
 drops the subscription after demand expires and clears the current frame on
 end of stream or read timeout. It uses local arrival time for display freshness
-and keeps the source receive timestamp for inspection. The wire format omits
-colorimetry. The display applies an NV12 preview conversion and Recorder keeps
-the original pixels.
+and keeps the source receive timestamp for inspection. Supported camera formats
+include NV12, MJPEG, H.264, and HEVC (H.265): encoded H.264/HEVC streams are
+remuxed into fMP4 for browser MSE playback (`avc1` / `hvc1`), MJPEG streams are
+decoded directly, and NV12 frames are converted for preview while Recorder keeps
+the original stream bytes.
 
-The Console retains only the latest camera frame. Media uses a separate
-listener with a bounded connection backlog and a deadline for each
-connection. The media listener sends one response and closes the connection.
-It accepts the configured Console origin. Camera I/O and
-browser pixel conversion run independently of task lookup and control
-handback.
+The Console retains only the latest camera frame on its single same-origin HTTP
+port, with a bounded deadline per request. Camera I/O and browser pixel
+conversion run independently of task lookup and control handback. For desktop
+MuJoCo runs, `onboard-simulation-camera` supplies an `ONBCAM01` stream rendered
+from the live simulation world; see [Simulated camera](../docs/simulation.md#simulated-camera).
+
+### Emergency stop, `/setup`, telemetry, and realtime voice
+
+- **Emergency stop**: Available in the top bar whenever motion or a direct control scope is configured. **Emergency stop** latches the Console stop state and triggers protective withdrawal/fencing across active control and task sessions; **Clear stop** is a separate explicit control that unlatches only after the server confirms state. Network failures show an unknown status rather than fabricating a latched stop.
+- **Hardware verification (`/setup`)**: Open `/setup` to run read-only pre-flight checks for torque-off safety, per-joint telemetry, IMU/attitude status, camera/tactile previews, and audio. Torque-off confirmation is computed server-side and turns green only when the binding matches, all configured axes are present and fresh, and every axis has a verified torque-off reading.
+- **Board health & machine audio**: Supply `--board-monitor-socket <socket>` to stream CPU, memory, disk, voltage, and thermal readings (`GET /api/v1/system`, displayed as **Host system telemetry** in local simulation). Supply `--audio-socket <socket>` to enable direct machine microphone monitoring and playback controls.
+- **Full-duplex realtime voice**: Configure `--realtime-turns <relay-socket> <relay-uid> [<state-dir> <retained-turns> <retention-ms>]` (or `--voice-config` via the simulation launcher) to enable the single-path WebSocket session at `/api/realtime/ws` (`ONBRTS01`), supporting continuous microphone PCM16 streaming, instant barge-in, session-authorized 1 Hz camera frame sharing, and typed skill and hardware tool execution. See [Assistant voice](docs/realtime-voice.md).
 
 Onboard verifies and installs the model manifest alongside the paired URDF
 and binary STL visual meshes. Bind the manifest as an installed artifact
@@ -362,10 +365,16 @@ Set `APPLICATION_CHECK_OUTPUT` to retain the output. Provide
 `ONBOARD_TASK_RUNTIME` and `ONBOARD_TASK_FIXTURE_WASM` to exercise the paired task tests.
 
 ```sh
+export ONBOARD_SDK_DIR=/absolute/path/to/release-sdks
 python3.12 -m venv /tmp/onboard-recorder-reader
 /tmp/onboard-recorder-reader/bin/python -m pip install --only-binary=:all: --require-hashes -r tests/reader-requirements.txt
 CARGO_ARCHIVES_FETCH=1 RECORDER_CHECK_PYTHON=/tmp/onboard-recorder-reader/bin/python tests/check.sh
 ```
+
+### Multi-stream session recording and quiesce
+
+- `onboard-recorder record-session <output-dir> [--observations <sock>] [--camera <sock> <stream> <sensor> <max-bytes>]... [--tactile <pressure|touch> <sock> <stream> <bus> <addr>]... [--audio <sock>] [--io-timeout-ms <ms>] [--chunk-bytes <bytes>] [--max-segment-bytes <bytes>] [--min-free-bytes <bytes>]` records a synchronized multi-channel MCAP session with optional segment rotation and free-space guards.
+- `onboard-recorder quiesce <absolute-control-socket> <io-timeout-ms> <expected-peer-pid> <expected-peer-uid> [<recording-id> [recording | teaching <binding> <grant>]]` verifies the target Recorder peer identity and cleanly stops and seals an active capture before shutdown or handoff.
 
 ### Recorder service
 
@@ -379,7 +388,7 @@ The Recorder indexes teaching end numbers only after their original frames are w
 
 Sealed archive reads and their responses use one worker and one waiting slot, leaving the capture controls available during a slow archive read.
 
-The Console sends recording requests through a dedicated listener. The listener checks the Console origin and requires the current Console instance for writes. It handles one bounded response per connection and keeps Recorder waits outside the task and control listener.
+The Console serves recording requests on its same-origin HTTP port. It checks the Console origin and requires the current Console instance for writes, applying a bounded per-request deadline while keeping Recorder waits outside the Control session lock.
 
 Onboard can supply separate control entries to one Console with repeated `--control-scope <joint|gimbal|teaching|playback> <absolute-socket> <binding> <mode>` arguments. The page selects a configured entry. Each browser control token applies to its original entry.
 

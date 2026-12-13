@@ -3,24 +3,81 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use crate::task_device;
+use crate::{
+    control::{EmergencyStop, EmergencyStopLatched},
+    task_device,
+};
 use anyhow::{Result, anyhow};
 use onboard_task_api::{
     client::{Client, ClientError, SubmissionWithdrawal},
     identity::RequestId,
-    task::{TaskQuery, TaskRecord, TaskState},
+    task::{TaskQuery, TaskRecord},
     wire::FailureCode,
 };
 use onboard_task_query::LookupResult;
+use prost::Message;
 use subtle::ConstantTimeEq;
 
+static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ReclaimedHold {
+    pub token: String,
+    pub heartbeat_ms: u128,
+    pub original: RequestId,
+    pub skill: String,
+    pub confirm_epoch: u64,
+}
+
+/// Honest three-state confirmation status for tokenless emergency withdrawal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StopStatus {
+    /// No active motion lease existed when stop was requested.
+    Idle,
+    /// Same-generation device release (or non-admission) has been confirmed.
+    ConfirmedReleased,
+    /// Withdrawal was accepted by Task Runtime; same-generation device handback is still pending.
+    RequestedPending,
+    /// Deadline expired before withdrawal or release could be confirmed; motors may still be energized.
+    Unconfirmed,
+}
+
+impl StopStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::ConfirmedReleased => "confirmed_released",
+            Self::RequestedPending => "requested_pending",
+            Self::Unconfirmed => "unconfirmed_timeout",
+        }
+    }
+}
+
+/// Outcome of a board-local idle hold check when browser heartbeats pause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HoldOutcome {
+    /// Same task, same device generation, zero velocity adopted, and fresh stopped feedback confirmed.
+    ConfirmedHeld,
+    /// Zero-velocity stop submitted or motion still settling; re-check before hold deadline.
+    PendingConfirm,
+    /// Submission was never admitted, has ended, or cannot be safely held; withdraw/protect immediately.
+    WithdrawOrFinish,
+    /// Transient IPC failure while querying or issuing zero velocity; retry only until hold deadline.
+    Retry,
+}
+
+type UprightHold = Arc<dyn Fn(&Client, &RequestId, &str) -> HoldOutcome + Send + Sync>;
+
 // The tab can issue commands for one skill. Skill owns the Task and
-// Control owns its grant. An absent tab withdraws the same original submission.
+// Control owns its grant. An absent tab either holds upright at zero velocity
+// (hardware mode) or withdraws the original submission (simulation/default mode).
 #[derive(Clone)]
 pub(super) struct Owner {
     endpoint: PathBuf,
@@ -28,11 +85,20 @@ pub(super) struct Owner {
     idle: Duration,
     state: Arc<(Mutex<Option<Lease>>, Condvar)>,
     withdrawal: Arc<Mutex<()>>,
+    upright_hold: Option<UprightHold>,
+    emergency_stop: EmergencyStop,
+    #[cfg(test)]
+    stop_observed_withdrawal: Arc<(Mutex<bool>, Condvar)>,
 }
 
-struct Lease {
+pub(crate) struct Lease {
+    id: u64,
     token: String,
     until: Instant,
+    browser_revoked: bool,
+    hold_confirmed_at: Option<Instant>,
+    hold_confirm_epoch: u64,
+    hold_confirm_deadline: Option<Instant>,
     current: Run,
     next: Option<Successor>,
     adopted_from: Option<u64>,
@@ -65,8 +131,17 @@ impl Run {
 impl Lease {
     fn accepts(&self, token: &str) -> bool {
         !self.current.closing
+            && !self.browser_revoked
             && Instant::now() < self.until
             && bool::from(self.token.as_bytes().ct_eq(token.as_bytes()))
+    }
+
+    fn hold_is_fresh(&self, now: Instant, max_age: Duration) -> bool {
+        self.browser_revoked
+            && !self.current.closing
+            && self
+                .hold_confirmed_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= max_age)
     }
 
     fn run_mut(&mut self, original: &RequestId) -> Option<&mut Run> {
@@ -93,7 +168,34 @@ impl Owner {
             idle,
             state: Arc::default(),
             withdrawal,
+            upright_hold: None,
+            emergency_stop: EmergencyStop::default(),
+            #[cfg(test)]
+            stop_observed_withdrawal: Arc::new((Mutex::new(false), Condvar::new())),
         }
+    }
+
+    pub fn with_upright_hold(mut self, hold: UprightHold) -> Self {
+        self.upright_hold = Some(hold);
+        self
+    }
+
+    pub fn with_emergency_stop(mut self, emergency_stop: EmergencyStop) -> Self {
+        self.emergency_stop = emergency_stop;
+        self
+    }
+
+    /// Hold the Motion lease lock while verifying no Motion lease is active or settling,
+    /// preserving the global lock order (`Control::active` -> `Owner::state` -> `EmergencyStop`).
+    pub fn with_idle_clear_lock<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let held = self.state.0.lock().expect("motion owner");
+        if held.is_some() {
+            return Err("Cannot clear E-Stop while a Motion session is still active or settling.");
+        }
+        action()
     }
 
     pub fn ready(&self, client: &Client) -> Result<bool> {
@@ -139,15 +241,7 @@ impl Owner {
     }
 
     fn settled(client: &Client, record: TaskRecord) -> Result<bool> {
-        if !matches!(
-            TaskState::try_from(record.state),
-            Ok(TaskState::Succeeded | TaskState::Interrupted | TaskState::TimedOut)
-        ) {
-            return Ok(false);
-        }
-        Ok(
-            matches!(task_device::handbacks_for_record(client, record)?, LookupResult::Returned(result) if result["settled"] == true),
-        )
+        task_device::is_record_settled(client, record)
     }
 
     fn finish(&self, original: &RequestId) -> bool {
@@ -159,43 +253,205 @@ impl Owner {
                 .is_some_and(|next| &next.run.original == original)
             {
                 lease.next = None;
+                self.state.1.notify_all();
             } else if &lease.current.original == original && lease.next.is_none() {
                 *held = None;
+                self.state.1.notify_all();
             }
-            self.state.1.notify_all();
         }
         held.is_none()
     }
 
     pub fn open(&self, original: RequestId, skill: &str) -> Result<Option<(String, u128)>> {
-        let mut guard = self.state.0.lock().expect("motion owner");
-        if guard.is_some() {
-            return Ok(None);
+        if self.emergency_stop.is_latched() {
+            return Err(EmergencyStopLatched.into());
         }
         let mut random = [0u8; 32];
         getrandom::fill(&mut random)
             .map_err(|error| anyhow!("Generate motion session: {error}"))?;
         let token = onboard_operator_client::hex_lower(&random);
+        let mut guard = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return Err(EmergencyStopLatched.into());
+        }
+        if guard.is_some() {
+            return Ok(None);
+        }
+        let lease_id = NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed);
         let owner = self.clone();
-        let watch_token = token.clone();
         thread::Builder::new()
             .name("motion-session".into())
-            .spawn(move || owner.watch(&watch_token))?;
+            .spawn(move || owner.watch(lease_id))?;
         *guard = Some(Lease {
+            id: lease_id,
             token: token.clone(),
             current: Run::new(original, skill),
             next: None,
             adopted_from: None,
             until: Instant::now() + self.idle,
+            browser_revoked: false,
+            hold_confirmed_at: None,
+            hold_confirm_epoch: 0,
+            hold_confirm_deadline: None,
         });
         Ok(Some((token, self.heartbeat_ms())))
     }
 
+    /// Reclaim browser write control ONLY when the board holds a fresh upright-hold confirmation
+    /// for the current lease. Issues a brand-new cryptographic token bound to that fresh epoch;
+    /// the expired token stays permanently revoked.
+    pub fn reclaim(&self) -> Result<Option<ReclaimedHold>> {
+        let mut guard = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return Err(EmergencyStopLatched.into());
+        }
+        let Some(lease) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if !lease.hold_is_fresh(now, self.idle) {
+            return Ok(None);
+        }
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random)
+            .map_err(|error| anyhow!("Generate reclaimed motion session: {error}"))?;
+        let new_token = onboard_operator_client::hex_lower(&random);
+        let confirm_epoch = lease.hold_confirm_epoch;
+        lease.token = new_token.clone();
+        lease.browser_revoked = false;
+        lease.hold_confirmed_at = None;
+        lease.hold_confirm_deadline = None;
+        lease.until = now + self.idle;
+        let reclaimed = ReclaimedHold {
+            token: new_token,
+            heartbeat_ms: self.heartbeat_ms(),
+            original: lease.current.original.clone(),
+            skill: lease.current.skill.clone(),
+            confirm_epoch,
+        };
+        self.state.1.notify_all();
+        Ok(Some(reclaimed))
+    }
+
+    pub fn hold_status(&self) -> serde_json::Value {
+        let guard = self.state.0.lock().expect("motion owner");
+        let Some(lease) = guard.as_ref() else {
+            return serde_json::json!({
+                "active": false,
+                "holding_upright": false,
+                "reclaimable": false,
+                "confirm_epoch": 0,
+                "skill": serde_json::Value::Null,
+                "original": serde_json::Value::Null,
+            });
+        };
+        let holding_upright = lease.hold_is_fresh(Instant::now(), self.idle);
+        let reclaimable = holding_upright;
+        serde_json::json!({
+            "active": !lease.current.closing,
+            "holding_upright": holding_upright,
+            "reclaimable": reclaimable,
+            "confirm_epoch": lease.hold_confirm_epoch,
+            "skill": lease.current.skill,
+            "original": lease.current.original.encode_to_vec(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_state_lock_for_test(&self) -> std::sync::MutexGuard<'_, Option<Lease>> {
+        self.state.0.lock().expect("motion owner")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_stop_observed_withdrawal(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.stop_observed_withdrawal;
+        let guard = lock.lock().expect("stop_observed_withdrawal");
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |seen| !*seen)
+            .expect("stop_observed_withdrawal");
+        *guard
+    }
+
+    /// Tokenless emergency stop: revokes browser authority, triggers immediate withdrawal of
+    /// active and pending successor submissions, and waits up to `deadline` for confirmed
+    /// same-generation device handback (`settled == true`) or non-admission across ALL
+    /// observed leases until no lease remains active. Every lock acquisition uses non-blocking
+    /// `try_lock` bounded by `deadline`, with zero blocking `Mutex::lock` or
+    /// `Condvar::wait_timeout` calls anywhere on the wait path.
+    pub fn force_withdraw_all(&self, deadline: Instant) -> StopStatus {
+        let (state, wake) = &*self.state;
+        let Some(mut guard) = lock_until(state, deadline) else {
+            return StopStatus::Unconfirmed;
+        };
+        let Some(lease) = guard.as_mut() else {
+            return StopStatus::Idle;
+        };
+        let mut saw_withdrawn = lease.current.withdrawn_task.is_some();
+        lease.browser_revoked = true;
+        lease.hold_confirmed_at = None;
+        lease.current.closing = true;
+        if let Some(next) = &mut lease.next {
+            next.run.closing = true;
+        }
+        wake.notify_all();
+        drop(guard);
+
+        loop {
+            let Some(mut guard) = lock_until(state, deadline) else {
+                return if saw_withdrawn {
+                    StopStatus::RequestedPending
+                } else {
+                    StopStatus::Unconfirmed
+                };
+            };
+            match guard.as_mut() {
+                None => return StopStatus::ConfirmedReleased,
+                Some(current) => {
+                    if !current.browser_revoked || !current.current.closing {
+                        current.browser_revoked = true;
+                        current.hold_confirmed_at = None;
+                        current.current.closing = true;
+                        if let Some(next) = &mut current.next {
+                            next.run.closing = true;
+                        }
+                        wake.notify_all();
+                    }
+                    let observed_now = current.current.withdrawn_task.is_some();
+                    saw_withdrawn |= observed_now;
+                    #[cfg(test)]
+                    if observed_now {
+                        let (lock, cvar) = &*self.stop_observed_withdrawal;
+                        let mut seen = lock.lock().expect("stop_observed_withdrawal");
+                        if !*seen {
+                            *seen = true;
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            }
+            drop(guard);
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return if saw_withdrawn {
+                    StopStatus::RequestedPending
+                } else {
+                    StopStatus::Unconfirmed
+                };
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+
     pub fn resume(&self, original: &RequestId) -> Option<(String, u128)> {
         let held = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return None;
+        }
         let lease = held.as_ref().filter(|lease| {
             &lease.current.original == original
                 && !lease.current.closing
+                && !lease.browser_revoked
                 && Instant::now() < lease.until
         })?;
         Some((lease.token.clone(), self.heartbeat_ms()))
@@ -205,9 +461,18 @@ impl Owner {
         (self.idle.as_millis() / 3).max(1)
     }
 
+    fn hold_confirm_budget(&self) -> Duration {
+        self.idle
+            .saturating_mul(3)
+            .clamp(Duration::from_millis(120), Duration::from_secs(5))
+    }
+
     pub fn authorize(&self, token: Option<&str>, renew: bool) -> Option<(RequestId, String)> {
         let token = token?;
         let mut held = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return None;
+        }
         let lease = held.as_mut()?;
         let now = Instant::now();
         if !lease.accepts(token) {
@@ -215,12 +480,21 @@ impl Owner {
         }
         if renew {
             lease.until = now + self.idle;
+            self.state.1.notify_all();
         }
         Some((lease.current.original.clone(), lease.current.skill.clone()))
     }
 
+    #[cfg(test)]
+    pub fn emergency_stop(&self) -> &EmergencyStop {
+        &self.emergency_stop
+    }
+
     pub fn successor(&self, token: &str, predecessor: u64) -> Option<(RequestId, String)> {
         let held = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return None;
+        }
         let next = held
             .as_ref()
             .filter(|lease| lease.accepts(token))?
@@ -234,13 +508,15 @@ impl Owner {
         &self,
         token: Option<&str>,
         predecessor: Option<u64>,
-        allow_successor: bool,
     ) -> Option<(RequestId, String)> {
         let token = token?;
         let held = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return None;
+        }
         let lease = held.as_ref().filter(|lease| lease.accepts(token))?;
         match predecessor {
-            Some(from) if allow_successor => {
+            Some(from) => {
                 let next = lease.next.as_ref()?;
                 (next.predecessor == from && !next.run.closing)
                     .then(|| (next.run.original.clone(), next.run.skill.clone()))
@@ -272,6 +548,9 @@ impl Owner {
         prepared: serde_json::Value,
     ) -> Option<serde_json::Value> {
         let mut held = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return None;
+        }
         let lease = held
             .as_mut()
             .filter(|lease| lease.accepts(token) && &lease.current.original == parent)?;
@@ -299,6 +578,9 @@ impl Owner {
 
     pub fn adopt_successor(&self, token: &str, original: &RequestId) -> bool {
         let mut held = self.state.0.lock().expect("motion owner");
+        if self.emergency_stop.is_latched() {
+            return false;
+        }
         let Some(lease) = held.as_mut().filter(|lease| lease.accepts(token)) else {
             return false;
         };
@@ -370,20 +652,105 @@ impl Owner {
         self.state.1.notify_all();
     }
 
-    fn watch(&self, token: &str) {
+    fn watch(&self, lease_id: u64) {
         let (state, wake) = &*self.state;
         let mut held = state.lock().expect("motion owner");
+        let mut next_hold_poll: Option<Instant> = None;
         loop {
-            let Some(lease) = held.as_mut().filter(|lease| lease.token == token) else {
-                return;
+            let now = Instant::now();
+            let idle_check = {
+                let Some(lease) = held.as_mut().filter(|lease| lease.id == lease_id) else {
+                    return;
+                };
+                if !lease.browser_revoked {
+                    next_hold_poll = None;
+                }
+                let remaining = lease.until.saturating_duration_since(now);
+                if remaining.is_zero() && !lease.current.closing {
+                    // Browser lease expired: revoke browser write authority immediately and
+                    // close any pending switch successor. Board-local upright hold runs under
+                    // local console/Control supervision, never extending browser write rights.
+                    lease.browser_revoked = true;
+                    if let Some(next) = &mut lease.next {
+                        next.run.closing = true;
+                    }
+                    if let Some(hold) = self.upright_hold.as_ref() {
+                        if next_hold_poll.is_none_or(|at| now >= at) {
+                            if !lease.hold_is_fresh(now, self.idle) {
+                                lease.hold_confirmed_at = None;
+                            }
+                            let confirm_deadline = *lease
+                                .hold_confirm_deadline
+                                .get_or_insert_with(|| now + self.hold_confirm_budget());
+                            Some((
+                                lease.current.original.clone(),
+                                lease.current.skill.clone(),
+                                confirm_deadline,
+                                Arc::clone(hold),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        lease.current.closing = true;
+                        None
+                    }
+                } else {
+                    None
+                }
             };
-            let remaining = lease.until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                lease.current.closing = true;
-                if let Some(next) = &mut lease.next {
-                    next.run.closing = true;
+            if let Some((original, skill, confirm_deadline, hold)) = idle_check {
+                drop(held);
+                let outcome =
+                    if let Ok(client) = Client::new_until(&self.endpoint, confirm_deadline) {
+                        hold(&client, &original, &skill)
+                    } else {
+                        HoldOutcome::Retry
+                    };
+                held = state.lock().expect("motion owner");
+                let Some(lease) = held.as_mut().filter(|lease| lease.id == lease_id) else {
+                    return;
+                };
+                if !lease.current.closing && lease.browser_revoked {
+                    let after = Instant::now();
+                    match outcome {
+                        HoldOutcome::ConfirmedHeld if after <= confirm_deadline => {
+                            lease.hold_confirmed_at = Some(after);
+                            lease.hold_confirm_epoch = lease.hold_confirm_epoch.wrapping_add(1);
+                            lease.hold_confirm_deadline = None;
+                            next_hold_poll = Some(after + self.idle);
+                        }
+                        HoldOutcome::ConfirmedHeld => {
+                            lease.hold_confirmed_at = None;
+                            lease.current.closing = true;
+                            next_hold_poll = None;
+                        }
+                        HoldOutcome::PendingConfirm | HoldOutcome::Retry => {
+                            // Revoke reclaimability immediately whenever the current hold check
+                            // is uncertain or pending confirmation — never reuse an older poll.
+                            lease.hold_confirmed_at = None;
+                            let remaining_confirm =
+                                confirm_deadline.saturating_duration_since(after);
+                            if remaining_confirm.is_zero() {
+                                lease.current.closing = true;
+                                next_hold_poll = None;
+                            } else {
+                                let retry_delay = remaining_confirm
+                                    .min(self.timeout.min(Duration::from_millis(100)));
+                                next_hold_poll = Some(after + retry_delay);
+                            }
+                        }
+                        HoldOutcome::WithdrawOrFinish => {
+                            lease.hold_confirmed_at = None;
+                            lease.current.closing = true;
+                            next_hold_poll = None;
+                        }
+                    }
                 }
             }
+            let Some(lease) = held.as_mut().filter(|lease| lease.id == lease_id) else {
+                return;
+            };
             let closing: Vec<_> = lease
                 .next
                 .iter()
@@ -393,15 +760,23 @@ impl Owner {
                 .map(|run| (run.original.clone(), run.withdrawn_task))
                 .collect();
             if closing.is_empty() {
-                held = wake.wait_timeout(held, remaining).expect("motion owner").0;
+                let wait_for = if let Some(poll_at) = next_hold_poll {
+                    poll_at.saturating_duration_since(Instant::now())
+                } else {
+                    lease.until.saturating_duration_since(Instant::now())
+                };
+                if !wait_for.is_zero() {
+                    held = wake.wait_timeout(held, wait_for).expect("motion owner").0;
+                }
                 continue;
             }
             drop(held);
             for (original, task) in &closing {
                 if let Some(task) = task {
                     if let Ok(client) = Client::new(&self.endpoint, self.timeout)
-                        && matches!(task_device::handbacks(&client, *task, None),
-                            Ok(LookupResult::Returned(result)) if result["settled"] == true)
+                        && let Ok(LookupResult::Returned(result)) =
+                            task_device::handbacks(&client, *task, None)
+                        && result["settled"] == true
                     {
                         self.finish(original);
                     }
@@ -410,7 +785,7 @@ impl Owner {
                 }
             }
             held = state.lock().expect("motion owner");
-            if held.as_ref().is_none_or(|lease| lease.token != token) {
+            if held.as_ref().is_none_or(|lease| lease.id != lease_id) {
                 return;
             }
             let changed = closing.iter().any(|(id, task)| {
@@ -419,10 +794,13 @@ impl Owner {
                     .is_none_or(|run| run.withdrawn_task != *task)
             });
             if !changed {
-                held = wake
-                    .wait_timeout(held, self.timeout)
-                    .expect("motion owner")
-                    .0;
+                let mut wait_for = self.timeout.min(Duration::from_millis(100));
+                if let Some(poll_at) = next_hold_poll {
+                    wait_for = wait_for.min(poll_at.saturating_duration_since(Instant::now()));
+                }
+                if !wait_for.is_zero() {
+                    held = wake.wait_timeout(held, wait_for).expect("motion owner").0;
+                }
             }
         }
     }
@@ -444,20 +822,17 @@ impl Owner {
     }
 }
 
-fn closed_without_admission(code: FailureCode) -> bool {
-    matches!(
-        code,
-        FailureCode::NotAdmitted
-            | FailureCode::Expired
-            | FailureCode::Cancelled
-            | FailureCode::CapacityUnavailable
-    )
+pub(crate) fn closed_without_admission(code: FailureCode) -> bool {
+    crate::task_actions::submission_settled_without_task(code)
 }
+
+use crate::control::lock_until;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use onboard_task_api::identity::OperationKind;
+    use onboard_task_api::task::TaskState;
     use onboard_task_api::wire::{
         Failure, Operation, Outcome, Reply, Request, read_frame, write_frame,
     };
@@ -767,5 +1142,623 @@ mod tests {
         drop(socket);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn upright_hold_revokes_browser_lease_on_idle_while_holding_robot_upright() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("motion-upright-hold-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+
+        let hold_calls = Arc::new(AtomicUsize::new(0));
+        let hold_calls_cb = Arc::clone(&hold_calls);
+        let owner = Owner::new(
+            &path,
+            Duration::from_secs(1),
+            Duration::from_millis(30),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(move |_client, _original, _skill| {
+            hold_calls_cb.fetch_add(1, Ordering::SeqCst);
+            HoldOutcome::ConfirmedHeld
+        }));
+        let id = RequestId {
+            operation_id: "hidden-tab-walk".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let (token, _) = owner.open(id.clone(), "bipedal_walk").unwrap().unwrap();
+
+        // Wait past idle timeout so watch() revokes browser write lease and enters upright hold.
+        let started = Instant::now();
+        while hold_calls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "upright hold callback never fired"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // No withdrawal must have been sent while Control holds the robot upright.
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // Expired browser write token MUST be revoked and rejected (decoupled from upright hold).
+        assert!(
+            owner.authorize(Some(&token), true).is_none(),
+            "expired browser token must not retain write authority during upright hold"
+        );
+        assert!(
+            owner.resume(&id).is_none(),
+            "expired browser session must not silently resume write authority"
+        );
+
+        // Explicit withdrawal (Cancel / operator stop) still withdraws cleanly.
+        owner.begin_withdrawal(&id);
+        let wait_withdraw = Instant::now();
+        let mut peer = loop {
+            if let Ok((peer, _)) = socket.accept() {
+                break peer;
+            }
+            assert!(wait_withdraw.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        };
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(
+            matches!(request.operation, Some(Operation::WithdrawSubmission(w)) if w.submission == Some(id))
+        );
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::Failure(Failure {
+                    code: FailureCode::Cancelled as i32,
+                    detail: "Withdrawn".into(),
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+        drop(socket);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn upright_hold_withdraws_unadmitted_prepare_on_idle() {
+        let dir =
+            std::env::temp_dir().join(format!("motion-upright-prepare-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+
+        let owner = Owner::new(
+            &path,
+            Duration::from_secs(1),
+            Duration::from_millis(30),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(|_client, _original, _skill| {
+            HoldOutcome::WithdrawOrFinish
+        }));
+        let id = RequestId {
+            operation_id: "abandoned-prepare".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let (token, _) = owner.open(id.clone(), "bipedal_walk").unwrap().unwrap();
+        let started = Instant::now();
+        let mut peer = loop {
+            if let Ok((peer, _)) = socket.accept() {
+                break peer;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        };
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(
+            matches!(request.operation, Some(Operation::WithdrawSubmission(w)) if w.submission == Some(id))
+        );
+        assert!(owner.authorize(Some(&token), true).is_none());
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::Failure(Failure {
+                    code: FailureCode::Cancelled as i32,
+                    detail: "Withdrawn before admission".into(),
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+        drop(socket);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn upright_hold_escalates_to_withdrawal_when_confirmation_times_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "motion-upright-confirm-timeout-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+
+        let owner = Owner::new(
+            &path,
+            Duration::from_millis(200),
+            Duration::from_millis(25),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(|_client, _original, _skill| {
+            HoldOutcome::PendingConfirm
+        }));
+        let id = RequestId {
+            operation_id: "unconfirmed-stop".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let (token, _) = owner.open(id.clone(), "bipedal_walk").unwrap().unwrap();
+        let started = Instant::now();
+        let mut peer = loop {
+            if let Ok((peer, _)) = socket.accept() {
+                break peer;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "unconfirmed upright hold must escalate to withdrawal before deadline"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(owner.authorize(Some(&token), true).is_none());
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(
+            matches!(request.operation, Some(Operation::WithdrawSubmission(w)) if w.submission == Some(id))
+        );
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::Failure(Failure {
+                    code: FailureCode::Cancelled as i32,
+                    detail: "Escalated withdrawal".into(),
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+        drop(socket);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn upright_hold_revokes_expired_browser_and_withdraws_pending_successor() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("motion-upright-races-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let owner = Owner::new(
+            &path,
+            Duration::from_secs(1),
+            Duration::from_millis(25),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(move |_client, _original, _skill| {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            HoldOutcome::ConfirmedHeld
+        }));
+        let id = |name: &str| RequestId {
+            operation_id: name.into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let current = id("active-walk");
+        let successor = id("abandoned-switch");
+        let (token, _) = owner
+            .open(current.clone(), "bipedal_walk")
+            .unwrap()
+            .unwrap();
+        owner
+            .reserve_successor(
+                &token,
+                &current,
+                7,
+                successor.clone(),
+                "bipedal_to_quadrupedal",
+                serde_json::json!({}),
+            )
+            .unwrap();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hold() must fire once browser lease expires");
+
+        // Browser write token is already revoked once lease expired, even mid-hold().
+        assert!(owner.authorize(Some(&token), true).is_none());
+        assert!(owner.resume(&current).is_none());
+        let _ = release_tx.send(());
+
+        // The pending successor from the disconnected tab must be withdrawn automatically
+        // while the primary remains upright under ConfirmedHeld.
+        let started = Instant::now();
+        let mut peer = loop {
+            if let Ok((peer, _)) = socket.accept() {
+                break peer;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "pending successor was not withdrawn after browser lease expiry"
+            );
+            thread::sleep(Duration::from_millis(2));
+        };
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(
+            matches!(request.operation, Some(Operation::WithdrawSubmission(w)) if w.submission == Some(successor))
+        );
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::Failure(Failure {
+                    code: FailureCode::Cancelled as i32,
+                    detail: "Withdrawn".into(),
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+        let settled = Instant::now();
+        while owner.switching() {
+            assert!(settled.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Primary run stays held upright (not withdrawn) until explicit withdrawal.
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        owner.finish(&current);
+        drop(socket);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn upright_hold_rejects_late_confirmed_held_past_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "motion-upright-late-confirm-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+
+        let owner = Owner::new(
+            &path,
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(|_client, _original, _skill| {
+            // Exceed hold_confirm_budget (min(timeout*2, 1000ms) = 120ms) before replying.
+            thread::sleep(Duration::from_millis(180));
+            HoldOutcome::ConfirmedHeld
+        }));
+        let id = RequestId {
+            operation_id: "late-confirmed-hold".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let (token, _) = owner.open(id.clone(), "bipedal_walk").unwrap().unwrap();
+        let started = Instant::now();
+        let mut peer = loop {
+            if let Ok((peer, _)) = socket.accept() {
+                break peer;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "late ConfirmedHeld past confirm_deadline must escalate to withdrawal"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(owner.authorize(Some(&token), true).is_none());
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(
+            matches!(request.operation, Some(Operation::WithdrawSubmission(w)) if w.submission == Some(id))
+        );
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::Failure(Failure {
+                    code: FailureCode::Cancelled as i32,
+                    detail: "Withdrawn after late confirm".into(),
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+        drop(socket);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_handback_rejection_retains_withdrawn_task_until_settled() {
+        use onboard_task_api::task::TaskReceipt;
+
+        let dir =
+            std::env::temp_dir().join(format!("motion-handback-rejected-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        let owner = Owner::new(
+            &path,
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            Arc::default(),
+        );
+        let id = RequestId {
+            operation_id: "rejected-handback".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        owner.open(id.clone(), "bipedal_walk").unwrap().unwrap();
+
+        // 1. Idle triggers WithdrawSubmission -> returns admitted task 42.
+        let (mut peer, _) = socket.accept().unwrap();
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(
+            matches!(request.operation, Some(Operation::WithdrawSubmission(w)) if w.submission == Some(id.clone()))
+        );
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::TaskRecord(TaskRecord {
+                    state: TaskState::Active as i32,
+                    receipt: Some(TaskReceipt {
+                        task_id: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+
+        // 2. First handback query returns Rejected (CapacityUnavailable): must NOT finish!
+        let (mut peer, _) = socket.accept().unwrap();
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(matches!(
+            request.operation,
+            Some(Operation::QueryTask(q)) if q.query == Some(TaskQuery::TaskId(42))
+        ));
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::Failure(Failure {
+                    code: FailureCode::CapacityUnavailable as i32,
+                    detail: "Busy".into(),
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+
+        // 3. Second handback query must still query task 42 (not dropped), and only finish on settled.
+        let (mut peer, _) = socket.accept().unwrap();
+        let request: Request = read_frame(&mut peer).unwrap();
+        assert!(matches!(
+            request.operation,
+            Some(Operation::QueryTask(q)) if q.query == Some(TaskQuery::TaskId(42))
+        ));
+        {
+            let held = owner.state.0.lock().unwrap();
+            let lease = held
+                .as_ref()
+                .expect("rejected handback query must keep lease active");
+            assert_eq!(lease.current.withdrawn_task, Some(42));
+            assert!(lease.current.closing);
+        }
+        write_frame(
+            &mut peer,
+            &Reply {
+                outcome: Some(Outcome::TaskRecord(TaskRecord {
+                    state: TaskState::Interrupted as i32,
+                    receipt: Some(TaskReceipt {
+                        task_id: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            },
+        )
+        .unwrap();
+        drop(peer);
+
+        let waited = Instant::now();
+        while owner.state.0.lock().unwrap().is_some() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(2),
+                "settled handback did not finish closing lease"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(socket);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn reclaim_rotates_token_only_after_confirmed_upright_hold_and_keeps_old_revoked() {
+        let dir = std::env::temp_dir().join(format!("hold-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        let accept_thread = thread::spawn(move || {
+            for _ in 0..4 {
+                let _ = socket.accept();
+            }
+        });
+        let owner = Owner::new(
+            &path,
+            Duration::from_millis(200),
+            Duration::from_millis(40),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(|_, _, _| HoldOutcome::ConfirmedHeld));
+        let req_id = RequestId {
+            operation_id: "upright-hold-1".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let (old_token, _) = owner.open(req_id.clone(), "bipedal_walk").unwrap().unwrap();
+        // Cannot reclaim while active before timeout
+        assert!(owner.reclaim().unwrap().is_none());
+
+        // Wait for idle timeout + ConfirmedHeld
+        let start = Instant::now();
+        while !owner.hold_status()["reclaimable"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "hold never confirmed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Old expired token is strictly rejected
+        assert!(owner.authorize(Some(&old_token), true).is_none());
+
+        // Reclaim issues a brand-new token and keeps old token permanently dead
+        let reclaimed = owner
+            .reclaim()
+            .unwrap()
+            .expect("confirmed hold must be reclaimable");
+        assert_ne!(reclaimed.token, old_token);
+        assert_eq!(reclaimed.skill, "bipedal_walk");
+        assert_eq!(reclaimed.original, req_id);
+        assert!(owner.authorize(Some(&old_token), true).is_none());
+        assert!(owner.authorize(Some(&reclaimed.token), true).is_some());
+
+        // Force withdraw closes lease and honestly reports Unconfirmed when task runtime
+        // does not respond with confirmed device handback before the deadline.
+        let stop_status = owner.force_withdraw_all(Instant::now() + Duration::from_millis(120));
+        assert_eq!(stop_status, StopStatus::Unconfirmed);
+        assert!(owner.authorize(Some(&reclaimed.token), false).is_none());
+        drop(accept_thread);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_is_revoked_immediately_when_follow_up_poll_returns_pending_or_retry() {
+        // Regression: an earlier ConfirmedHeld must never allow reclaim()
+        // once a subsequent poll returns PendingConfirm or Retry (even while retry budget remains).
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "onboard-reclaim-stale-{}",
+            NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("task.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        let _accept = thread::spawn(move || {
+            for _ in 0..8 {
+                let _ = socket.accept();
+            }
+        });
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_cb = Arc::clone(&polls);
+        let owner = Owner::new(
+            &path,
+            Duration::from_millis(400),
+            Duration::from_millis(50),
+            Arc::default(),
+        )
+        .with_upright_hold(Arc::new(move |_, _, _| {
+            let n = polls_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                HoldOutcome::ConfirmedHeld
+            } else {
+                HoldOutcome::PendingConfirm
+            }
+        }));
+        let req_id = RequestId {
+            operation_id: "upright-hold-stale".into(),
+            kind: OperationKind::SubmitTask as i32,
+            ..Default::default()
+        };
+        let _ = owner.open(req_id, "bipedal_walk").unwrap().unwrap();
+
+        // Before first device hold confirmation, holding_upright must be false.
+        assert!(
+            !owner.hold_status()["holding_upright"]
+                .as_bool()
+                .unwrap_or(true),
+            "holding_upright must be false before device hold confirmation"
+        );
+
+        // Wait for poll 0 (ConfirmedHeld)
+        let start = Instant::now();
+        while !owner.hold_status()["reclaimable"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            owner.hold_status()["holding_upright"]
+                .as_bool()
+                .unwrap_or(false),
+            "holding_upright must be true while device hold confirmation is fresh"
+        );
+        // Wait for poll 1 (PendingConfirm) — reclaim and holding_upright must immediately be cleared!
+        let start2 = Instant::now();
+        while polls.load(Ordering::SeqCst) < 2 {
+            assert!(start2.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Give watcher a moment to record PendingConfirm while still within hold confirm budget.
+        thread::sleep(Duration::from_millis(15));
+        let status = owner.hold_status();
+        assert!(
+            !status["holding_upright"].as_bool().unwrap_or(true),
+            "holding_upright must drop immediately on PendingConfirm"
+        );
+        assert!(
+            !status["reclaimable"].as_bool().unwrap_or(true),
+            "reclaimable must drop immediately on PendingConfirm"
+        );
+        assert!(
+            owner.reclaim().unwrap().is_none(),
+            "reclaim() must reject stale ConfirmedHeld after PendingConfirm"
+        );
+
+        let _ = owner.force_withdraw_all(Instant::now() + Duration::from_millis(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

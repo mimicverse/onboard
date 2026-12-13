@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3.12
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
@@ -35,7 +35,10 @@ def public_archive(name, file, checksum, destination):
     for candidate in sorted(cache.glob(f"*/{file}")):
         if sha256_file(candidate) == checksum:
             return candidate
-    if os.environ.get("CARGO_ARCHIVES_FETCH") != "1":
+    if (
+        os.environ.get("CARGO_NET_OFFLINE", "").lower() in {"1", "true"}
+        or os.environ.get("CARGO_ARCHIVES_FETCH") != "1"
+    ):
         raise ValueError(f"Missing locked public Cargo archive {file} in {cache}")
     archive = destination / file
     with urlopen(f"https://static.crates.io/crates/{name}/{file}", timeout=45) as response, archive.open("xb") as target:

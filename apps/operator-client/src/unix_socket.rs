@@ -78,9 +78,15 @@ pub fn connect(path: &Path) -> io::Result<UnixStream> {
     }
     // SAFETY: fd is a newly created, unowned socket descriptor.
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: address is initialized for `length` bytes and fd is a valid open socket.
-    if unsafe { libc::connect(fd, (&raw const address).cast(), length) } != 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: address is initialized for `length` bytes and fd is a valid open socket.
+        if unsafe { libc::connect(fd, (&raw const address).cast(), length) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     Ok(UnixStream::from(socket))
 }

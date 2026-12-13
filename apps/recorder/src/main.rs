@@ -10,13 +10,14 @@ mod inspection;
 mod live;
 mod playback;
 mod service;
+mod session;
 mod stop;
 
 use std::{
     env,
     ffi::OsStr,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
@@ -183,6 +184,9 @@ fn main() -> Result<ExitCode> {
                 Path::new(output),
             )
         }
+        [command, output_dir, rest @ ..] if command == "record-session" => {
+            record_session_cli(Path::new(output_dir), rest)
+        }
         [command, socket, timeout, rest @ ..]
             if command == "inspect-live" || command == "record" =>
         {
@@ -224,6 +228,97 @@ fn print_inspection(input: &Path, allow_prefix: bool) -> Result<()> {
     Ok(())
 }
 
+fn record_session_cli(output_dir: &Path, mut rest: &[std::ffi::OsString]) -> Result<()> {
+    use onboard_operator_client::tactile::Kind as TactileKind;
+    let mut cfg = session::SessionConfig::with_defaults(output_dir.to_path_buf());
+    while !rest.is_empty() {
+        rest = match rest {
+            [flag, path, next @ ..] if flag == "--observations" => {
+                cfg.observations = Some(PathBuf::from(path));
+                next
+            }
+            [flag, socket, stream, sensor, max_frame, next @ ..] if flag == "--camera" => {
+                cfg.cameras.push(session::CameraSource {
+                    socket: PathBuf::from(socket),
+                    stream: stream
+                        .to_str()
+                        .context("Camera stream must be text")?
+                        .into(),
+                    sensor: sensor
+                        .to_str()
+                        .context("Camera sensor must be text")?
+                        .into(),
+                    max_frame: max_frame
+                        .to_str()
+                        .context("Camera frame limit must be text")?
+                        .parse()
+                        .context("Invalid camera frame limit")?,
+                });
+                next
+            }
+            [flag, kind, socket, stream, bus, address, next @ ..] if flag == "--tactile" => {
+                let kind = kind
+                    .to_str()
+                    .and_then(TactileKind::parse)
+                    .context("Tactile kind must be pressure or touch")?;
+                cfg.tactiles.push(session::TactileSource {
+                    kind,
+                    socket: PathBuf::from(socket),
+                    stream: stream
+                        .to_str()
+                        .context("Tactile stream must be text")?
+                        .into(),
+                    bus: bus
+                        .to_str()
+                        .context("Tactile bus must be text")?
+                        .parse()
+                        .context("Invalid tactile bus")?,
+                    address: address
+                        .to_str()
+                        .context("Tactile address must be text")?
+                        .parse()
+                        .context("Invalid tactile address")?,
+                });
+                next
+            }
+            [flag, path, next @ ..] if flag == "--audio" => {
+                cfg.audio_socket = Some(PathBuf::from(path));
+                next
+            }
+            [flag, ms, next @ ..] if flag == "--io-timeout-ms" => {
+                cfg.io_timeout = io_timeout(ms)?;
+                next
+            }
+            [flag, bytes, next @ ..] if flag == "--chunk-bytes" => {
+                cfg.chunk_bytes = bytes
+                    .to_str()
+                    .context("Chunk bytes must be text")?
+                    .parse()
+                    .context("Invalid chunk bytes")?;
+                next
+            }
+            [flag, bytes, next @ ..] if flag == "--max-segment-bytes" => {
+                cfg.max_segment_bytes = bytes
+                    .to_str()
+                    .context("Max segment bytes must be text")?
+                    .parse()
+                    .context("Invalid max segment bytes")?;
+                next
+            }
+            [flag, bytes, next @ ..] if flag == "--min-free-bytes" => {
+                cfg.min_free_bytes = bytes
+                    .to_str()
+                    .context("Min free bytes must be text")?
+                    .parse()
+                    .context("Invalid min free bytes")?;
+                next
+            }
+            _ => bail!("{USAGE}"),
+        };
+    }
+    session::record_session(cfg)
+}
+
 const USAGE: &str = "Usage:
   onboard-recorder serve <absolute-control-socket> <absolute-archive-directory> <absolute-observation-socket> <peer-uid> <io-timeout-ms> <max-waypoint-bytes>
   onboard-recorder quiesce <absolute-control-socket> <io-timeout-ms> <expected-peer-pid> <expected-peer-uid> [<recording-id> [recording | teaching <binding> <grant>]]
@@ -234,4 +329,5 @@ const USAGE: &str = "Usage:
   onboard-recorder export <profile.json> <input.mcap>
   onboard-recorder inspect-live <absolute-observation-socket> <io-timeout-ms>
   onboard-recorder record <absolute-observation-socket> <io-timeout-ms> <output.mcap>
-  onboard-recorder record-camera <absolute-camera-socket> <stream> <sensor> <max-frame-bytes> <io-timeout-ms> <output.mcap>";
+  onboard-recorder record-camera <absolute-camera-socket> <stream> <sensor> <max-frame-bytes> <io-timeout-ms> <output.mcap>
+  onboard-recorder record-session <output-dir> [--observations <sock>] [--camera <sock> <stream> <sensor> <max-bytes>]... [--tactile <pressure|touch> <sock> <stream> <bus> <addr>]... [--audio <sock>] [--io-timeout-ms <ms>] [--chunk-bytes <bytes>] [--max-segment-bytes <bytes>] [--min-free-bytes <bytes>]";

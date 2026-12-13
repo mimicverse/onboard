@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod audio;
 pub mod camera;
 pub mod recording;
+pub mod system;
 pub mod tactile;
 pub mod unix_socket;
 
@@ -128,6 +130,37 @@ impl Session {
             .0
             .write_to(&mut transport)
             .context("Write Robot Control request")
+    }
+
+    /// Send one complete request where every non-blocking socket write syscall executes inside
+    /// `commit_write`, and any `WouldBlock` wait is interruptible via `stop`.
+    ///
+    /// Because `Session`'s Unix socket is always `O_NONBLOCK`, `commit_write` never blocks on I/O,
+    /// allowing callers to establish a strict total order between state transitions (such as
+    /// latching an emergency stop) and actual wire submission without holding a mutex across `poll`.
+    pub fn send_request_gated<E, F>(
+        &mut self,
+        request: PreparedRequest,
+        deadline: Instant,
+        stop: Option<BorrowedFd<'_>>,
+        commit_write: F,
+    ) -> Result<()>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        F: FnMut(&mut UnixStream, &[u8]) -> std::result::Result<io::Result<usize>, E>,
+    {
+        let mut transport = GatedSocketIo {
+            socket: &mut self.socket,
+            deadline: Some(deadline),
+            stop,
+            commit_write,
+            gate_err: None,
+        };
+        let result = request.0.write_to(&mut transport);
+        if let Some(gate_err) = transport.gate_err {
+            return Err(anyhow::Error::new(gate_err));
+        }
+        result.context("Write Robot Control request")
     }
 
     pub fn receive(mut self, deadline: Instant) -> Result<(Self, Outcome)> {
@@ -499,6 +532,51 @@ impl Write for SocketIo<'_> {
                     self.check_stop(libc::POLLOUT, timeout)?;
                 }
                 result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+struct GatedSocketIo<'a, E, F> {
+    socket: &'a mut UnixStream,
+    deadline: Option<Instant>,
+    stop: Option<BorrowedFd<'a>>,
+    commit_write: F,
+    gate_err: Option<E>,
+}
+
+impl<E, F> Write for GatedSocketIo<'_, E, F>
+where
+    F: FnMut(&mut UnixStream, &[u8]) -> std::result::Result<io::Result<usize>, E>,
+{
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        loop {
+            let timeout = remaining_ms(self.deadline, "Robot Control I/O timed out")
+                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+            match (self.commit_write)(self.socket, buffer) {
+                Err(gate_err) => {
+                    self.gate_err = Some(gate_err);
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "Write aborted by commit gate",
+                    ));
+                }
+                Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if poll_stream(self.socket.as_fd(), libc::POLLOUT, self.stop, timeout)? {
+                        if let Err(gate_err) = (self.commit_write)(self.socket, &[]) {
+                            self.gate_err = Some(gate_err);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "Write aborted while waiting for socket readiness",
+                        ));
+                    }
+                }
+                Ok(result) => return result,
             }
         }
     }

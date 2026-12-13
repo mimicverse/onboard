@@ -72,6 +72,7 @@ from simulation.qualification import (
     qualify_motion_evidence,
     qualify_realtime,
     qualify_s2_host,
+    sanitized_env,
     verified_motion_actions,
 )
 from simulation.supervisor import NotifySocket, Runtime, service_ready, start_s2_host
@@ -113,12 +114,18 @@ def load_profile_document(path: Path, *, packaged_sums=None, require_checksum: b
     )
 
 
-def load_profile(path: Path, *, prepare_request: bool = False, require_checksum: bool = False):
+def load_profile(
+    path: Path,
+    *,
+    prepare_request: bool = False,
+    require_checksum: bool = False,
+    single_joint_only: bool = False,
+):
     profile, base_dir = load_profile_document(path, require_checksum=require_checksum)
     return resolve_profile_paths(
         profile,
         base_dir,
-        allow_unavailable_skill=not prepare_request,
+        single_joint_only=single_joint_only,
         prepare_request=prepare_request,
     )
 
@@ -134,7 +141,7 @@ def snapshot_environment(run: Path, control_runtime: Path = CHECKOUT) -> dict[st
         if sys.prefix == sys.base_prefix:
             raise ValueError("Start the source checkout with its locked virtual environment")
         site = Path(sys.prefix) / "lib" / "python3.12" / "site-packages"
-    return os.environ | {
+    return sanitized_env(os.environ) | {
         "PYTHONPATH": os.pathsep.join(map(str, (control_runtime, site))),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPYCACHEPREFIX": str(run / "python-cache"),
@@ -174,6 +181,8 @@ class LaunchContext:
     socket_root: Path | None = None
     allow_shared_role_uid: bool = False
     remap_console_principal: dict[str, Any] | None = None
+    control_identity: dict[str, Any] | None = None
+    skill_identity: dict[str, Any] | None = None
 
 
 def prepare_device_projection(
@@ -239,9 +248,35 @@ def prepare_launch(
     skill_binary = Path(profile["executables"]["skill"])
     if not skill_binary.is_absolute():
         raise ValueError("The Simulation Profile requires an absolute Skill executable path")
-    control_path, _ = qualify_motion_evidence(profile, control, skill, actions, run, timeout, env)
+    if context.control_identity is not None or context.skill_identity is not None:
+        group = (context.control_identity or context.skill_identity)["group"]
+        payload_dir = run / "payload"
+        if payload_dir.is_dir():
+            for directory, _, files in os.walk(payload_dir):
+                share(directory, group, 0o750)
+                for name in files:
+                    share(Path(directory) / name, group, 0o440)
+        control_path, _ = qualify_motion_evidence(
+            profile,
+            control,
+            skill,
+            actions,
+            run,
+            timeout,
+            env,
+            control_identity=context.control_identity,
+            skill_identity=context.skill_identity,
+        )
+    else:
+        control_path, _ = qualify_motion_evidence(profile, control, skill, actions, run, timeout, env)
     skill_path = write_json(run / "skill.json", skill)
-    report = qualify_managed_configuration(run, timeout, [skill_binary], skill_path, "Skill Runtime")
+    if context.skill_identity is not None:
+        share(skill_path, context.skill_identity["group"], 0o440)
+        report = qualify_managed_configuration(
+            run, timeout, [skill_binary], skill_path, "Skill Runtime", **context.skill_identity
+        )
+    else:
+        report = qualify_managed_configuration(run, timeout, [skill_binary], skill_path, "Skill Runtime")
     reader_uid = os.getuid() if context.console_uid is None else context.console_uid
     actions = verified_motion_actions(
         actions, skill, report, reader_uid, control, profile["payload"]["sha256"], run / "payload"
@@ -369,6 +404,8 @@ def _configure_voice_plan(
             realtime["settings"]
             | {"version": 1, "socket": str(relay_socket), "console_uid": ids.console_uid},
         )
+        if ids.relay is not None:
+            share(relay_path, ids.relay["group"], 0o440)
         relay_args = ["--realtime-turns", relay_socket, str(relay_uid)]
         console = check_console([*console_argv[1:], *relay_args])
         qualify_realtime(
@@ -380,6 +417,7 @@ def _configure_voice_plan(
             ids.console_uid,
             relay_socket,
             console,
+            identity=ids.relay,
             check_config_fn=check_configuration,
         )
     except (KeyError, OSError, TypeError, RuntimeError, ValueError) as error:
@@ -442,7 +480,7 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
     if enable_skill:
         validate_skill_profile(profile["skill"])
     elif not independent_operator:
-        raise ValueError("The simulation Profile requires a Skill configuration or single-motor control")
+        raise ValueError("The Simulation Profile requires a Skill configuration or single-motor control")
 
     executables = profile["executables"]
     console_address = address(profile["console"]["port"])
@@ -492,13 +530,17 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
             share(run, group, 0o750)
             if socket_root != run:
                 share(socket_root, group, 0o750)
+            for directory, _, files in os.walk(control_runtime):
+                share(directory, group, 0o750)
+                for name in files:
+                    share(Path(directory) / name, group, 0o440)
         service_directory(state / "control", ids.control, 0o700, exist_ok=True)
         service_directory(socket_root / "control", ids.control, 0o750 if ids.identities else 0o700)
         if browser is not None:
             service_directory(run / "browser", ids.browser, 0o700)
 
         observer_cpus = sorted(placement[2]) if placement is not None else None
-        prepared = _prepare_with_fallback(
+        prepared = _prepare_launch_checked(
             profile,
             run,
             state,
@@ -508,7 +550,6 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
             startup_timeout,
             env,
             enable_skill=enable_skill,
-            independent_operator=independent_operator,
         )
         if group is not None:
             for shared in (control_runtime, run / "payload"):
@@ -550,12 +591,17 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
             configs.append(motion_path)
 
         def check_console(arguments):
+            if group is not None:
+                for config in (*configs, model_path):
+                    if config.exists():
+                        share(config, group, 0o440)
             return json.loads(
                 check_configuration(
                     [console_argv[0], "check-config", *arguments],
                     run,
                     startup_timeout,
                     "Console configuration",
+                    **(ids.console or {}),
                 )
             )
 
@@ -623,7 +669,7 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
         )
 
 
-def _prepare_with_fallback(
+def _prepare_launch_checked(
     profile: dict[str, Any],
     run: Path,
     state: Path,
@@ -634,8 +680,8 @@ def _prepare_with_fallback(
     env: dict[str, str],
     *,
     enable_skill: bool,
-    independent_operator: bool,
 ) -> PreparedLaunch:
+    """Prepare the launch strictly for the declared capability mode (never silently downgrade)."""
     context = LaunchContext(
         profile=profile,
         run=run,
@@ -649,21 +695,13 @@ def _prepare_with_fallback(
         socket_root=socket_root,
         allow_shared_role_uid=ids.single_user,
         remap_console_principal=ids.remap_console_principal,
+        control_identity=ids.control,
+        skill_identity=ids.skill,
     )
-    try:
-        if enable_skill:
-            service_directory(state / "skill", ids.skill, 0o700, exist_ok=True)
-            service_directory(socket_root / "skill", ids.skill, 0o750 if ids.identities else 0o700)
-        return prepare_launch(context, timeout=startup_timeout, env=env)
-    except (KeyError, OSError, RuntimeError, ValueError) as error:
-        if not independent_operator or not enable_skill:
-            raise
-        if (run / "payload").exists():
-            shutil.rmtree(run / "payload")
-        fallback = replace(context, enable_skill=False, skill_uid=None, s2_identity=None)
-        prepared = prepare_launch(fallback, timeout=startup_timeout, env=env)
-        print(f"Skill Runtime unavailable: {error}", file=sys.stderr, flush=True)
-        return prepared
+    if enable_skill:
+        service_directory(state / "skill", ids.skill, 0o700, exist_ok=True)
+        service_directory(socket_root / "skill", ids.skill, 0o750 if ids.identities else 0o700)
+    return prepare_launch(context, timeout=startup_timeout, env=env)
 
 
 def _console_control_arguments(profile: dict, operator_argv: list, manual_actions: bool) -> list:
@@ -932,6 +970,11 @@ def main(argv=None) -> None:
         metavar="FILE",
         help="Enable the bundled voice relay using local Realtime settings",
     )
+    parser.add_argument(
+        "--single-joint-only",
+        action="store_true",
+        help="Explicitly start in single-joint-only mode without Skill Runtime",
+    )
     args = parser.parse_args(argv)
     if args.capture_readbacks is not None and not args.prepare_motion_request:
         raise ValueError("--capture-readbacks can only be used with --prepare-motion-request")
@@ -942,6 +985,8 @@ def main(argv=None) -> None:
             raise ValueError("Console port must be between 1 and 65535")
     if args.no_cpu_isolation and (args.list_poses or args.prepare_motion_request):
         raise ValueError("--no-cpu-isolation cannot be combined with --list-poses or --prepare-motion-request")
+    if args.single_joint_only and (args.list_poses or args.prepare_motion_request):
+        raise ValueError("--single-joint-only cannot be combined with --list-poses or --prepare-motion-request")
     base_profile = default_profile if args.profile is None else args.profile
     if args.list_poses:
         if args.pose is not None:
@@ -963,7 +1008,20 @@ def main(argv=None) -> None:
         )
         print(json.dumps(request, sort_keys=True, allow_nan=False))
     else:
-        profile = load_profile(profile_path, require_checksum=bundled_request)
+        profile = load_profile(
+            profile_path,
+            require_checksum=bundled_request,
+            single_joint_only=args.single_joint_only,
+        )
+        has_skill = profile.get("skill") is not None
+        if args.single_joint_only and has_skill:
+            raise ValueError("--single-joint-only profile unexpectedly retained Skill configuration")
+        if not args.single_joint_only and not has_skill:
+            raise ValueError(
+                "Full-skill launch requires a Skill configuration; pass --single-joint-only for single-motor control"
+            )
+        mode_label = "full-skill" if has_skill else "single-joint-only (explicit)"
+        print(f"Launch mode: {mode_label}", flush=True)
         if args.port is not None:
             profile["console"]["port"] = args.port
         if args.no_cpu_isolation:

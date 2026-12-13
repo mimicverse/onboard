@@ -30,6 +30,10 @@ Robot Control grants access to a device, enforces motion limits and deadlines, a
 
 Skill Execution owns tasks and their revisions. Each run records the program’s output and an independent verdict on its observed effect. [Skill Execution repository](https://github.com/mimicverse/onboard-skill-execution)
 
+### Hardware Interface SDK
+
+The hardware-agnostic Rust observation, command, and local provider wire contracts (`onboard-hardware-sdk`, licensed under Apache-2.0) are published as a versioned `.crate` archive with each [Onboard Release](https://github.com/mimicverse/onboard/releases).
+
 Onboard is licensed under [GPL-3.0-only](LICENSE). SDK archives carry their own licenses.
 
 ## Contributing

@@ -34,9 +34,15 @@ import {
 export function createSkillLifecycle(store, callbacks) {
   const { retry, handback, checkHandback, retryRelease, stageStatus } = store.dom;
 
+  const MAX_PREVIOUS_CANCELLATIONS = 16;
+
   function storeOriginal(value) {
     const history = store.original?.previousCancellations;
-    sessionStorage.setItem(SKILL_STORAGE, JSON.stringify(value));
+    try {
+      sessionStorage.setItem(SKILL_STORAGE, JSON.stringify(value));
+    } catch {
+      // Ignore storage quota or privacy-mode errors without breaking live skill state.
+    }
     store.original = value;
     if (value.previousCancellations !== history) callbacks.showPreviousCancellations();
     callbacks.showStageHistory();
@@ -50,9 +56,9 @@ export function createSkillLifecycle(store, callbacks) {
       value.previousCancellations = [
         ...history,
         { original, taskId, revision, execution, cancel: firstCancel, cancelRetry },
-      ];
+      ].slice(-MAX_PREVIOUS_CANCELLATIONS);
     } else if (history.length) {
-      value.previousCancellations = history;
+      value.previousCancellations = history.slice(-MAX_PREVIOUS_CANCELLATIONS);
     }
     if (!value.instance && value.original && value.original !== store.original?.original) {
       value.instance = consoleInstance;
@@ -63,27 +69,46 @@ export function createSkillLifecycle(store, callbacks) {
   function dropLease() {
     if (store.lease) clearTimeout(store.lease.timer);
     store.lease = undefined;
+    store.zeroConfirmationRequired = false;
     store.support = undefined;
     store.deviceFeedback = undefined;
     callbacks.setFocusTarget(undefined);
     callbacks.updateUI();
   }
 
+  const MAX_PULSE_FAILURES = 25;
+
   function startHeartbeats(response) {
-    const owned = { token: response.session };
+    const owned = { token: response.session, failures: 0 };
     store.lease = owned;
     const beat = async () => {
       if (store.lease !== owned) return;
+      // If an unconfirmed zero-velocity hold is latched, pause pulse renewal so
+      // the Console's board-local upright hold takes over immediately.
+      if (store.zeroConfirmationRequired) {
+        owned.timer = setTimeout(beat, Math.min(response.heartbeat_ms, 500));
+        return;
+      }
+      let rejected = false;
       try {
         const result = await store.motionRequest("pulse", "");
-        if (result.status !== 200) throw Error();
+        if (result.status === 200) {
+          owned.failures = 0;
+        } else {
+          rejected = [401, 403, 404, 409].includes(result.status);
+          throw Error();
+        }
       } catch {
-        if (store.lease === owned) {
+        if (store.lease !== owned) return;
+        owned.failures += 1;
+        if (rejected || owned.failures >= MAX_PULSE_FAILURES) {
           dropLease();
           callbacks.display(
             "Connection lost. Check the original request and confirm device release in Run details.",
           );
+          return;
         }
+        owned.timer = setTimeout(beat, Math.min(response.heartbeat_ms, 500));
         return;
       }
       if (store.lease === owned) owned.timer = setTimeout(beat, response.heartbeat_ms);
@@ -93,13 +118,23 @@ export function createSkillLifecycle(store, callbacks) {
 
   function leaveMotion() {
     const next = store.switching?.next?.original ?? store.original?.successor?.next?.original;
+    const activeHardwareRun =
+      store.dom?.simulation === false &&
+      Boolean(store.lease) &&
+      (store.original?.action === "submit" || Boolean(store.switching));
     store.switching = undefined;
     if (store.preparing) store.preparing.cancelled = true;
     if (store.original?.action === "prepare" && store.original.turn && !store.original.original) {
       retain({ ...store.original, action: "cancel_prepare" });
     }
     if (!store.lease || !store.original?.original) return;
-    // Keepalive is best effort. The Console also withdraws this exact ID on idle.
+    if (activeHardwareRun) {
+      // On physical hardware, never withdraw/cut torque on page reload or tab close:
+      // the Console's board-local upright hold zeroes velocity and keeps the robot standing.
+      if (store.lease) clearTimeout(store.lease.timer);
+      return;
+    }
+    // In simulation or unadmitted prepares, withdraw the submitted ID immediately.
     for (const id of [next, store.original.original].filter(Boolean)) {
       void consoleFetch("/api/motion/withdraw", {
         method: "POST",
@@ -113,12 +148,13 @@ export function createSkillLifecycle(store, callbacks) {
 
   async function readSupport(selected) {
     if (!store.original?.manual || selected.state !== "Active" || !selected.executions?.length) {
-      return;
+      return { ok: false, status: "rejected", message: "No active manual skill run." };
     }
     const owned = store.lease;
     const failure = getRuntimeFailure();
     const execution = selected.executions[0];
     let action;
+    let readOk = false;
     try {
       const result = await readHandback(selected.task_id);
       if (
@@ -126,6 +162,7 @@ export function createSkillLifecycle(store, callbacks) {
         result.value.task_id === selected.task_id &&
         result.value.revision === selected.revision
       ) {
+        readOk = true;
         action = result.value.executions.find(
           (item) => item.execution_id === execution && item.grant_owner === execution,
         );
@@ -139,7 +176,7 @@ export function createSkillLifecycle(store, callbacks) {
       failure !== getRuntimeFailure() ||
       store.isTaskStateUnconfirmed()
     ) {
-      return;
+      return { ok: false, status: "unknown", message: "Skill run state changed during status read." };
     }
     if (store.isLinkedRun(selected) && !store.matchesDeviceOwner(action)) action = undefined;
     store.deviceFeedback = action;
@@ -153,6 +190,10 @@ export function createSkillLifecycle(store, callbacks) {
     }
     stageStatus.hidden = false;
     callbacks.updateUI();
+    if (!readOk || (!store.support && !action)) {
+      return { ok: false, status: "unknown", message: stageStatus.textContent };
+    }
+    return { ok: true, status: "completed", message: stageStatus.textContent };
   }
 
   function scheduleRefresh() {
@@ -302,8 +343,8 @@ export function createSkillLifecycle(store, callbacks) {
     callbacks.display(text, detail);
   }
 
-  function settleClosedOriginal({ status: code, value }) {
-    if (code !== 422) return false;
+  function settleClosedOriginal({ status: code, value }, { withdrawal = false } = {}) {
+    if (code !== 422) return null;
     if (value.disposition === "Expired") {
       store.checked = store.isLinkedRun(store.task);
       const notice = store.isStopPending()
@@ -315,18 +356,26 @@ export function createSkillLifecycle(store, callbacks) {
       if (store.checked && runEnded(store.task.state)) {
         void callbacks.showMotionHandback(store.task);
       }
-      return true;
+      return {
+        ok: false,
+        status: "unknown",
+        message: notice || "The original request expired. Its run outcome is unconfirmed.",
+      };
     }
     if (
       store.original?.action === "cancel" &&
       store.original.manual &&
       (store.isLinkedRun(store.task) || store.original.manualStart?.execution)
     ) {
-      return false;
+      return null;
     }
     if (value.disposition === "Cancelled") {
       settleNoTask("Skill cancelled before it started.", undefined, true);
-      return true;
+      return {
+        ok: withdrawal,
+        status: withdrawal ? "released" : "rejected",
+        message: "Skill cancelled before it started.",
+      };
     }
     if (
       ["NotAdmitted", "CapacityUnavailable", "InvalidRequest", "ReleaseMismatch"].includes(
@@ -334,9 +383,13 @@ export function createSkillLifecycle(store, callbacks) {
       )
     ) {
       settleNoTask("The skill could not start. See Run details for the reason.", value.detail);
-      return true;
+      return {
+        ok: withdrawal,
+        status: withdrawal ? "released" : "rejected",
+        message: withdrawal ? "The skill never started." : "The skill could not start.",
+      };
     }
-    return false;
+    return null;
   }
 
   function showUncertain(currentSaved, detail) {

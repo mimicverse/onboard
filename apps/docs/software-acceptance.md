@@ -26,7 +26,7 @@ Check both desktop and narrow layouts with keyboard navigation. Confirm the run 
 
 ## HTTP deadlines and lost replies
 
-The HTTP I/O timeout covers the entire connection, from reading headers to writing the response. The Console reserves the smaller of 25 ms or one eighth of that budget to send its reply. Request bodies and upstream work share the rest. Stall an upstream service and check that the Console returns a readable error before the deadline. Then drop a reply after the original request is saved and recover the outcome by its original ID.
+The HTTP I/O timeout covers request parsing, upstream provider work, and response delivery. Stall an upstream service and check that the Console returns a readable error before the deadline. Then drop a reply after the original request is saved and recover the outcome by its original ID.
 
 ## Task API and out-of-tree install
 
@@ -54,9 +54,10 @@ Run these cases for each supported read-only capability against the exact provid
 
 The Console uses the Robot Control SDK directly to submit a grant release and keeps one provider connection for the active browser page. An original-number lookup can use a separate connection. The configured Control idle limit closes the provider connection if a heartbeat fails to complete in time. The HTTP I/O timeout applies to each request independently.
 
-Verify the SDK peer and Console binaries from this checkout:
+Verify the SDK peer and Console binaries from this checkout (with `ONBOARD_SDK_DIR` set to the absolute directory containing the checksum-verified release SDK `.crate` archives):
 
 ```sh
+export ONBOARD_SDK_DIR=/absolute/path/to/release-sdks
 tests/task-client.sh --console-only "$OUTPUT_DIR"
 tests/control-sdk-peer.sh "$OUTPUT_DIR"
 ```

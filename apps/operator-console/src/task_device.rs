@@ -42,6 +42,18 @@ pub(super) fn handbacks_for_record(client: &Client, record: TaskRecord) -> Resul
     project_handbacks(client, record, None)
 }
 
+pub(super) fn is_record_settled(client: &Client, record: TaskRecord) -> Result<bool> {
+    if !matches!(
+        TaskState::try_from(record.state),
+        Ok(TaskState::Succeeded | TaskState::Interrupted | TaskState::TimedOut)
+    ) {
+        return Ok(false);
+    }
+    Ok(
+        matches!(handbacks_for_record(client, record)?, LookupResult::Returned(result) if result["settled"] == true),
+    )
+}
+
 fn project_handbacks(
     client: &Client,
     record: TaskRecord,
@@ -151,6 +163,14 @@ pub(super) struct ManualWalk {
 }
 
 impl ManualWalk {
+    #[cfg(test)]
+    pub(crate) fn for_test(status: ManualLocomotionStatus, limits: WalkControl) -> Self {
+        Self {
+            status: Box::new(status),
+            limits,
+        }
+    }
+
     pub fn permits(&self, speed: &onboard_task_api::value::WalkTarget) -> bool {
         let permits = |bounds: &[f64], value| match bounds {
             [min, max] => (*min..=*max).contains(&value),
@@ -169,7 +189,10 @@ impl ManualWalk {
     }
 }
 
-pub(super) fn manual_walk(client: &Client, execution: u64) -> Result<Option<ManualWalk>> {
+fn manual_action_status(
+    client: &Client,
+    execution: u64,
+) -> Result<Option<(DeviceAction, Box<ManualLocomotionStatus>)>> {
     let action = query(client, execution)?;
     ensure!(
         action.execution_id == execution,
@@ -183,7 +206,24 @@ pub(super) fn manual_walk(client: &Client, execution: u64) -> Result<Option<Manu
         &action,
         &status,
         outcome(action.acquisition.as_ref())?.as_ref(),
-    ) || !matches!(
+    ) {
+        return Ok(None);
+    }
+    Ok(Some((action, status)))
+}
+
+pub(super) fn manual_status(
+    client: &Client,
+    execution: u64,
+) -> Result<Option<Box<ManualLocomotionStatus>>> {
+    Ok(manual_action_status(client, execution)?.map(|(_, status)| status))
+}
+
+pub(super) fn manual_walk(client: &Client, execution: u64) -> Result<Option<ManualWalk>> {
+    let Some((action, status)) = manual_action_status(client, execution)? else {
+        return Ok(None);
+    };
+    if !matches!(
         status.phase,
         ManualLocomotionPhase::Walking | ManualLocomotionPhase::Supporting
     ) {

@@ -30,10 +30,12 @@ class ProfilePathTests(unittest.TestCase):
                    "runtime_directory": "run", "state_directory": "state"}
         for fields in ({"realtime": {}}, {"executables": {"realtime_relay": "bin/relay"}}):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "--voice-config"):
-                launch.resolve_profile_paths(profile | fields, Path("/opt/onboard"))
+                launch.resolve_profile_paths(profile | fields, Path("/opt/onboard"), single_joint_only=True)
         for path in (None, "../control"):
             with self.subTest(path=path), self.assertRaises((TypeError, ValueError)):
-                launch.resolve_profile_paths(profile | {"executables": {"control": path}}, Path("/opt/onboard"))
+                launch.resolve_profile_paths(
+                    profile | {"executables": {"control": path}}, Path("/opt/onboard"), single_joint_only=True
+                )
 
     def test_only_checksum_listed_bundled_profiles_use_the_installation_root(self):
         profile = {
@@ -934,7 +936,7 @@ class DesktopExperienceTests(unittest.TestCase):
         self.assertEqual(calls, [{0, 1}, saved_mask])
 
     def test_cli_port_and_no_cpu_isolation_overrides(self):
-        loaded = {"console": {"port": 54875}}
+        loaded = {"console": {"port": 54875}, "skill": {}}
         with (
             patch.object(launch, "load_profile", return_value=loaded),
             patch.object(launch, "launch") as run_launch,
@@ -948,6 +950,47 @@ class DesktopExperienceTests(unittest.TestCase):
             launch.main(["--list-poses", "--port", "54899"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--prepare-motion-request", "--no-cpu-isolation"])
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            launch.main(["--list-poses", "--single-joint-only"])
+
+    def test_full_skill_profile_never_silently_downgrades_to_single_joint(self):
+        broken_skill_profile = {
+            "executables": {"control": "bin/control", "console": "bin/console"},
+            "payload": {"directory": "payload", "sha256": {}},
+            "runtime_directory": "runtime",
+            "state_directory": "state",
+            "operator_joint": {"mode": "single_joint"},
+            "skill": {"library": {"manifest": "skills/library.pb", "entries": []}},
+        }
+        # Missing executables.skill must fail hard instead of silently stripping skill.
+        with self.assertRaises(KeyError):
+            launch.resolve_profile_paths(dict(broken_skill_profile), Path("/opt/onboard"))
+
+        # Explicit opt-in single_joint_only removes skill intentionally.
+        explicit = launch.resolve_profile_paths(
+            dict(broken_skill_profile), Path("/opt/onboard"), single_joint_only=True
+        )
+        self.assertNotIn("skill", explicit)
+        self.assertIn("operator_joint", explicit)
+
+        # --single-joint-only on a profile without operator_joint fails closed.
+        no_joint = {k: v for k, v in broken_skill_profile.items() if k != "operator_joint"}
+        with self.assertRaisesRegex(ValueError, "--single-joint-only requires"):
+            launch.resolve_profile_paths(no_joint, Path("/opt/onboard"), single_joint_only=True)
+
+        # Default full-skill launch MUST fail closed if skill is absent or None,
+        # even when operator_joint is present (no silent downgrade to single-joint-only).
+        for missing_skill in (
+            {k: v for k, v in broken_skill_profile.items() if k != "skill"},
+            dict(broken_skill_profile) | {"skill": None},
+        ):
+            with self.assertRaisesRegex(ValueError, "--single-joint-only"):
+                launch.resolve_profile_paths(dict(missing_skill), Path("/opt/onboard"))
+            resolved_explicit = launch.resolve_profile_paths(
+                dict(missing_skill), Path("/opt/onboard"), single_joint_only=True
+            )
+            self.assertNotIn("skill", resolved_explicit)
+            self.assertIn("operator_joint", resolved_explicit)
 
 
 if __name__ == "__main__":

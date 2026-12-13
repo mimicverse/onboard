@@ -152,6 +152,20 @@ export function createSkillExecution(store, callbacks) {
     }
   }
 
+  function classifyTaskOutcome(task, { completed, active, ended, missing }) {
+    if (!task) return { ok: false, status: "unknown", message: missing };
+    if (task.state === "Succeeded") return { ok: true, status: "completed", message: completed };
+    if (task.state === "Active") return { ok: true, status: "dispatched", message: active };
+    if (runEnded(task.state)) {
+      return { ok: false, status: "failed", message: task.reason || ended(task) };
+    }
+    return {
+      ok: false,
+      status: "unknown",
+      message: `Task ${task.task_id} is in state ${task.state}.`,
+    };
+  }
+
   async function sendOriginal(allowed = () => true, firstReply) {
     let currentSaved = store.original;
     const withdrawal = withdrawalRequested(currentSaved);
@@ -198,7 +212,11 @@ export function createSkillExecution(store, callbacks) {
           result.headers.get("X-Voice-Cancel") !== "accepted"
         ) {
           if (store.original === currentSaved && !isConsoleChanged()) await findOriginal();
-          return;
+          return {
+            ok: false,
+            status: "rejected",
+            message: result.value?.detail || "Voice cancellation was rejected.",
+          };
         }
         const { cancel: cancelOutcome, disposition } = result.value;
         // A successful acknowledgement is followed by readback. Only an explicit unsettled rejection may be retried here.
@@ -223,9 +241,21 @@ export function createSkillExecution(store, callbacks) {
       } else {
         callbacks.showUncertain(currentSaved);
       }
-      return;
+      return {
+        ok: false,
+        status: "unknown",
+        message: withdrawal
+          ? "Cancellation request outcome is unconfirmed."
+          : "Skill submission outcome is unconfirmed.",
+      };
     }
-    if (store.original !== currentSaved || isConsoleChanged()) return;
+    if (store.original !== currentSaved || isConsoleChanged()) {
+      return {
+        ok: false,
+        status: "unknown",
+        message: "Skill run changed before confirmation completed.",
+      };
+    }
     if (!withdrawal && result.status === 409 && result.value.disposition === "NotDispatched") {
       if (startingAfterCancellation) {
         await callbacks.restorePreviousCancellation(currentSaved);
@@ -233,13 +263,28 @@ export function createSkillExecution(store, callbacks) {
       } else {
         callbacks.settleNoTask(result.value.detail, undefined, true);
       }
-      return;
+      return {
+        ok: false,
+        status: "rejected",
+        message: result.value.detail || "Skill submission was not dispatched.",
+      };
     }
     if (result.status === 200) {
       if (!withdrawal) {
         await findOriginal();
+        return classifyTaskOutcome(store.task, {
+          completed: "Skill completed.",
+          active: `Task ${store.task?.task_id} active.`,
+          ended: (task) => `Task ${task.task_id} ended (${task.state}).`,
+          missing: "Skill submission could not be confirmed on readback.",
+        });
       } else if (result.value.disposition === "PreventedAdmission") {
         callbacks.settleNoTask("Skill cancelled before it started.", undefined, true);
+        return {
+          ok: true,
+          status: "released",
+          message: "Skill cancelled before it started.",
+        };
       } else if (
         manualCancel &&
         result.value.executions.length &&
@@ -248,28 +293,62 @@ export function createSkillExecution(store, callbacks) {
       ) {
         callbacks.setSkillTask(result.value, "submission", element("result").hidden);
         callbacks.showUncertain(currentSaved, result.value.cancel?.evidence);
+        return {
+          ok: false,
+          status: "pending",
+          message:
+            result.value.cancel?.evidence ||
+            "Cancellation requested; awaiting confirmed device handback.",
+        };
       } else {
         callbacks.settleTask(result.value, element("result").hidden);
+        if (manualCancel && runEnded(store.task?.state)) {
+          const observed = await callbacks.showMotionHandback(store.task);
+          if (observed?.status === 200 && observed.value?.settled === true) {
+            return {
+              ok: true,
+              status: "released",
+              message: "Skill cancelled and device handback confirmed.",
+            };
+          }
+          return {
+            ok: false,
+            status: "pending",
+            message: "Cancellation accepted; awaiting confirmed device handback.",
+          };
+        }
+        return {
+          ok: true,
+          status: "released",
+          message: "Skill cancelled.",
+        };
       }
-      // An explicit cancellation can add a device receipt without changing the terminal Task.
-      if (manualCancel && runEnded(store.task?.state)) {
-        void callbacks.showMotionHandback(store.task);
-      }
-      return;
     }
-    if (callbacks.settleClosedOriginal(result)) return;
+    const closed = callbacks.settleClosedOriginal(result, { withdrawal });
+    if (closed) {
+      return closed;
+    }
     if (!withdrawal && result.status === 422 && result.value.disposition === "Conflict") {
       await findOriginal();
-      return;
+      return {
+        ok: false,
+        status: "rejected",
+        message: result.value?.detail || "Skill submission conflicted with an existing run.",
+      };
     }
     if (withdrawal && currentSaved.cancelTurn) await findOriginal();
     else callbacks.showUncertain(currentSaved, result.value.detail);
+    return {
+      ok: false,
+      status: result.status >= 400 && result.status < 500 ? "rejected" : "unknown",
+      message: result.value?.detail || `Request returned HTTP ${result.status}.`,
+    };
   }
 
   async function sendStage(focusMode, initialSpeedAttempt = false) {
     const currentSaved = store.original;
     const stage = pendingStart(currentSaved);
-    if (!store.lease || currentSaved.action !== "submit" || !stage) return undefined;
+    if (!store.lease || currentSaved.action !== "submit" || !stage) return "Failed";
     let result;
     try {
       result = await store.motionRequest(
@@ -281,13 +360,13 @@ export function createSkillExecution(store, callbacks) {
       );
     } catch {
       if (store.original === currentSaved) callbacks.showUncertain(currentSaved);
-      return undefined;
+      return "Failed";
     }
-    if (store.original !== currentSaved) return undefined;
+    if (store.original !== currentSaved) return "Failed";
     if (!stage.velocity && result.status === 409 && result.value.disposition === "NotDispatched") {
       retry.hidden = !store.lease;
       callbacks.display(result.value.detail);
-      return undefined;
+      return "NotDispatched";
     }
     if (
       initialSpeedAttempt &&
@@ -311,16 +390,16 @@ export function createSkillExecution(store, callbacks) {
       callbacks.settleStage(currentSaved, result.value.execution_id);
       if (stage.velocity && store.task?.state === "Active") void callbacks.readSupport(store.task);
       else await findOriginal();
-    } else {
-      callbacks.display(
-        stage.velocity
-          ? "The speed update is unconfirmed. Check the original request in Run details."
-          : "The skill start is unconfirmed. Check the original request in Run details.",
-        result.value.detail,
-      );
-      await findOriginal();
+      return "Admitted";
     }
-    return undefined;
+    callbacks.display(
+      stage.velocity
+        ? "The speed update is unconfirmed. Check the original request in Run details."
+        : "The skill start is unconfirmed. Check the original request in Run details.",
+      result.value.detail,
+    );
+    await findOriginal();
+    return "Failed";
   }
 
   async function prepareStage(skill, allowed = () => true) {
@@ -347,21 +426,45 @@ export function createSkillExecution(store, callbacks) {
           )
         : await store.motionRequest("start/prepare", skill, "text/plain");
       if (currentSaved !== store.original || !store.lease || currentSaved.action !== "submit") {
-        return;
+        return {
+          ok: false,
+          status: "rejected",
+          message: "Motion session ended before stage start.",
+        };
       }
       if (!allowed()) {
         await withdraw("withdraw");
-        return;
+        return {
+          ok: false,
+          status: "rejected",
+          message: "Voice command was cancelled before stage start.",
+        };
       }
       if (result.status !== 200) {
         callbacks.display(
           "The skill could not start. See Run details for the reason.",
           result.value.detail,
         );
-        return;
+        return {
+          ok: false,
+          status: result.status >= 400 && result.status < 500 ? "rejected" : "unknown",
+          message: result.value?.detail || `Stage prepare failed (HTTP ${result.status}).`,
+        };
       }
       callbacks.retain({ ...currentSaved, manualStart: { ...result.value, skill, pending: true } });
-      await sendStage(skill);
+      const stageOutcome = await sendStage(skill);
+      if (stageOutcome === "Admitted") {
+        return classifyTaskOutcome(store.task, {
+          completed: `Completed ${skill}.`,
+          active: `Started ${skill}.`,
+          ended: (task) => `Skill ${skill} ended (${task.state}).`,
+          missing: "Skill start could not be confirmed on readback.",
+        });
+      }
+      if (stageOutcome === "NotDispatched") {
+        return { ok: false, status: "rejected", message: "Skill start was rejected." };
+      }
+      return { ok: false, status: "unknown", message: "Skill start is unconfirmed." };
     } finally {
       store.completing = false;
     }
@@ -422,41 +525,48 @@ export function createSkillExecution(store, callbacks) {
     callbacks.updateUI();
   }
 
-  async function sendWithdrawal(kind) {
-    rememberWithdrawal(kind);
-    await sendOriginal();
-  }
-
   async function withdraw(kind = "cancel", voiceTurn) {
     if (store.preparing) {
       store.preparing.cancelled = true;
       callbacks.display("Skill cancelled before it started.");
       callbacks.updateUI();
-      return;
+      return { ok: true, status: "released", message: "Skill cancelled before it started." };
     }
     if (!store.original?.original && store.original?.turn) {
-      if (store.withdrawing) return;
+      if (store.withdrawing) {
+        return { ok: false, status: "pending", message: "Cancellation is already in progress." };
+      }
       store.withdrawing = true;
       callbacks.retain({ ...store.original, action: "cancel_prepare" });
       callbacks.updateUI();
       try {
-        await store.cancelVoiceRelay?.().catch(() => {});
         if (!store.busy) await findOriginal();
       } finally {
         store.withdrawing = false;
         callbacks.updateUI();
       }
-      return;
+      return { ok: true, status: "released", message: "Voice prepare cancelled." };
     }
-    if (!store.original || store.withdrawing || store.previousWorldRun()) return;
+    if (!store.original || store.withdrawing || store.previousWorldRun()) {
+      return {
+        ok: false,
+        status: "rejected",
+        message: "No active skill run can be cancelled right now.",
+      };
+    }
     store.withdrawing = true;
     try {
-      if (voiceTurn) await callbacks.sendVoiceCancellation(voiceTurn);
-      else await sendWithdrawal(kind);
+      if (voiceTurn) return await callbacks.sendVoiceCancellation(voiceTurn);
+      return await sendWithdrawal(kind);
     } finally {
       store.withdrawing = false;
       callbacks.updateUI();
     }
+  }
+
+  async function sendWithdrawal(kind) {
+    rememberWithdrawal(kind);
+    return await sendOriginal();
   }
 
   async function run(operation) {
@@ -464,9 +574,14 @@ export function createSkillExecution(store, callbacks) {
     retry.hidden = true;
     callbacks.display("");
     try {
-      await operation();
-    } catch {
+      return await operation();
+    } catch (error) {
       if (!store.preparing?.cancelled) callbacks.display("Could not start or check the skill run.");
+      return {
+        ok: false,
+        status: "failed",
+        message: error?.message || "Could not start or check the skill run.",
+      };
     } finally {
       store.preparing = undefined;
       store.busy = false;
@@ -484,14 +599,25 @@ export function createSkillExecution(store, callbacks) {
           await callbacks.requireTaskHandback(true);
         } catch (error) {
           if (!store.preparing.cancelled) callbacks.display(error.message);
-          return;
+          return {
+            ok: false,
+            status: "rejected",
+            message: error?.message || "Previous task handback is not confirmed.",
+          };
         }
-        if (store.preparing.cancelled) return;
+        if (store.preparing.cancelled) {
+          return { ok: false, status: "rejected", message: "Skill start was cancelled." };
+        }
         store.preparing = undefined;
       }
       if (!document.hidden && skillServiceAvailable() && !services.resetBlocksStart()) {
-        await operation();
+        return await operation();
       }
+      return {
+        ok: false,
+        status: "rejected",
+        message: "Skill runtime is unavailable or blocked by reset.",
+      };
     });
 
   async function resetCurrentRun(target) {

@@ -8,12 +8,14 @@ use onboard_robot_control_sdk::{
 
 pub enum Operation {
     Acquire(String),
+    AcquireMulti(Vec<String>),
     AcquireGimbal,
     AcquireTeaching(TeachingMode),
     EnablePlayback,
     Playback(Vec<JointWaypoint>),
     Hold,
     Position(f64),
+    Positions(Vec<JointPosition>),
     Gimbal(GimbalCommand),
 }
 
@@ -21,7 +23,10 @@ impl Operation {
     pub(super) fn acquires(&self) -> bool {
         matches!(
             self,
-            Self::Acquire(_) | Self::AcquireGimbal | Self::AcquireTeaching(_)
+            Self::Acquire(_)
+                | Self::AcquireMulti(_)
+                | Self::AcquireGimbal
+                | Self::AcquireTeaching(_)
         )
     }
 }
@@ -33,7 +38,7 @@ struct Grant {
 }
 
 pub(super) enum GrantKind {
-    Joint(String),
+    Joints(Vec<String>),
     Gimbal,
     Teaching(TeachingMode),
 }
@@ -68,7 +73,31 @@ impl Jog {
                     Ok((
                         vec![joint.clone()],
                         &control.grant_until,
-                        GrantKind::Joint(joint),
+                        GrantKind::Joints(vec![joint]),
+                    ))
+                });
+            }
+            Operation::AcquireMulti(joints) => {
+                return self.acquire_request(number, confirmed, |joint_control, _, _| {
+                    let control = joint_control
+                        .as_ref()
+                        .context("Joint control is unavailable")?;
+                    ensure!(!joints.is_empty(), "Select at least one joint");
+                    let mut unique = std::collections::BTreeSet::new();
+                    for joint in &joints {
+                        ensure!(
+                            unique.insert(joint.as_str()),
+                            "Repeated joint in multi-axis acquisition"
+                        );
+                        ensure!(
+                            control.limits.iter().any(|limit| &limit.joint == joint),
+                            "The provider did not authorize joint {joint}"
+                        );
+                    }
+                    Ok((
+                        joints.clone(),
+                        &control.grant_until,
+                        GrantKind::Joints(joints),
                     ))
                 });
             }
@@ -111,19 +140,34 @@ impl Jog {
             .as_ref()
             .context("Acquire the control resource first")?;
         let command = match (op, &grant.kind) {
-            (Operation::Hold, GrantKind::Joint(_))
+            (Operation::Hold, GrantKind::Joints(_))
             | (Operation::EnablePlayback, GrantKind::Teaching(TeachingMode::Playback)) => {
                 Command::HoldAndEnable
             }
-            (Operation::Position(position_rad), GrantKind::Joint(joint)) => {
+            (Operation::Position(position_rad), GrantKind::Joints(joints)) if joints.len() == 1 => {
                 ensure!(
                     position_rad.is_finite(),
                     "Use a finite joint position in radians"
                 );
                 Command::Positions(vec![JointPosition {
-                    joint: joint.clone(),
+                    joint: joints[0].clone(),
                     position_rad,
                 }])
+            }
+            (Operation::Positions(targets), GrantKind::Joints(joints)) => {
+                ensure!(!targets.is_empty(), "Supply at least one joint target");
+                for target in &targets {
+                    ensure!(
+                        target.position_rad.is_finite(),
+                        "Use finite joint positions in radians"
+                    );
+                    ensure!(
+                        joints.iter().any(|j| j == &target.joint),
+                        "Joint {} is not part of the active grant",
+                        target.joint
+                    );
+                }
+                Command::Positions(targets)
             }
             (Operation::Gimbal(command), GrantKind::Gimbal) => Command::Gimbal(command),
             (Operation::Playback(waypoints), GrantKind::Teaching(TeachingMode::Playback)) => {

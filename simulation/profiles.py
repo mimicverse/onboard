@@ -126,12 +126,19 @@ def resolve_profile_paths(
     profile: dict,
     directory: Path,
     *,
-    allow_unavailable_skill: bool = False,
+    single_joint_only: bool = False,
     prepare_request: bool = False,
 ) -> dict:
+    require_deployment_voice(profile)
+    if single_joint_only:
+        if "operator_joint" not in profile:
+            raise ValueError("--single-joint-only requires an operator_joint configuration in the Profile")
+        profile.pop("skill", None)
     skill = profile.get("skill")
-    if skill is None and "operator_joint" not in profile:
-        raise ValueError("The simulation Profile requires a Skill configuration or single-motor control")
+    if not single_joint_only and skill is None:
+        raise ValueError(
+            "Full-skill launch requires a Skill configuration; pass --single-joint-only for single-motor control"
+        )
 
     def resolve(value):
         path = Path(value)
@@ -144,28 +151,21 @@ def resolve_profile_paths(
             raise ValueError("Profile-relative path resolves outside the Profile directory")
         return str(resolved)
 
-    require_deployment_voice(profile)
     executable_paths = profile["executables"]
     profile["executables"] = {name: resolve(value) for name, value in executable_paths.items() if name != "skill"}
     profile["payload"]["directory"] = resolve(profile["payload"]["directory"])
     for field in ("runtime_directory", "state_directory"):
         profile[field] = resolve(profile[field])
     if skill is not None:
-        try:
-            validate_skill_profile(skill)
-            library = skill["library"]
+        validate_skill_profile(skill)
+        library = skill["library"]
+        if not prepare_request:
+            library["manifest"] = resolve(library["manifest"])
+        for entry in library["entries"]:
+            entry["artifact"] = resolve(entry["artifact"])
             if not prepare_request:
-                library["manifest"] = resolve(library["manifest"])
-            for entry in library["entries"]:
-                entry["artifact"] = resolve(entry["artifact"])
-                if not prepare_request:
-                    entry["verification"] = resolve(entry["verification"])
-            profile["executables"]["skill"] = resolve(executable_paths["skill"])
-        except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
-            if not allow_unavailable_skill or "operator_joint" not in profile:
-                raise
-            profile.pop("skill")
-            print(f"Skill Runtime unavailable: {error}", file=sys.stderr, flush=True)
+                entry["verification"] = resolve(entry["verification"])
+        profile["executables"]["skill"] = resolve(executable_paths["skill"])
     return profile
 
 
@@ -329,7 +329,7 @@ def realtime_credentials(path: str, uid: int) -> Path:
     metadata = directory.stat()
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid or metadata.st_mode & 0o077:
         raise ValueError("Realtime credential directory must be private to the relay UID")
-    if not (directory / "qwen-realtime").is_file():
+    if not (directory / "realtime-api-token").is_file():
         raise ValueError("Realtime service credential is missing")
     return directory
 

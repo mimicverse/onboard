@@ -14,9 +14,36 @@ from simulation.identities import service_directory, share
 from simulation.profiles import write_json
 
 
+DANGEROUS_ENV_VARS = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_DYNAMIC_WEAK",
+        "LD_ORIGIN_PATH",
+        "LD_PROFILE",
+        "LD_SHOW_AUXV",
+        "LD_USE_LOAD_BIAS",
+        "LD_CONFIG_FILE",
+        "PYTHONSTARTUP",
+        "PYTHONINSPECT",
+        "BASH_ENV",
+        "ENV",
+        "GCONV_PATH",
+        "LOCPATH",
+    }
+)
+
+
+def sanitized_env(env=None) -> dict[str, str]:
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if k not in DANGEROUS_ENV_VARS}
+
+
 def check_configuration(command, run, timeout, description, **options):
+    env = sanitized_env(options.pop("env", None))
     try:
-        result = subprocess.run(command, cwd=run, capture_output=True, timeout=timeout, **options)
+        result = subprocess.run(command, cwd=run, env=env, capture_output=True, timeout=timeout, **options)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"{description} qualification exceeded the startup timeout") from error
     if result.returncode != 0:
@@ -24,15 +51,16 @@ def check_configuration(command, run, timeout, description, **options):
     return result.stdout
 
 
-def check_configuration_captured(argv, run, timeout, label, *, env=None):
+def check_configuration_captured(argv, run, timeout, label, *, env=None, **options):
     try:
         result = subprocess.run(
             argv,
             cwd=run,
-            env=env,
+            env=sanitized_env(env),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
+            **options,
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"{label} check exceeded the startup timeout") from error
@@ -155,6 +183,7 @@ def qualify_realtime(
     socket_path,
     console,
     *,
+    identity=None,
     check_config_fn=check_configuration,
 ):
     report = json.loads(
@@ -163,6 +192,7 @@ def qualify_realtime(
             run,
             timeout,
             "Realtime configuration",
+            **(identity or {}),
         )
     )
     protocol = report.get("protocol") if isinstance(report, dict) else None
@@ -209,7 +239,9 @@ def qualify_s2_host(
         raise ValueError("The simulation S2 Host offer differs from the Skill Runtime requirement")
 
 
-def collect_motion_selections(profile, control, skill, actions, run, timeout, env, *, capture_readbacks=None):
+def collect_motion_selections(
+    profile, control, skill, actions, run, timeout, env, *, capture_readbacks=None, control_identity=None
+):
     modes = {mode["name"]: mode for mode in control["control"]["modes"]}
     hardware = control["hardware"]
     motion = hardware["motion"]
@@ -232,6 +264,8 @@ def collect_motion_selections(profile, control, skill, actions, run, timeout, en
     sdk = build["archives"]["onboard-robot-control-sdk"]
     runtime = {"target": "linux-x86_64", "sha256": sha256_bytes(Path(executables["skill"]).read_bytes())}
     control_path = write_json(run / "control.json", control)
+    if control_identity is not None:
+        share(control_path, control_identity["group"], 0o440)
     captured_world = {}
     captured_policy = {}
     if capture_readbacks is not None:
@@ -247,6 +281,7 @@ def collect_motion_selections(profile, control, skill, actions, run, timeout, en
             timeout,
             f"MuJoCo world for {mode}",
             env=env,
+            **(control_identity or {}),
         )
         policy = modes[mode]["tracking"]["policy"]
         runtime_path = control["control"]["device"]["policy_setup"]["runtime"]
@@ -259,6 +294,7 @@ def collect_motion_selections(profile, control, skill, actions, run, timeout, en
             timeout,
             f"Control policy for {mode}",
             env=env,
+            **(control_identity or {}),
         )
         if capture_readbacks is not None:
             (capture_readbacks / f"check-world-{mode}.stdout").write_bytes(world_out)
@@ -343,8 +379,12 @@ def collect_motion_selections(profile, control, skill, actions, run, timeout, en
     return control_path, motions
 
 
-def qualify_motion_evidence(profile, control, skill, actions, run, timeout, env):
-    control_path, motions = collect_motion_selections(profile, control, skill, actions, run, timeout, env)
+def qualify_motion_evidence(
+    profile, control, skill, actions, run, timeout, env, *, control_identity=None, skill_identity=None
+):
+    control_path, motions = collect_motion_selections(
+        profile, control, skill, actions, run, timeout, env, control_identity=control_identity
+    )
     library = skill["library"]
     entries = {entry["id"]: entry for entry in library["entries"]}
     for action, item in zip(actions, motions, strict=True):
@@ -368,6 +408,7 @@ def qualify_motion_evidence(profile, control, skill, actions, run, timeout, env)
             "Motion evidence",
             env=env,
             input=json.dumps(request).encode(),
+            **(skill_identity or {}),
         )
     )
     for action in actions:

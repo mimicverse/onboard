@@ -40,7 +40,7 @@ jobs:
       - name: Fetch the locked SDK archives
         env:
           GH_TOKEN: ${{ github.token }}
-          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.1' }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.5.0' }}
         run: |
           sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
           gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
@@ -55,14 +55,14 @@ jobs:
           if-no-files-found: error
       - name: Build paired Skill Execution read-only fixture host and Wasm
         run: |
-          skill_commit=$(python3 -B -c 'import tomllib; print(tomllib.load(open("build/inputs/skill-execution.toml", "rb"))["source_commit"])')
+          skill_commit=$(python3.12 -B -c 'import tomllib; print(tomllib.load(open("build/inputs/skill-execution.toml", "rb"))["source_commit"])')
           skill_checkout="$RUNNER_TEMP/onboard-skill-execution"
           git init "$skill_checkout"
           git -C "$skill_checkout" fetch --depth 1 https://github.com/mimicverse/onboard-skill-execution.git "$skill_commit"
           git -C "$skill_checkout" checkout --detach FETCH_HEAD
           (
             cd "$skill_checkout"
-            python3 -B ci/prepare.py
+            python3.12 -B ci/prepare.py
             cargo fetch --manifest-path fixtures/read-only-host/Cargo.toml --locked
             cargo build --manifest-path fixtures/read-only-host/Cargo.toml --locked --offline --release \
               --bin read-only-fixture-host --target-dir "$RUNNER_TEMP/skill-host-target"

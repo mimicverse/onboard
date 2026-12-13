@@ -381,6 +381,7 @@ mod tests {
                         valid_until: stamp(25),
                         angular_velocity_rad_per_s: [0.25, 0.0, -0.5],
                         projected_gravity: [0.0, 0.0, -1.0],
+                        orientation_wxyz: None,
                     }),
                 },
                 Observation::BodyFeedback {

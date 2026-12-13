@@ -8,11 +8,12 @@ edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
 repository = "https://github.com/mimicverse/onboard"
+description = "Task API query and original-operation recovery helpers for Onboard applications"
 publish = false
 
 [dependencies]
 anyhow = "1"
-onboard-task-api = "=0.1.1"
+onboard-task-api = "=0.1.3"
 prost = "0.14"
 serde_json = "1"
 

@@ -210,6 +210,16 @@ export async function installScenarioPreloads(session, { scenario, parameters, s
         }
         return fetchConsole.apply(this, arguments);
       };
+      const NativeWebSocket = window.WebSocket;
+      window.WebSocket = class extends NativeWebSocket {
+        constructor(url, protocols) {
+          const parsed = new URL(url, location.href);
+          if (parsed.pathname === "/api/realtime/ws") {
+            window.previewAssistantRequests.push(parsed.pathname);
+          }
+          super(url, protocols);
+        }
+      };
     ` });
   }
 
@@ -282,7 +292,69 @@ export async function installScenarioPreloads(session, { scenario, parameters, s
       const start = AudioBufferSourceNode.prototype.start;
       const stop = AudioBufferSourceNode.prototype.stop;
       const Audio = window.AudioContext;
-      const replay = window.voiceMonitorReplay = { opens: 0, inputs: [], complete: 0, playbacks: 0, stopped: 0, writes: [], images: [] };
+      const NativeWebSocket = window.WebSocket;
+      const samples = Int16Array.from({ length: 48000 }, (_, i) => 400 * Math.sin(i * Math.PI / 12));
+      const pcmBytes = new Uint8Array(samples.buffer);
+      const replay = window.voiceMonitorReplay = {
+        opens: 0,
+        closed: 0,
+        audioChunks: 0,
+        playbacks: 0,
+        stopped: 0,
+        writes: [],
+        images: [],
+        contexts: [],
+        texts: [],
+        toolResults: [],
+        sockets: [],
+        emitServer(payload) {
+          const active = replay.sockets.at(-1);
+          if (!active || active.readyState !== 1) return;
+          active.dispatchEvent(new MessageEvent("message", {
+            data: payload instanceof ArrayBuffer ? payload : JSON.stringify(payload),
+          }));
+        },
+        emitBargeIn() {
+          replay.emitServer({ type: "speech_started" });
+        },
+        emitTurn(number, opts = {}) {
+          replay.emitServer({ type: "input_transcript", text: "Input " + number });
+          replay.emitServer({ type: "assistant_text_done", text: "Output " + number });
+          if (opts.audio !== false) {
+            replay.emitServer(pcmBytes.slice().buffer);
+          }
+          if (opts.skillTool) {
+            replay.emitServer({
+              type: "tool_call",
+              call_id: "call-skill-" + number,
+              name: "select_configured_skill",
+              motion: { kind: "start", skill_id: "bipedal_walk" },
+              turn: "ticket-" + number,
+              context_revision: 0,
+            });
+          }
+          if (opts.hardwareTool) {
+            replay.emitServer({
+              type: "tool_call",
+              call_id: "call-hw-" + number,
+              name: "emergency_stop",
+              motion: { kind: "emergency_stop" },
+              context_revision: 0,
+            });
+            replay.emitServer({
+              type: "tool_result",
+              call_id: "call-hw-" + number,
+              name: "emergency_stop",
+              result: {
+                ok: true,
+                status: "released",
+                message: "Emergency stop confirmed.",
+              },
+            });
+          }
+          replay.emitServer({ type: "turn_done" });
+        },
+      };
       navigator.mediaDevices.getUserMedia = async (options) => {
         if (options.audio && replay.deny) throw new DOMException("Permission denied", "NotAllowedError");
         const stream = await getMedia(options);
@@ -303,38 +375,90 @@ export async function installScenarioPreloads(session, { scenario, parameters, s
         replay.stopped++;
         return stop.apply(this, args);
       };
-      const sentAudio = new Set();
-      const samples = Int16Array.from({ length: 4800 }, (_, i) => 400 * Math.sin(i * Math.PI / 12));
-      const audio = btoa(String.fromCharCode(...new Uint8Array(samples.buffer)));
+      class MockVoiceSocket extends EventTarget {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor(url) {
+          super();
+          this.url = url;
+          this.readyState = 0;
+          this.bufferedAmount = 0;
+          this.binaryType = "arraybuffer";
+          replay.opens++;
+          replay.sockets.push(this);
+          queueMicrotask(() => {
+            if (this.readyState !== 0) return;
+            this.readyState = 1;
+            this.dispatchEvent(new Event("open"));
+          });
+        }
+        send(data) {
+          if (this.readyState !== 1) return;
+          if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+            replay.audioChunks++;
+            return;
+          }
+          const msg = JSON.parse(String(data));
+          if (msg.type === "open") {
+            if (!msg.context || typeof msg.context !== "object") {
+              throw new Error("Expected nested context on open frame");
+            }
+            replay.contexts.push(msg.context);
+            queueMicrotask(() => {
+              if (this.readyState === 1) {
+                this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "ready" }) }));
+              }
+            });
+          } else if (msg.type === "update_context") {
+            if (msg.context && typeof msg.context === "object") {
+              replay.contexts.push(msg.context);
+            }
+          } else if (msg.type === "image") {
+            replay.images.push({ picture: msg.jpeg !== null });
+          } else if (msg.type === "text_turn") {
+            replay.texts.push(msg.text);
+            queueMicrotask(() => {
+              if (this.readyState === 1) {
+                this.dispatchEvent(new MessageEvent("message", {
+                  data: JSON.stringify({ type: "assistant_text_done", text: "Reply to: " + msg.text }),
+                }));
+                this.dispatchEvent(new MessageEvent("message", {
+                  data: JSON.stringify({ type: "turn_done" }),
+                }));
+              }
+            });
+          } else if (msg.type === "tool_result") {
+            replay.toolResults.push({ call_id: msg.call_id, result: msg.result });
+          } else if (msg.type === "close") {
+            replay.closed++;
+          }
+        }
+        close() {
+          if (this.readyState === 3) return;
+          this.readyState = 3;
+          this.dispatchEvent(new CloseEvent("close"));
+        }
+      }
+      window.WebSocket = class {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor(url, protocols) {
+          const parsed = new URL(url, location.href);
+          if (parsed.pathname === "/api/realtime/ws") {
+            return new MockVoiceSocket(url);
+          }
+          return new NativeWebSocket(url, protocols);
+        }
+      };
       const reply = body => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
       const task = { task_id: 101, revision: 1, goal: "Walk", state: "Active", choices: [], executions: [], next_step: 1 };
       window.fetch = async (input, options) => {
         const path = new URL(input, location.href).pathname;
         if (path === "/api/preflight") return reply({ principal: "fixture", generation: 1 });
-        if (path === "/api/realtime/image") {
-          const { turn, jpeg } = JSON.parse(options.body);
-          replay.images.push({ turn, picture: jpeg !== null });
-          return reply({});
-        }
-        if (path === "/api/realtime") {
-          const { operation, turn } = JSON.parse(options.body);
-          if (operation === "open") return reply({ state: "connecting", turn: String(++replay.opens) });
-          if (operation === "update") return reply({});
-          const number = Number(turn);
-          if (operation === "cancel") return reply({ state: "closed" });
-          if (operation === "audio") {
-            replay.inputs.push(number);
-            return reply({ state: "listening" });
-          }
-          if (number > replay.complete) return reply({ state: "listening" });
-          const playback = sentAudio.has(number) ? undefined : audio;
-          sentAudio.add(number);
-          return reply({ state: "complete",
-            motion: number === 2 ? { kind: "start", skill_id: "bipedal_walk" } : undefined,
-            context_revision: number === 2 ? 0 : undefined,
-            input_transcript: "Input " + number, assistant_text: "Output " + number,
-            audio: playback, audio_pending: true, transcript_pending: false });
-        }
         if (path.startsWith("/api/motion/") && options?.method === "POST") replay.writes.push(path);
         if (path === "/api/motion/prepare") return reply({ original: [41, 56], request: [61, 63] });
         if (path === "/api/motion/submit" || path === "/api/original/submission" || path === "/api/tasks/101") return reply(task);
@@ -351,8 +475,16 @@ export async function installScenarioPreloads(session, { scenario, parameters, s
       window.cameraAssistantWrites = [];
       const fetchConsole = window.fetch;
       window.fetch = function (path, options) {
-        if (path === "/api/realtime/image" && options?.method === "POST") cameraAssistantWrites.push(path);
+        if (typeof path === "string" && path.startsWith("/api/realtime") && options?.method === "POST") cameraAssistantWrites.push(path);
         return fetchConsole.apply(this, arguments);
+      };
+      const NativeWebSocket = window.WebSocket;
+      window.WebSocket = class extends NativeWebSocket {
+        constructor(url, protocols) {
+          const parsed = new URL(url, location.href);
+          if (parsed.pathname === "/api/realtime/ws") cameraAssistantWrites.push(parsed.pathname);
+          super(url, protocols);
+        }
       };
       navigator.mediaDevices.getUserMedia = async (constraints) => {
         window.cameraRequests.push(constraints);

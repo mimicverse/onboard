@@ -5,15 +5,97 @@ SPDX-License-Identifier: GPL-3.0-only
 
 import {
   BROWSER_READ_TIMEOUT_MS,
-  call,
-  consoleFetch,
+  consoleInstance,
   element,
+  getMotionCatalogRevision,
   isConsoleChanged,
 } from "./api.js";
 import { services } from "./bus.js";
 import { JPEG_QUALITY, scaledFrameSize } from "./frame.js";
 
-class VoiceContextError extends Error {}
+const WS_MAX_BUFFERED_BYTES = 64 * 1024;
+const CONTEXT_SYNC_MS = 400;
+const SKILL_TOOL_TIMEOUT_MS = 12_000;
+
+export function formatVoiceAction(name, motion) {
+  if (!motion || typeof motion !== "object") return name || "";
+  switch (motion.kind) {
+    case "start":
+      return motion.skill_id || "Start skill";
+    case "set_velocity":
+      return `Walk velocity (${motion.target?.forward_mm_per_s ?? 0}, ${motion.target?.lateral_mm_per_s ?? 0} mm/s, ${motion.target?.yaw_mrad_per_s ?? 0} mrad/s)`;
+    case "stop":
+      return "Stop walk";
+    case "status":
+      return "Skill status";
+    case "cancel":
+      return "Cancel skill";
+    case "emergency_stop":
+      return "Emergency stop";
+    case "motor_jog":
+      return `Jog ${motion.joint ?? "motor"} to ${Number(motion.position_rad ?? 0).toFixed(3)} rad`;
+    case "motor_release":
+      return "Release motor control";
+    case "gimbal_point":
+      return `Gimbal (${motion.yaw_deg ?? 0}°, ${motion.pitch_deg ?? 0}°)`;
+    case "gimbal_home":
+      return "Gimbal home";
+    case "gimbal_calibrate":
+      return "Gimbal calibrate";
+    case "camera_snapshot":
+      return "Camera snapshot";
+    case "read_tactile":
+      return "Read tactile sensors";
+    case "read_system_status":
+      return "Read system status";
+    default:
+      return name || motion.kind || "";
+  }
+}
+
+const STATUS_LABELS = {
+  rejected: "Rejected",
+  pending: "Pending confirmation",
+  dispatched: "Dispatched",
+  adopted: "Adopted",
+  completed: "Completed",
+  released: "Released",
+  unknown: "Unconfirmed",
+  failed: "Failed",
+  unavailable: "Unavailable",
+  busy: "Busy",
+  emergency_stop_latched: "Blocked (E-Stop)",
+  unauthorized: "Unauthorized",
+};
+
+export function formatToolOutcome(raw) {
+  if (!raw) return "";
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return raw.length > 120 ? `${raw.slice(0, 120)}…` : raw;
+    }
+  }
+  if (parsed && typeof parsed === "object") {
+    const statusKey = typeof parsed.status === "string" ? parsed.status : "";
+    const prefix =
+      STATUS_LABELS[statusKey] ||
+      (statusKey ? statusKey : parsed.ok === false ? "Failed" : "Unconfirmed");
+    const msg =
+      (typeof parsed.message === "string" && parsed.message) ||
+      (typeof parsed.summary === "string" && parsed.summary) ||
+      "";
+    if (msg) {
+      return statusKey && parsed.ok === false ? `${prefix}: ${msg}` : msg;
+    }
+    return parsed.ok === false && statusKey && !(statusKey in STATUS_LABELS)
+      ? `Failed (${statusKey})`
+      : prefix;
+  }
+  return "";
+}
 
 export function initVoice() {
   const voice = element("voice-open");
@@ -28,37 +110,139 @@ export function initVoice() {
   const execution = element("voice-execution");
   const share = element("voice-camera-sharing");
   const cameraPanel = element("main-camera");
-  const imageLimit = Number(share.dataset.imageLimit);
+  const textForm = element("voice-text-form");
+  const textInput = element("voice-text-input");
+  const textSend = element("voice-text-send");
+  const imageLimit = Number(share?.dataset?.imageLimit) || 256 * 1024;
+  const contextLimit = Number(voice.dataset.contextLimit) || 16 * 1024;
   const frameCanvas = document.createElement("canvas");
-  const playbackLead = 0.12;
-  const playbackLookahead = 0.24;
+  const textEncoder = new TextEncoder();
+  const playbackLead = 0.06;
 
-  let turn;
-  let enabled = false;
+  // Voice lifecycle: "off" -> "starting" -> "open" -> "ready".
+  let phase = "off";
   let generation = 0;
+  let ws;
   let microphone;
   let capture;
   let capturePort;
-  let capturing = false;
   let player;
+  let monitorMutedByUser = false;
   const playbackSources = new Set();
   let playbackEnd = 0;
-  let captionTurn;
+  let assistantBuffer = "";
   let previousTurn;
-  let timer;
-  let exchange = Promise.resolve();
-  let queued = 0;
+  let captionTicket;
+  let contextTimer;
+  let contextKeyLast;
+  let contextRevision = 0;
+  const contexts = new Map();
+  let cameraShared = false;
   let sharingSource;
-  let imageTurn;
   let pendingImage;
   let lastFrame;
   let lastSample = -Infinity;
 
-  services.voiceSwitchBlocker = () =>
-    enabled ? "Turn off Voice before switching targets." : undefined;
+  const isOpen = () => phase === "open" || phase === "ready";
 
-  function currentCamera() {
-    if (!enabled || !capturing || document.hidden || isConsoleChanged()) return undefined;
+  services.voiceSwitchBlocker = () =>
+    phase !== "off" ? "Turn off Voice before switching targets." : undefined;
+
+  const display = (message) => {
+    if (status && status.textContent !== message) status.textContent = message;
+    if (status) status.hidden = false;
+  };
+
+  const showDetail = (field, text) => {
+    if (!field) return;
+    if (field.textContent !== text) field.textContent = text;
+    if (field.parentElement) field.parentElement.hidden = !text;
+  };
+
+  services.showVoiceExecution = (ticket, task, summary) => {
+    if (ticket && ticket === captionTicket) {
+      showDetail(execution, [task, summary].filter(Boolean).join(" · "));
+    }
+  };
+
+  function sendJson(payload) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stopPlayback() {
+    for (const source of playbackSources) {
+      try {
+        source.disconnect();
+        source.stop();
+      } catch {
+        // Already stopped.
+      }
+    }
+    playbackSources.clear();
+    playbackEnd = 0;
+  }
+
+  function stopMonitor() {
+    const context = player;
+    player = undefined;
+    stopPlayback();
+    monitor?.setAttribute("aria-pressed", "false");
+    if (context) void context.close().catch(() => {});
+  }
+
+  function monitorUnavailable() {
+    stopMonitor();
+    if (monitorStatus) {
+      monitorStatus.textContent =
+        "Audio playback is unavailable. Check your output device or read the Assistant reply.";
+      monitorStatus.hidden = false;
+    }
+  }
+
+  async function ensureMonitorStarted() {
+    if (monitorMutedByUser || player) return;
+    let context;
+    try {
+      if (monitorStatus) monitorStatus.hidden = true;
+      context = new AudioContext();
+      player = context;
+      context.addEventListener("statechange", () => {
+        if (player === context && context.state !== "running") stopPlayback();
+      });
+      monitor?.setAttribute("aria-pressed", "true");
+      await context.resume();
+    } catch {
+      if (player === context) monitorUnavailable();
+    }
+  }
+
+  function playPcmBytes(pcm) {
+    if (!pcm || pcm.length < 2 || player?.state !== "running") return;
+    const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const sampleCount = Math.floor(pcm.length / 2);
+    const audio = player.createBuffer(1, sampleCount, 24000);
+    const samples = audio.getChannelData(0);
+    for (let index = 0; index < sampleCount; index++) {
+      samples[index] = view.getInt16(index * 2, true) / 32768;
+    }
+    const source = player.createBufferSource();
+    source.buffer = audio;
+    source.connect(player.destination);
+    if (playbackEnd <= player.currentTime) playbackEnd = player.currentTime + playbackLead;
+    source.start(playbackEnd);
+    playbackSources.add(source);
+    source.addEventListener("ended", () => playbackSources.delete(source), { once: true });
+    playbackEnd += audio.duration;
+  }
+
+  function visibleCamera() {
+    if (phase === "off" || document.hidden || isConsoleChanged()) return undefined;
     const video = cameraPanel?.querySelector("video:not([hidden])");
     if (
       video?.srcObject?.getVideoTracks().some((track) => track.readyState === "live" && !track.muted) &&
@@ -73,30 +257,28 @@ export function initVoice() {
     return undefined;
   }
 
-  function imageRequest(round, jpeg, signal, keepalive = false) {
-    return consoleFetch("/api/realtime/image", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ turn: round.ticket, sequence: ++round.imageSequence, jpeg }),
-      signal,
-      keepalive,
-    });
+  function currentCamera() {
+    return phase === "ready" ? visibleCamera() : undefined;
   }
 
-  const syncSharing = () => {
-    const source = currentCamera();
-    share.hidden = !source;
-    if (sharingSource === source) return;
-    sharingSource = source;
-    lastFrame = undefined;
-    lastSample = -Infinity;
-    pendingImage?.abort();
-    if (imageTurn) {
-      const previous = imageTurn;
-      imageTurn = undefined;
-      void imageRequest(previous, null, AbortSignal.timeout(1000), true).catch(() => {});
+  function syncSharing() {
+    const cam = visibleCamera();
+    const source = phase === "ready" ? cam : undefined;
+    if (share) share.hidden = !source;
+    const active = Boolean(cam);
+    if (isOpen() && cameraShared && !active) {
+      cameraShared = false;
+      sendJson({ type: "image", jpeg: null });
     }
-  };
+    if (sharingSource !== source) {
+      sharingSource = source;
+      lastFrame = undefined;
+      lastSample = -Infinity;
+      pendingImage?.abort();
+    }
+    refreshContext();
+  }
+
   if (cameraPanel) {
     new MutationObserver(syncSharing).observe(cameraPanel, {
       subtree: true,
@@ -120,8 +302,8 @@ export function initVoice() {
     return { key, jpeg };
   }
 
-  async function sendCamera(round, source, signal) {
-    const current = () => !signal.aborted && turn === round && currentCamera() === source;
+  async function sendCamera(marker, source, signal) {
+    const current = () => !signal.aborted && marker === generation && currentCamera() === source;
     if (!current()) return;
     const frame =
       source instanceof HTMLVideoElement
@@ -141,11 +323,10 @@ export function initVoice() {
     if (!current() || !encoded.startsWith(prefix) || encoded.length - prefix.length > imageLimit) {
       return;
     }
-    imageTurn = round;
-    await imageRequest(round, encoded.slice(prefix.length), signal);
+    sendJson({ type: "image", jpeg: encoded.slice(prefix.length) });
   }
 
-  function scheduleCamera(round) {
+  function scheduleCamera(marker) {
     syncSharing();
     if (!sharingSource || pendingImage || performance.now() - lastSample < 1000) return;
     const source = sharingSource;
@@ -153,8 +334,8 @@ export function initVoice() {
     pendingImage = job;
     lastSample = performance.now();
     setTimeout(() => {
-      const signal = AbortSignal.any([job.signal, AbortSignal.timeout(1000)]);
-      void sendCamera(round, source, signal)
+      const signal = AbortSignal.any([job.signal, AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS)]);
+      void sendCamera(marker, source, signal)
         .catch(() => {})
         .finally(() => {
           if (pendingImage === job) pendingImage = undefined;
@@ -162,175 +343,35 @@ export function initVoice() {
     }, 0);
   }
 
-  const display = (message) => {
-    if (status.textContent !== message) status.textContent = message;
-    status.hidden = false;
-  };
-
-  const rpc = async (operation, fields = {}, unload = false, session) => {
-    const request = { operation, ...fields };
-    let body = JSON.stringify(request);
-    if (operation === "open" || operation === "update") {
-      const limit = Number(voice.dataset.contextLimit);
-      const encoder = new TextEncoder();
-      for (const field of ["previous", "body"]) {
-        if (encoder.encode(body).length <= limit) break;
-        delete request[field];
-        body = JSON.stringify(request);
-      }
-      if (encoder.encode(body).length > limit) {
-        throw new VoiceContextError(
-          "The active run context exceeds the Voice limit. Use the Skill panel for this run.",
-        );
-      }
-    }
-    const result = await call("/api/realtime", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(session ? { "X-Motion-Session": session } : {}),
-      },
-      body,
-      keepalive: unload,
-      signal: AbortSignal.timeout(4000),
-    });
-    if (result.status === 413 && (operation === "open" || operation === "update")) {
-      throw new VoiceContextError(result.value.detail);
-    }
-    if (result.status !== 200) throw Error(result.value.detail);
-    return result.value;
-  };
-
-  const send = (operation, fields, allowed = () => true, session) => {
-    const next = exchange.then(() => (allowed() ? rpc(operation, fields, false, session) : undefined));
-    exchange = next.catch(() => {});
-    return next;
-  };
-
-  const setCapture = (active) => {
-    if (capturing === active) return;
-    capturing = active;
-    capturePort?.postMessage(active);
-    syncSharing();
-  };
-
-  function stopPlayback() {
-    for (const source of playbackSources) {
-      source.disconnect();
-      source.stop();
-    }
-    playbackSources.clear();
-    playbackEnd = 0;
-  }
-
-  function stopMonitor() {
-    const context = player;
-    const waiting = context && playbackEnd > context.currentTime;
-    player = undefined;
-    stopPlayback();
-    monitor.setAttribute("aria-pressed", "false");
-    if (context) void context.close().catch(() => {});
-    if (waiting && timer !== undefined && turn) schedulePoll(turn, generation, 0);
-  }
-
-  function monitorUnavailable() {
-    stopMonitor();
-    monitorStatus.textContent =
-      "Audio playback is unavailable. Check your output device or read the Assistant reply.";
-    monitorStatus.hidden = false;
-  }
-
-  const stopLocal = () => {
-    clearTimeout(timer);
-    timer = undefined;
-    setCapture(false);
-    capturePort = undefined;
-    microphone?.getTracks().forEach((track) => track.stop());
-    microphone = undefined;
-    if (capture) void capture.close().catch(() => {});
-    capture = undefined;
-    stopPlayback();
-    previousTurn = undefined;
-  };
-
-  const off = (message) => {
-    const old = turn;
-    ++generation;
-    enabled = false;
-    turn = undefined;
-    stopLocal();
-    voice.setAttribute("aria-pressed", "false");
-    display(message);
-    if (old) void send("cancel", { turn: old.ticket }).catch(() => {});
-  };
-
-  const play = (encoded) => {
-    if (!encoded || player?.state !== "running") return;
-    const pcm = Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0));
-    if (pcm.length < 2) return;
-    const view = new DataView(pcm.buffer);
-    const audio = player.createBuffer(1, Math.floor(pcm.length / 2), 24000);
-    const samples = audio.getChannelData(0);
-    for (let index = 0; index < samples.length; index++) {
-      samples[index] = view.getInt16(index * 2, true) / 32768;
-    }
-    const source = player.createBufferSource();
-    source.buffer = audio;
-    source.connect(player.destination);
-    if (playbackEnd <= player.currentTime) playbackEnd = player.currentTime + playbackLead;
-    source.start(playbackEnd);
-    playbackSources.add(source);
-    source.addEventListener("ended", () => playbackSources.delete(source), { once: true });
-    playbackEnd += audio.duration;
-  };
-
-  const showDetail = (field, text) => {
-    if (field.textContent !== text) field.textContent = text;
-    field.parentElement.hidden = !text;
-  };
-
-  services.showVoiceExecution = (ticket, task, summary) => {
-    if (ticket === captionTurn) showDetail(execution, [task, summary].filter(Boolean).join(" · "));
-  };
-
-  const showText = (round, value) => {
-    if (value.state !== "finishing" && value.state !== "complete") return;
-    if (captionTurn !== round.ticket) {
-      captionTurn = round.ticket;
-      showDetail(action, "");
-      showDetail(execution, "");
-    }
-    const input = value.input_transcript ?? "";
-    const reply = value.assistant_text ?? "";
-    if (you.textContent !== input) you.textContent = input;
-    if (assistant.textContent !== reply) assistant.textContent = reply;
-    if (value.motion) {
-      showDetail(
-        action,
-        value.motion.kind === "start" ? value.motion.skill_id : JSON.stringify(value.motion),
-      );
-    }
-  };
-  const previousCaptions = () => you.textContent || assistant.textContent;
-
-  function contextRequest(context) {
+  function buildContextEnvelope(type, context, extra = {}) {
     const voiceBody = services.voiceBody;
     const body =
       voiceBody && performance.now() - voiceBody.observedAt <= BROWSER_READ_TIMEOUT_MS
         ? voiceBody.value
         : undefined;
-    return {
+    const nested = {
       start_available: context?.startAvailable === true,
-      run: context?.run,
-      run_original: context?.original,
-      body,
-      previous: previousTurn,
+      camera_sharing: Boolean(visibleCamera()),
+      catalog_sha256: getMotionCatalogRevision() ?? null,
+      motion_session: context?.lease?.token ?? null,
+      run: context?.run ?? null,
+      run_original: context?.original ?? null,
+      body: body ?? null,
+      previous: previousTurn ?? null,
     };
+    const payload = { type, ...extra, context: nested };
+    for (const field of ["previous", "body"]) {
+      if (textEncoder.encode(JSON.stringify(payload)).length <= contextLimit) break;
+      nested[field] = null;
+    }
+    return payload;
   }
 
-  function contextKey(context) {
+  function contextKey(context, camOn) {
     return JSON.stringify([
       context?.startAvailable,
+      camOn,
+      getMotionCatalogRevision(),
       context?.lease?.token,
       context?.scope?.grant,
       context?.scope?.generation,
@@ -339,159 +380,249 @@ export function initVoice() {
     ]);
   }
 
-  function refreshContext(round, current) {
-    if (round.contextFrozen) return;
+  function refreshContext() {
+    if (!isOpen() || !ws || ws.readyState !== WebSocket.OPEN) return;
     const context = services.voiceMotionContext();
-    const key = contextKey(context);
-    if (key === round.contextKey) return;
-    const revision = round.contextRevision + 1;
-    const update = { turn: round.ticket, revision, ...contextRequest(context) };
-    round.contextKey = key;
-    round.contextRevision = revision;
-    round.contexts.set(revision, context);
-    if (round.contexts.size > 16) round.contexts.delete(round.contexts.keys().next().value);
-    void send("update", update, current, context?.lease?.token).catch((error) => {
-      if (!current() || round.contextRevision !== revision) return;
-      if (error instanceof VoiceContextError) off(error.message);
-      else round.contextKey = undefined;
-    });
+    const camOn = Boolean(visibleCamera());
+    const key = contextKey(context, camOn);
+    if (key === contextKeyLast) return;
+    const revision = ++contextRevision;
+    contextKeyLast = key;
+    cameraShared = camOn;
+    contexts.set(revision, context);
+    if (contexts.size > 16) contexts.delete(contexts.keys().next().value);
+    sendJson(buildContextEnvelope("update_context", context, { revision }));
   }
 
-  async function nextTurn(marker) {
-    if (!enabled || marker !== generation) return;
+  function setTextEnabled(on) {
+    if (textInput) textInput.disabled = !on;
+    if (textSend) textSend.disabled = !on;
+  }
+
+  function stopLocal() {
+    clearInterval(contextTimer);
+    contextTimer = undefined;
+    capturePort?.postMessage(false);
+    capturePort = undefined;
+    microphone?.getTracks().forEach((track) => track.stop());
+    microphone = undefined;
+    if (capture) void capture.close().catch(() => {});
+    capture = undefined;
     stopPlayback();
-    display(
-      previousCaptions()
-        ? "Opening the next turn. Showing the previous captions."
-        : "Connecting voice…",
-    );
-    const context = services.voiceMotionContext();
-    const opened = await send(
-      "open",
-      contextRequest(context),
-      () => enabled && marker === generation,
-      context?.lease?.token,
-    );
-    if (!opened) return;
-    if (marker !== generation) {
-      void send("cancel", { turn: opened.turn }).catch(() => {});
+    setTextEnabled(false);
+    pendingImage?.abort();
+    pendingImage = undefined;
+    cameraShared = false;
+    sharingSource = undefined;
+    if (share) share.hidden = true;
+  }
+
+  function closeSocket() {
+    const active = ws;
+    ws = undefined;
+    cameraShared = false;
+    assistantBuffer = "";
+    if (active) {
+      try {
+        if (active.readyState === WebSocket.OPEN) {
+          active.send(JSON.stringify({ type: "close" }));
+        }
+        active.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+
+  function off(message) {
+    ++generation;
+    phase = "off";
+    closeSocket();
+    stopLocal();
+    voice.setAttribute("aria-pressed", "false");
+    if (message) display(message);
+  }
+
+  async function dispatchSkillTool(msg, marker) {
+    const finishTool = (resultObj) => {
+      showDetail(execution, formatToolOutcome(resultObj));
+      if (marker === generation) {
+        sendJson({ type: "tool_result", call_id: msg.call_id, result: resultObj });
+      }
+    };
+    const current = () =>
+      marker === generation && phase !== "off" && !document.hidden && !isConsoleChanged();
+    const ctx = contexts.get(msg.context_revision) ?? services.voiceMotionContext();
+    captionTicket = msg.turn;
+    showDetail(execution, "Running…");
+    let runPromise;
+    try {
+      runPromise = services.runVoiceMotion?.(msg.turn, msg.motion, ctx, current);
+    } catch (error) {
+      finishTool({
+        ok: false,
+        status: "failed",
+        message: error?.message || "Skill execution failed.",
+        active_run: null,
+      });
       return;
     }
-    turn = {
-      ticket: opened.turn,
-      state: "connecting",
-      imageSequence: 0,
-      contextKey: contextKey(context),
-      contextRevision: 0,
-      contexts: new Map([[0, context]]),
-    };
-    void poll(turn, marker);
-  }
-
-  function schedulePoll(round, marker, delay) {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = undefined;
-      void poll(round, marker);
-    }, delay);
-  }
-
-  async function poll(round, marker) {
-    const current = () => turn === round && marker === generation;
-    if (!current()) return;
-    const ticket = { turn: round.ticket };
+    if (!runPromise) {
+      finishTool({
+        ok: false,
+        status: "rejected",
+        message: "The voice skill command could not start in the current state.",
+        active_run: null,
+      });
+      return;
+    }
+    let timedOut = false;
+    let outcome;
     try {
-      const previous = round.state;
-      const value = await send("status", ticket, current);
-      if (!value || !current()) return;
-      if (["closed", "unavailable"].includes(value.state)) {
-        setCapture(false);
-        if (
-          enabled &&
-          value.state === "closed" &&
-          (previous === "listening" || previous === "complete")
-        ) {
-          turn = undefined;
-          await nextTurn(marker);
-        } else {
-          off("The Realtime voice turn closed.");
+      outcome = await Promise.race([
+        Promise.resolve(runPromise),
+        new Promise((resolve) =>
+          setTimeout(() => {
+            timedOut = true;
+            resolve(undefined);
+          }, SKILL_TOOL_TIMEOUT_MS),
+        ),
+      ]);
+    } catch (error) {
+      finishTool({
+        ok: false,
+        status: "failed",
+        message: error?.message || "Skill dispatch encountered an error.",
+        active_run: null,
+      });
+      return;
+    }
+    if (marker !== generation) return;
+    const activeRun = services.voiceMotionContext()?.run ?? null;
+    if (timedOut) {
+      finishTool({
+        ok: false,
+        status: "pending",
+        message: "Skill command is still pending confirmation.",
+        active_run: activeRun,
+      });
+    } else if (
+      outcome &&
+      typeof outcome === "object" &&
+      typeof outcome.ok === "boolean" &&
+      typeof outcome.status === "string" &&
+      outcome.status in STATUS_LABELS
+    ) {
+      finishTool({
+        ok: outcome.ok,
+        status: outcome.status,
+        message: typeof outcome.message === "string" ? outcome.message : "",
+        active_run: activeRun,
+      });
+    } else {
+      // Never infer success from a resolved Promise or DOM text.
+      finishTool({
+        ok: false,
+        status: "unknown",
+        message: "Skill command did not return a confirmed business outcome.",
+        active_run: activeRun,
+      });
+    }
+  }
+
+  function openStream(marker) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${location.host}/api/realtime/ws?instance=${encodeURIComponent(consoleInstance)}`;
+    const socket = new WebSocket(url);
+    socket.binaryType = "arraybuffer";
+    ws = socket;
+    cameraShared = false;
+    assistantBuffer = "";
+    display("Connecting voice…");
+
+    socket.addEventListener("open", () => {
+      if (marker !== generation || ws !== socket) return;
+      const context = services.voiceMotionContext();
+      const envelope = buildContextEnvelope("open", context);
+      phase = "open";
+      cameraShared = envelope.context.camera_sharing;
+      contextRevision = 0;
+      contextKeyLast = contextKey(context, cameraShared);
+      contexts.clear();
+      contexts.set(0, context);
+      sendJson(envelope);
+    });
+
+    socket.addEventListener("message", (event) => {
+      if (marker !== generation || ws !== socket) return;
+      if (event.data instanceof ArrayBuffer) {
+        try {
+          playPcmBytes(new Uint8Array(event.data));
+        } catch {
+          monitorUnavailable();
         }
         return;
       }
+      let msg;
       try {
-        play(value.audio);
+        msg = JSON.parse(event.data);
       } catch {
-        monitorUnavailable();
+        return;
       }
-      showText(round, value);
-      round.state = value.state;
-      round.contextFrozen = value.context_frozen === true;
-      setCapture(enabled && value.state === "listening");
-      if (value.state === "listening") refreshContext(round, current);
-      const listeningToReply = player?.state === "running";
-      const playbackRemaining = listeningToReply ? (playbackEnd - player.currentTime) * 1000 : 0;
-      if (value.state === "listening" && previous !== "listening") {
-        display(
-          previousCaptions()
-            ? "Listening for the next turn. Showing the previous captions."
-            : "Listening.",
-        );
-      } else if (value.state === "finishing") {
-        display(value.assistant_text ? "Assistant is replying." : "Waiting for a reply…");
-      } else if (value.state === "complete") {
-        if (value.motion && round.run === undefined) {
-          const context = round.contexts.get(value.context_revision);
-          round.run =
-            services.runVoiceMotion(
-              round.ticket,
-              value.motion,
-              context,
-              () => current() && enabled && !document.hidden,
-              () => send("cancel", ticket),
-            ) ?? null;
-          if (round.run === null) showDetail(execution, "The voice command could not start.");
+      if (msg.type === "ready") {
+        phase = "ready";
+        capturePort?.postMessage(true);
+        setTextEnabled(true);
+        syncSharing();
+        clearInterval(contextTimer);
+        contextTimer = setInterval(refreshContext, CONTEXT_SYNC_MS);
+        display("Listening.");
+      } else if (msg.type === "speech_started") {
+        stopPlayback();
+        display("Listening…");
+      } else if (msg.type === "speech_stopped") {
+        display("Waiting for a reply…");
+      } else if (msg.type === "input_transcript") {
+        if (you && you.textContent !== msg.text) you.textContent = msg.text;
+      } else if (msg.type === "assistant_text_delta") {
+        assistantBuffer += msg.delta;
+        if (assistant) assistant.textContent = assistantBuffer;
+        display("Assistant is replying.");
+      } else if (msg.type === "assistant_text_done") {
+        assistantBuffer = "";
+        if (assistant) assistant.textContent = msg.text;
+        previousTurn = { input: you?.textContent ?? "", reply: msg.text ?? "" };
+      } else if (msg.type === "tool_call") {
+        showDetail(action, formatVoiceAction(msg.name, msg.motion));
+        if (msg.turn) {
+          void dispatchSkillTool(msg, marker);
+        } else {
+          showDetail(execution, "Executing…");
         }
-        const playing = listeningToReply && (value.audio_pending || playbackRemaining > 0);
-        display(
-          round.run === null
-            ? "Voice command could not start. Check Skills."
-            : playing
-              ? "Playing reply."
-              : value.transcript_pending
-                ? "Waiting for your transcription."
-                : round.run
-                  ? "See Skills for the run result."
-                  : "Voice turn complete.",
-        );
-        if ((!listeningToReply || !value.audio_pending) && !value.transcript_pending) {
-          if (playbackRemaining > 0) {
-            schedulePoll(round, marker, playbackRemaining);
-          } else {
-            await Promise.resolve(round.run).catch(() => {});
-            if (!current()) return;
-            previousTurn = { input: you.textContent, reply: assistant.textContent };
-            turn = undefined;
-            await send("cancel", ticket);
-            await nextTurn(marker);
-          }
-          return;
-        }
+      } else if (msg.type === "tool_result") {
+        showDetail(execution, formatToolOutcome(msg.result));
+      } else if (msg.type === "turn_done") {
+        display("Listening.");
+      } else if (msg.type === "error") {
+        display(msg.message || "Voice stream error.");
       }
-      const interval = value.state === "listening" ? 180 : 60;
-      schedulePoll(round, marker, Math.max(interval, playbackRemaining - playbackLookahead * 1000));
-    } catch (error) {
-      if (marker === generation) {
-        off(
-          error instanceof VoiceContextError
-            ? error.message
-            : "The voice service could not be reached.",
-        );
+    });
+
+    socket.addEventListener("error", () => {
+      if (marker === generation && ws === socket) {
+        off("Could not connect to Voice. Check the relay and provider configuration.");
       }
-    }
+    });
+
+    socket.addEventListener("close", () => {
+      if (marker === generation && ws === socket) {
+        off("Voice disconnected.");
+      }
+    });
   }
 
-  const enable = async () => {
-    if (enabled) return;
+  async function enable() {
+    if (phase !== "off") return;
     if (!window.isSecureContext) {
       display("Open the Web Console on localhost or over HTTPS to use the microphone.");
       return;
@@ -500,8 +631,7 @@ export function initVoice() {
       display("Microphone access is unavailable in this browser. Try using another browser.");
       return;
     }
-    clearTimeout(timer);
-    enabled = true;
+    phase = "starting";
     const marker = ++generation;
     voice.setAttribute("aria-pressed", "true");
     display("Allow microphone access in your browser…");
@@ -533,30 +663,14 @@ export function initVoice() {
         numberOfOutputs: 0,
       });
       capturePort = worklet.port;
-      queued = 0;
       capturePort.onmessage = ({ data }) => {
-        if (marker !== generation || !capturing || turn?.state !== "listening") return;
-        if (queued >= 8) {
-          off("The microphone stream was interrupted.");
+        if (marker !== generation || phase !== "ready" || !ws || ws.readyState !== WebSocket.OPEN) {
           return;
         }
-        const round = turn;
-        const current = () => marker === generation && capturing && turn === round;
-        refreshContext(round, current);
-        const pcm = btoa(String.fromCharCode(...new Uint8Array(data)));
-        queued++;
-        void send("audio", { turn: round.ticket, pcm }, current)
-          .then((value) => {
-            if (!value || !current()) return;
-            if (value.state === "listening") scheduleCamera(round);
-            else setCapture(false);
-          })
-          .catch(() => {
-            if (current()) off("The microphone stream was interrupted.");
-          })
-          .finally(() => {
-            if (marker === generation) queued--;
-          });
+        if (ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) return;
+        refreshContext();
+        ws.send(data);
+        scheduleCamera(marker);
       };
       capture.createMediaStreamSource(stream).connect(worklet);
       await capture.resume();
@@ -571,46 +685,44 @@ export function initVoice() {
       return;
     }
     if (marker !== generation) return;
-    try {
-      await nextTurn(marker);
-    } catch (error) {
-      if (marker === generation) {
-        off(
-          error instanceof VoiceContextError
-            ? error.message
-            : "Could not connect to Voice. Check the relay and provider configuration.",
-        );
-      }
-    }
-  };
+    await ensureMonitorStarted();
+    if (marker !== generation) return;
+    openStream(marker);
+  }
 
   voice.addEventListener("click", () => {
-    if (enabled) off("Voice off.");
+    if (phase !== "off") off("Voice off.");
     else void enable();
   });
 
-  monitor.addEventListener("click", async () => {
-    monitorStatus.hidden = true;
+  monitor?.addEventListener("click", async () => {
+    if (monitorStatus) monitorStatus.hidden = true;
     if (player) {
+      monitorMutedByUser = true;
       stopMonitor();
       return;
     }
-    let context;
-    try {
-      context = new AudioContext();
-      player = context;
-      monitor.setAttribute("aria-pressed", "true");
-      await context.resume();
-    } catch {
-      if (player === context) monitorUnavailable();
-    }
+    monitorMutedByUser = false;
+    await ensureMonitorStarted();
+  });
+
+  textForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = textInput?.value.trim();
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN || phase !== "ready") return;
+    stopPlayback();
+    assistantBuffer = "";
+    if (you) you.textContent = text;
+    sendJson({ type: "text_turn", text });
+    textInput.value = "";
+    display("Waiting for a reply…");
   });
 
   addEventListener("pagehide", () => {
     ++generation;
-    enabled = false;
+    phase = "off";
+    closeSocket();
     stopLocal();
     stopMonitor();
-    if (turn) void rpc("cancel", { turn: turn.ticket }, true).catch(() => {});
   });
 }

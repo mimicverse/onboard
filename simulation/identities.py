@@ -46,12 +46,7 @@ def select_socket_root(run: Path, resources) -> Path:
 
 
 def _find_taskset() -> str | None:
-    search_parts: list[str] = []
-    for chunk in (os.environ.get("PATH", ""), os.defpath, "/usr/local/bin"):
-        for entry in chunk.split(os.pathsep):
-            if entry and entry not in search_parts:
-                search_parts.append(entry)
-    return shutil.which("taskset", path=os.pathsep.join(search_parts))
+    return shutil.which("taskset", path=os.defpath)
 
 
 def _parse_cpu_list(text: str) -> set[int]:
@@ -152,6 +147,7 @@ def _probe_default_affinity(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env={"PATH": os.defpath},
             check=False,
             timeout=5,
         )
