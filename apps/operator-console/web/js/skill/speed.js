@@ -85,12 +85,12 @@ export function createSpeedController(store, callbacks) {
     };
   }
 
-  const canAdjustSpeed = () =>
+  const canAdjustSpeed = (allowHidden = false) =>
     !store.busy &&
     !store.withdrawing &&
     !store.preparing &&
     !store.completing &&
-    !document.hidden &&
+    (allowHidden || !document.hidden) &&
     (sendingSpeed || !store.original?.manualStart?.pending);
 
   const clampSpeed = (field, value) => {
@@ -136,6 +136,15 @@ export function createSpeedController(store, callbacks) {
       `Lateral ${formatMeasurement(lateral_m_per_s, " m/s")}`,
       `Turn ${formatMeasurement(yaw_rad_per_s, " rad/s")}`,
     ].join(" · ");
+    if (
+      queuedZero &&
+      queuedZero.scope === scope &&
+      !sendingSpeed &&
+      !store.switching &&
+      canAdjustSpeed(true)
+    ) {
+      void sendSpeed();
+    }
     if (enabled && focusSpeedFor?.skill === store.original.skill && focusSpeedFor.lease === scope.lease) {
       focusSpeedFor = undefined;
       if (document.hasFocus() && [start, document.body].includes(document.activeElement)) {
@@ -148,7 +157,12 @@ export function createSpeedController(store, callbacks) {
     const stage = saved.manualStart;
     callbacks.retain({ ...saved, manualStart: { ...stage, pending: false, execution, state } });
     if (!stage.zero || !executionEnded(state)) return;
-    if (state !== "Finished") queuedSpeed = undefined;
+    if (state === "Finished") {
+      store.zeroConfirmationRequired = false;
+    } else {
+      store.zeroConfirmationRequired = true;
+      queuedSpeed = undefined;
+    }
     speedStatus.textContent =
       state === "Finished"
         ? ""
@@ -165,8 +179,8 @@ export function createSpeedController(store, callbacks) {
       saved.action === "submit" &&
       owned &&
       store.lease === owned &&
-      (stage.zero || queuedZero || queuedSpeed) &&
-      canAdjustSpeed();
+      (stage.zero || Boolean(stage.voiceTurn) || queuedZero || queuedSpeed) &&
+      canAdjustSpeed(Boolean(stage.zero || queuedZero));
     if (stage.zero && waiting()) speedStatus.textContent = "Waiting for zero speed to be adopted…";
     const until = performance.now() + BROWSER_READ_TIMEOUT_MS;
     while (waiting() && performance.now() < until) {
@@ -192,6 +206,14 @@ export function createSpeedController(store, callbacks) {
     return false;
   }
 
+  const settleIntent = (intent, outcome) => {
+    if (intent?.resolve) {
+      const fn = intent.resolve;
+      intent.resolve = undefined;
+      fn(outcome);
+    }
+  };
+
   async function sendSpeed() {
     if (sendingSpeed || pendingStart(store.original) || !(queuedZero || queuedSpeed)) return;
     sendingSpeed = true;
@@ -201,7 +223,19 @@ export function createSpeedController(store, callbacks) {
       while (queuedZero || queuedSpeed) {
         await store.taskRefreshRequest?.catch(() => {});
         if (!(queuedZero || queuedSpeed) || pendingStart(store.original)) break;
-        if (!(await waitForManualStart()) || !(queuedZero || queuedSpeed)) break;
+        if (!(await waitForManualStart()) || !(queuedZero || queuedSpeed)) {
+          settleIntent(queuedSpeed, {
+            ok: false,
+            status: "unknown",
+            message: "Previous speed stage is unconfirmed.",
+          });
+          settleIntent(queuedZero, {
+            ok: false,
+            status: "unknown",
+            message: "Previous speed stage is unconfirmed.",
+          });
+          break;
+        }
         const intent = queuedZero ?? queuedSpeed;
         const { scope, target, zero } = intent;
         if (zero) queuedZero = undefined;
@@ -210,9 +244,20 @@ export function createSpeedController(store, callbacks) {
         const current = () =>
           store.original === saved &&
           scope === activeSpeedScope() &&
-          canAdjustSpeed() &&
-          document.hasFocus();
-        if (!current()) continue;
+          canAdjustSpeed(Boolean(zero)) &&
+          (zero || document.hasFocus());
+        if (!current()) {
+          if (zero && !store.withdrawing && !store.completing && scope === activeSpeedScope()) {
+            queuedZero = intent;
+            break;
+          }
+          settleIntent(intent, {
+            ok: false,
+            status: "rejected",
+            message: "Speed update cannot be applied in the current state.",
+          });
+          continue;
+        }
         preparingSpeed = intent;
         const values = Object.fromEntries(
           speedAxes.map(({ field, targetField }) => [
@@ -236,7 +281,24 @@ export function createSpeedController(store, callbacks) {
           .catch(() => undefined);
         const retained = preparingSpeed === intent;
         preparingSpeed = undefined;
-        if (!retained || !current() || (!zero && queuedZero)) continue;
+        if (!retained || !current() || (!zero && queuedZero)) {
+          if (
+            zero &&
+            retained &&
+            !store.withdrawing &&
+            !store.completing &&
+            scope === activeSpeedScope()
+          ) {
+            queuedZero = intent;
+            break;
+          }
+          settleIntent(intent, {
+            ok: false,
+            status: "rejected",
+            message: "Speed update was superseded before dispatch.",
+          });
+          continue;
+        }
         if (
           result?.status !== 200 ||
           !Array.isArray(result.value?.original) ||
@@ -245,7 +307,21 @@ export function createSpeedController(store, callbacks) {
           const detail = result?.value?.detail || "Speed update could not be prepared.";
           speedStatus.textContent = detail;
           if (zero && intent.voiceTurn) callbacks.display(VOICE_STOP_NOT_SENT, detail);
-          if (zero) queuedSpeed = undefined;
+          if (zero) {
+            settleIntent(queuedSpeed, {
+              ok: false,
+              status: "rejected",
+              message: "Superseded by Stop command.",
+            });
+            queuedSpeed = undefined;
+            // Latch unconfirmed zero so heartbeat pauses and board upright-hold takes over.
+            store.zeroConfirmationRequired = true;
+          }
+          settleIntent(intent, {
+            ok: false,
+            status: result?.status >= 400 && result.status < 500 ? "rejected" : "unknown",
+            message: detail,
+          });
           continue;
         }
         const previousTarget = scope.target;
@@ -260,13 +336,83 @@ export function createSpeedController(store, callbacks) {
           voiceTurn: intent.voiceTurn,
           pending: true,
         };
+        if (zero) store.zeroConfirmationRequired = true;
         callbacks.retain({ ...saved, manualStart: stage });
-        if ((await callbacks.sendStage(undefined, true)) === "NotDispatched") {
-          scope.target = previousTarget;
+        const dispatchOutcome = await callbacks.sendStage(undefined, true);
+        if (dispatchOutcome !== "Admitted") {
+          if (dispatchOutcome === "NotDispatched") {
+            scope.target = previousTarget;
+          }
+          settleIntent(intent, {
+            ok: false,
+            status: dispatchOutcome === "NotDispatched" ? "rejected" : "unknown",
+            message:
+              dispatchOutcome === "NotDispatched"
+                ? speedStatus.textContent || "Speed update was not dispatched."
+                : "Speed update is unconfirmed.",
+          });
+          if (pendingStart(store.original)) break;
+          continue;
         }
-        if (pendingStart(store.original)) break;
-        const sameZero = zero && store.original?.manualStart?.original === stage.original;
-        if (sameZero && !(await waitForManualStart())) break;
+        if (pendingStart(store.original)) {
+          settleIntent(intent, {
+            ok: false,
+            status: "unknown",
+            message: zero
+              ? "Zero speed is unconfirmed. Check the original request in Run details."
+              : "Speed update is unconfirmed.",
+          });
+          break;
+        }
+        const requiresAdoptionProof = Boolean(zero || intent.voiceTurn);
+        const sameStage = store.original?.manualStart?.original === stage.original;
+        if (requiresAdoptionProof) {
+          if (!sameStage) {
+            settleIntent(intent, {
+              ok: false,
+              status: "unknown",
+              message: "Speed stage changed before adoption could be confirmed.",
+            });
+            break;
+          }
+          const observed = await waitForManualStart();
+          const finalStage = store.original?.manualStart;
+          const sameFinal = finalStage?.original === stage.original;
+          if (observed && sameFinal && finalStage.state === "Finished") {
+            settleIntent(intent, {
+              ok: true,
+              status: "adopted",
+              message: zero
+                ? "Walk stopped (zero velocity adopted)."
+                : "Walk velocity adopted.",
+            });
+          } else if (observed && sameFinal && executionEnded(finalStage.state)) {
+            scope.target = previousTarget;
+            settleIntent(intent, {
+              ok: false,
+              status: "failed",
+              message: zero
+                ? "The zero-speed update was not adopted."
+                : `Walk velocity update was not adopted (${finalStage.state}).`,
+            });
+            if (zero) break;
+          } else {
+            settleIntent(intent, {
+              ok: false,
+              status: "unknown",
+              message: zero
+                ? "Zero speed is unconfirmed. Check the original request in Run details."
+                : "Walk velocity adoption is unconfirmed.",
+            });
+            break;
+          }
+        } else {
+          settleIntent(intent, {
+            ok: true,
+            status: "dispatched",
+            message: "Walk velocity update admitted.",
+          });
+        }
       }
     } finally {
       sendingSpeed = false;
@@ -279,15 +425,44 @@ export function createSpeedController(store, callbacks) {
       store.message = "";
       callbacks.showRunDetail("");
     }
+    let resolveOutcome;
+    const outcomePromise = new Promise((resolve) => {
+      resolveOutcome = resolve;
+    });
+    const intent = { scope, target, zero: Boolean(zero), voiceTurn, resolve: resolveOutcome };
     if (zero) {
-      queuedZero = { scope, target, zero: true, voiceTurn };
+      settleIntent(queuedZero, {
+        ok: false,
+        status: "rejected",
+        message: "Superseded by newer Stop command.",
+      });
+      settleIntent(queuedSpeed, {
+        ok: false,
+        status: "rejected",
+        message: "Superseded by Stop command.",
+      });
+      queuedZero = intent;
       queuedSpeed = undefined;
     } else {
-      queuedSpeed = { scope, target, voiceTurn };
+      settleIntent(queuedSpeed, {
+        ok: false,
+        status: "rejected",
+        message: "Superseded by newer velocity command.",
+      });
+      queuedSpeed = intent;
     }
     speedStatus.textContent = "";
     render();
-    return sendSpeed();
+    void sendSpeed().then(() => {
+      if (intent.resolve && queuedZero !== intent && queuedSpeed !== intent && preparingSpeed !== intent) {
+        settleIntent(intent, {
+          ok: false,
+          status: "unknown",
+          message: "Speed update did not complete.",
+        });
+      }
+    });
+    return outcomePromise;
   }
 
   function adjustSpeed(field, value, relative = false) {
@@ -308,10 +483,60 @@ export function createSpeedController(store, callbacks) {
     void enqueueSpeed(scope, target, !field);
   }
 
+  function holdZeroSpeed() {
+    const scope = activeSpeedScope();
+    if (!scope || scope !== speedScope || store.withdrawing || store.completing) {
+      return;
+    }
+    const adopted = store.support?.last_adoption?.commanded_velocity;
+    const current = displayedSpeed(scope);
+    const moving = speedAxes.some(
+      ({ field }) => (adopted?.[field] ?? 0) !== 0 || (current?.[field] ?? 0) !== 0,
+    );
+    if (!moving) return;
+    const target = Object.fromEntries(speedAxes.map(({ field }) => [field, 0]));
+    if (!store.switching && canAdjustSpeed(true)) {
+      void enqueueSpeed(scope, target, true);
+    } else {
+      settleIntent(queuedZero, {
+        ok: false,
+        status: "rejected",
+        message: "Superseded by automatic zero hold.",
+      });
+      settleIntent(queuedSpeed, {
+        ok: false,
+        status: "rejected",
+        message: "Superseded by automatic zero hold.",
+      });
+      queuedZero = { scope, target, zero: true };
+      queuedSpeed = undefined;
+      render();
+    }
+  }
+
   function discardSpeedInput(discardZero = false) {
+    settleIntent(queuedSpeed, {
+      ok: false,
+      status: "rejected",
+      message: "Speed input discarded.",
+    });
     queuedSpeed = undefined;
-    if (discardZero) queuedZero = undefined;
-    if (discardZero || !preparingSpeed?.zero) preparingSpeed = undefined;
+    if (discardZero) {
+      settleIntent(queuedZero, {
+        ok: false,
+        status: "rejected",
+        message: "Stop input discarded.",
+      });
+      queuedZero = undefined;
+    }
+    if (discardZero || !preparingSpeed?.zero) {
+      settleIntent(preparingSpeed, {
+        ok: false,
+        status: "rejected",
+        message: "Speed preparation discarded.",
+      });
+      preparingSpeed = undefined;
+    }
     render();
   }
 
@@ -342,7 +567,8 @@ export function createSpeedController(store, callbacks) {
   });
   window.addEventListener("blur", () => {
     focusSpeedFor = undefined;
-    discardSpeedInput(true);
+    discardSpeedInput(false);
+    holdZeroSpeed();
   });
 
   return {
@@ -352,6 +578,7 @@ export function createSpeedController(store, callbacks) {
     render,
     enqueueSpeed,
     sendSpeed,
+    holdZeroSpeed,
     settleStage,
     discardSpeedInput,
     isSending: () => sendingSpeed,

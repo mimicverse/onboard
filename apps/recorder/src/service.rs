@@ -204,7 +204,22 @@ fn next_connection(
         }
         match listener.accept() {
             Ok((peer, _)) => return Ok(Some(peer)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Err(error) => return Err(error),
         }
     }
@@ -213,7 +228,9 @@ fn next_connection(
 impl Service<'_> {
     fn accept(&mut self, mut stream: UnixStream, manager: bool) -> Result<()> {
         stream.set_nonblocking(true)?;
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now()
+            .checked_add(self.config.timeout)
+            .context("Recorder timeout out of range")?;
         let request = recording::read_request(&mut stream, deadline)?;
         if let Request::Quiesce { id, finish } = request {
             if !manager {

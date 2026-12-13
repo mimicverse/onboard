@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use mcap::records::MessageHeader;
 use onboard_operator_client::{
     ObservationEnd,
-    camera::{Config, NV12, ReadFrame, clock_domain, frame_bounds, minimum_frame_bytes},
+    camera::{Config, ReadFrame, clock_domain, frame_bounds, minimum_frame_bytes},
 };
 use prost::Message;
 use prost_reflect::{DynamicMessage, Value};
@@ -175,7 +175,7 @@ pub fn record(
     let mut subscription = config.subscribe(Some(stop.as_fd()))?;
     let binding = &subscription.binding;
     let metadata = [
-        ("fourcc", NV12.into()),
+        ("fourcc", binding.format.name().into()),
         ("width", binding.width.to_string()),
         ("height", binding.height.to_string()),
         ("stride", binding.stride.to_string()),

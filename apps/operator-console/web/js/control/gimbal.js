@@ -14,6 +14,16 @@ import {
 
 export const GIMBAL_ACTIONS = ["calibrate", "home", "relative", "stop"];
 
+const OPERATION_ROUTES = {
+  acquire: { scope: "joint", path: "jog/acquire" },
+  position: { scope: "joint", path: "jog/position" },
+  "gimbal/acquire": { scope: "gimbal", path: "gimbal/acquire" },
+  "gimbal/home": { scope: "gimbal", path: "gimbal/home" },
+  "teaching/acquire": { scope: "teaching", path: "teaching/acquire" },
+  "playback/acquire": { scope: "playback", path: "playback/acquire" },
+  "playback/submit": { scope: "playback", path: "playback/submit" },
+};
+
 export function createGimbalAndReleaseController(store, sessionCtrl, jogCtrl, callbacks) {
   const {
     releaseForm,
@@ -210,14 +220,16 @@ export function createGimbalAndReleaseController(store, sessionCtrl, jogCtrl, ca
       action === element("jog-operation").value && number === element("jog-number").value;
     try {
       const stillActive = await sessionCtrl.afterPulse(current);
-      const route = action.split("/", 1)[0];
-      const path = action.includes("/") ? action : `jog/${action}`;
-      const lookupScope = action.includes("/") ? route : "joint";
-      const response = await call(`/api/control/${path}/${number}`, {
+      const spec = OPERATION_ROUTES[action];
+      if (!spec) {
+        status.textContent = "Select a valid control operation.";
+        return;
+      }
+      const response = await call(`/api/control/${spec.path}/${number}`, {
         headers:
-          stillActive && current?.scope === lookupScope
+          stillActive && current?.scope === spec.scope
             ? store.sessionHeaders(current)
-            : { "X-Control-Scope": lookupScope },
+            : { "X-Control-Scope": spec.scope },
         signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
       });
       if (!matchesQuery()) return;

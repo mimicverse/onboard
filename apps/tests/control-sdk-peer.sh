@@ -14,7 +14,7 @@ source "$(dirname -- "$0")/../build/application.sh"
 fixture="$app_root/tests/control-sdk-peer"
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-python3 -B "$app_root/../build/archives.py" prepare "$fixture/Cargo.lock" "$stage"
+"$app_python" -B "$app_root/../build/archives.py" prepare "$fixture/Cargo.lock" "$stage"
 cargo "+$app_toolchain" clippy --config "$stage/cargo.toml" --locked --offline --all-targets \
     --manifest-path "$fixture/Cargo.toml" --target-dir "$stage/target" -- -D warnings
 cargo "+$app_toolchain" build --config "$stage/cargo.toml" --locked --offline --release \

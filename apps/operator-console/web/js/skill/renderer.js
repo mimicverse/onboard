@@ -87,7 +87,6 @@ export function createSkillRenderer(store, callbacks) {
     retryRelease,
     stageHistory,
     speedAxes,
-    simulation,
   } = store.dom;
 
   const showRunDetail = (detail) => {
@@ -292,7 +291,7 @@ export function createSkillRenderer(store, callbacks) {
       retainedSwitch ||
       !checked ||
       Boolean(pending) ||
-      (active && !simulation) ||
+      (active && !store.switchFeedback.has(original?.skill)) ||
       !select.options.length;
 
     const switchable = store.canSwitchTo(select.value, Boolean(callbacks.activeSpeedScope()));
@@ -313,7 +312,7 @@ export function createSkillRenderer(store, callbacks) {
       !skillServiceAvailable() ||
       (active ? !switchable : Boolean(lease));
     start.title =
-      active && simulation && select.value !== original?.skill
+      active && store.switchFeedback.has(original?.skill) && select.value !== original?.skill
         ? "Switch to the selected skill"
         : "Start the selected skill";
 

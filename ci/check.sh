@@ -6,7 +6,16 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.."
 
-python3 -B ci/check_disclosure.py --repo .
+if [[ -n ${PYTHON:-} ]]; then
+    py=$PYTHON
+elif command -v python3.12 >/dev/null 2>&1; then
+    py=$(command -v python3.12)
+else
+    echo "Python 3.12 is required (set PYTHON or install python3.12)." >&2
+    exit 1
+fi
+
+"$py" -B ci/check_disclosure.py --self-test-onnx --repo .
 
 # Verify SPDX headers across all tracked first-party files.
 while IFS= read -r -d '' path; do
@@ -38,11 +47,11 @@ fi
 while IFS= read -r -d '' script; do
     node --check "$script"
 done < <(find apps/operator-console/web apps/tests -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | sort -z)
-node --test apps/tests/skill-renderer.test.mjs
+node --test apps/tests/*.test.mjs
 
 # Python AST syntax across all modules and tests.
 find build ci simulation tests apps/tests -type f -name '*.py' -print0 \
-    | xargs -0 python3 -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), p) for p in sys.argv[1:]]'
+    | xargs -0 "$py" -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), p) for p in sys.argv[1:]]'
 
 # Rust formatting across every Cargo manifest in the repository.
 while IFS= read -r manifest; do
@@ -58,18 +67,18 @@ apps/tests/check.sh
 apps/tests/control-sdk-peer.sh "$peer_out"
 
 # Simulation camera crate clippy and tests.
-python3 -B build/archives.py prepare simulation/camera/Cargo.lock "$camera_stage"
-PYO3_PYTHON="${PYO3_PYTHON:-$(command -v python3.12 || command -v python3)}" \
+"$py" -B build/archives.py prepare simulation/camera/Cargo.lock "$camera_stage"
+PYO3_PYTHON="${PYO3_PYTHON:-$py}" \
     cargo clippy --config "$camera_stage/cargo.toml" \
     --manifest-path simulation/camera/Cargo.toml \
     --target-dir "$camera_stage/target" --locked --offline --all-targets -- -D warnings
-PYO3_PYTHON="${PYO3_PYTHON:-$(command -v python3.12 || command -v python3)}" \
+PYO3_PYTHON="${PYO3_PYTHON:-$py}" \
     cargo test --config "$camera_stage/cargo.toml" \
     --manifest-path simulation/camera/Cargo.toml \
     --target-dir "$camera_stage/target" --locked --offline --all-targets
 
 # All Python unit test suites.
-python3 -B -m unittest \
+"$py" -B -m unittest \
     tests/test_simulation_launch.py \
     tests/test_simulation_export.py \
     tests/test_release_assets.py \

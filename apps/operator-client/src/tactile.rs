@@ -66,6 +66,10 @@ impl Config {
         })
     }
 
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
     pub fn connect(&self, deadline: Instant) -> Result<Subscription> {
         let mut socket =
             unix_socket::connect(&self.endpoint).context("Connect to tactile provider")?;
@@ -169,13 +173,40 @@ fn sample_json(sample: wire::Sample) -> Value {
                     out_of_range_mask,
                     over_current,
                     raw,
+                    filtered,
+                    baseline,
+                    delta,
                 } => {
-                    json!({"state": "present", "observed_ns": observed_ns, "touch_mask": touch_mask,
-                           "out_of_range_mask": out_of_range_mask, "over_current": over_current, "raw": raw})
+                    json!({
+                        "state": "present",
+                        "observed_ns": observed_ns,
+                        "touch_mask": touch_mask,
+                        "out_of_range_mask": out_of_range_mask,
+                        "over_current": over_current,
+                        "raw": raw,
+                        "filtered": filtered,
+                        "baseline": baseline,
+                        "delta": delta
+                    })
                 }
             };
             json!({"observed_ns": touch.observed_ns, "pressed_mask": touch.pressed_mask,
                    "lost_events": touch.lost_events, "changes": changes, "strength": strength})
         }
     }
+}
+
+pub fn vision_command(socket_path: &Path, command: &str, deadline: Instant) -> Result<Value> {
+    ensure!(
+        socket_path.is_absolute(),
+        "Vision tactile socket path must be absolute"
+    );
+    ensure!(
+        matches!(command, "status" | "confirm_reference" | "reset"),
+        "Unsupported vision tactile command"
+    );
+    let mut socket = unix_socket::connect(socket_path).context("Connect to vision tactile")?;
+    let line = format!("{command}\n");
+    unix_socket::write_until(&mut socket, deadline, line.as_bytes())?;
+    crate::audio::read_json_line(&mut socket, deadline)
 }

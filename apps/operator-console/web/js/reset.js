@@ -183,8 +183,7 @@ export function initResetPanel() {
           return;
         }
         if (!canContinue()) {
-          message.textContent =
-            "The reset request expired. Select Reset to start pose to try again.";
+          message.textContent = `The reset request expired. Select ${library ? "Reset" : "Reset to start pose"} to try again.`;
           return;
         }
         ticket.until = probe.until;

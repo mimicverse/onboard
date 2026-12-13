@@ -8,6 +8,9 @@ from socketserver import BaseRequestHandler, ThreadingUnixStreamServer
 from struct import pack
 from threading import Thread
 
+if not __debug__:
+    raise SystemExit("CI verification scripts must not run under Python optimized mode (-O)")
+
 
 def packet(payload: bytes, missing: int = 0) -> bytes:
     return pack(">I", 1 + len(payload) + missing) + b"\x01" + payload

@@ -67,15 +67,13 @@ Voice credential isolation requires dedicated multi-UID service accounts (`relay
 
 Create the file on your machine using the fields in [Realtime voice](#realtime-voice). Keep your provider credential in the separate credential directory. Restart the launcher after changing your settings, then select **Assistant → Voice**.
 
-<a id="get-the-release-inputs"></a><a id="build-the-three-programs"></a><a id="run-the-programs-you-built"></a>
-
 ## Project geometry from standalone model archives
 
 For Linux simulation export, use the URDF and MJCF archives from the same
 model revision. Pass their published SHA-256 values to the projector:
 
 ```sh
-python3 -m build.release_assets project-model-packages \
+python3.12 -m build.release_assets project-model-packages \
   --urdf "$URDF_ARCHIVE" --urdf-sha256 "$URDF_SHA256" \
   --mjcf "$MJCF_ARCHIVE" --mjcf-sha256 "$MJCF_SHA256" \
   --output "$PROJECTION"
@@ -99,16 +97,33 @@ profile pins for `scene/scene.json` and `description/manifest.json`, then pass
 the projection directory and manifest digest using `--description` and
 `--description-sha256`.
 
+<a id="get-the-release-inputs"></a><a id="build-the-three-programs"></a><a id="run-the-programs-you-built"></a>
+
 ## Build from source
 
 Open **Build from source** on the matching [Onboard Release](https://github.com/mimicverse/onboard/releases).
+Use Linux x86-64 with Python 3.12 (`python3.12`) and `rustup` with the toolchain pinned in `rust-toolchain.toml` (`1.93.1`).
 Use `release-inputs.json` to obtain the exact source commits for `onboard-robot-control`,
 `onboard-skill-execution`, and `onboard`, the four versioned SDK `.crate` archives, and the
 published geometry and policy inputs, then follow the commands listed in that release note to
 build the four Linux executables (`onboard-console`, `onboard-realtime-relay`,
 `onboard-simulation-control`, and `onboard-skill-execution-runtime`) from source.
 
-To match an existing runtime, use the per-program source commits and binary digests in `release.json`. The Console and the relay build from the same Onboard revision. To verify and seal a desktop simulation release archive, run `python3 -m build.release_assets seal`. Repository CI verifies Rust SDK contracts (`apps/tests/control-sdk-peer.sh` and `apps/tests/sdk-consumer.sh`) and runs paired Task API host/Wasm integration checks (`ONBOARD_TASK_RUNTIME` + `ONBOARD_TASK_FIXTURE_WASM`); local `apps/tests/check.sh` falls back to `--build-only` when those variables are unset. Full end-to-end locomotion execution is verified against the assembled simulation release archive.
+To match an existing runtime, use the per-program source commits and binary digests in `release.json`. The Console and the relay build from the same Onboard revision. To verify and seal a desktop simulation release archive, run `python3.12 -m build.release_assets seal`. Repository CI verifies Rust SDK contracts (`apps/tests/control-sdk-peer.sh` and `apps/tests/sdk-consumer.sh`) and runs paired Task API host/Wasm integration checks (`ONBOARD_TASK_RUNTIME` + `ONBOARD_TASK_FIXTURE_WASM`); local `apps/tests/check.sh` falls back to `--build-only` when those variables are unset. Full end-to-end locomotion execution is verified against the assembled simulation release archive.
+
+### Launcher CLI options
+
+| Option | Purpose |
+| --- | --- |
+| `--profile PATH` | Simulation profile JSON (defaults to `profile.json` in the runtime directory). |
+| `--pose NAME` | Start from a bundled pose under `payload/start-profiles/<NAME>/profile.json`. |
+| `--list-poses` | List available bundled start poses and exit. |
+| `--port <1-65535>` | Override the loopback Web Console HTTP port without editing a checksum-locked profile. |
+| `--no-cpu-isolation` | Disable automatic and profile-configured CPU affinity pinning for this launch. |
+| `--voice-config FILE` | Enable the bundled realtime voice relay using a local JSON settings file (requires `sudo` for multi-UID credential isolation). |
+| `--single-joint-only` | Explicitly start in single-motor mode without Skill Runtime (requires `operator_joint` in the profile). |
+| `--prepare-motion-request` | Print the motion qualification signing request JSON without starting services. |
+| `--capture-readbacks DIR` | Used with `--prepare-motion-request` to retain Control readback diagnostics under `DIR`. |
 
 ## Simulation Profile
 
@@ -127,7 +142,7 @@ The launcher reads a JSON profile with `schema_version: 1`. Build it from the re
 | `services` | Supply `control_uid`, `console_uid`, and the shared `service_gid` for strict multi-UID supervision, Realtime or S2. An S2 Profile also requires `skill_uid`, `s2_uid`, and a separate `s2_bridge_gid`. Set a distinct non-root `browser_uid` when starting a desktop browser with separate service identities. Run with `sudo` (effective UID 0) for multi-UID isolation; running as a regular non-root desktop user without Voice or S2 runs all local simulation services in single-user mode under your UID. |
 | `payload` | Source `directory` and `sha256` map keyed by relative member path. Lock the scene manifest and initial pose for every launch, plus the head actuator file when those axes are enabled. The scene manifest inventories the geometry and other scene assets. Skill profiles also lock each configured policy model, manifest, and transition reference under `payload/`. |
 | `control`, `control_source` | Required Control configuration binds axes and limits, clock budgets, receipt capacity, and the stopped-velocity criterion. For skills, add `control_source` with a dedicated `identity` and `generation`. Set `control.control.device.policy_setup` to bind ONNX Runtime and the `same_step` attitude source. |
-| `skill`, `motion_actions` | Optional when `operator_joint` is set. Supply a managed Skill Runtime Profile v5. Each Console selection specifies its `id`, Task `method_id` and `version`, `control_mode`, and submitted `goal`. The selected method's single step names the library entry and device binding. An optional `initial_pose` names a locked payload file for Reset. |
+| `skill`, `motion_actions` | Required for full-skill launch; may be omitted only when launching explicitly with `--single-joint-only` and `operator_joint` is configured. Supply a managed Skill Runtime Profile v5. Each Console selection specifies its `id`, Task `method_id` and `version`, `control_mode`, and submitted `goal`. The selected method's single step names the library entry and device binding. An optional `initial_pose` names a locked payload file for Reset. |
 | `scene` | Required path `payload/scene/scene.json`. |
 | `initial_pose` | Required relative path to a frozen pose under `payload/` with a matching SHA-256 in the payload inventory. Assign one initial pose to the world. |
 | `head_axes` | Optional. Set to a locked head actuator file under `payload/` to include the head axes. |
@@ -144,10 +159,10 @@ control, set `console.control_idle_ms` directly and omit `operator_joint`.
 
 ### Joint mapping and head actuators
 
-In all four bundled profiles, `tracking.policy.joints` maps the policy's
-`left_elbow_pitch_joint` and `right_elbow_pitch_joint` to the body controller's
-`left_elbow_joint` and `right_elbow_joint`, respectively. Keep these mappings
-and use the locked MJCF that comes with the profile.
+In all four bundled profiles, `tracking.policy.joints` binds each policy joint
+directly to its matching body controller joint name (`left_elbow_pitch_joint`
+and `right_elbow_pitch_joint`). Keep these mappings aligned with the locked
+MJCF that comes with the profile.
 
 The four bundled profiles expose 26 body and head axes, including head yaw, pitch, and
 roll. All use the same grant, position target, feedback, and numbered
@@ -247,14 +262,19 @@ transition methods one Boolean `true` target. Supply each entry's report-bound
 before passing the runtime configuration to Skill. Allow endpoint capacity for
 Skill readbacks plus the execution and settlement connections.
 
-With `operator_joint` enabled, Control and the Console can start when skill
-material is missing or fails qualification. The launcher reports the failure
-and uses the single-motor configuration with the locked scene, initial pose,
-head actuator file, and shared Control runtime and protection settings.
-Skill qualification covers the whole deployed library. If the configured S2 host fails its startup check, the launcher uses the same single-motor fallback. Once the host is running, a provider failure only affects decisions that need it.
-The Skill Library, Skill Runtime, policy models, and ONNX Runtime are used by
-the skill path. A profile without `operator_joint` requires qualified skills
-to start.
+Full-skill startup is strictly fail-closed: if `skill` is omitted, skill
+material is missing, any entry in the deployed library fails qualification, or
+a configured S2 Host fails its startup check, the launcher reports the error
+and exits instead of silently downgrading to single-motor mode. Once a
+qualified S2 Host is running, a runtime provider failure only affects decisions
+that need it.
+
+To start Robot Control and the Web Console without Skill Runtime (using the
+locked scene, initial pose, head actuator file, and shared Control protection
+settings), pass `--single-joint-only` explicitly on a profile that enables
+`operator_joint`. The Skill Library, Skill Runtime, policy models, and ONNX
+Runtime are only started on the full-skill path. A profile without
+`operator_joint` cannot use `--single-joint-only`.
 
 When both controls are configured and qualified, the Console starts before
 Skill Runtime. Skills are available once Skill Runtime is ready. If Skill
@@ -352,7 +372,7 @@ The file passed to `--voice-config` is a JSON object with the fields below at it
 | Field | Contract |
 | --- | --- |
 | `relay_uid` | Dedicated non-root relay UID, distinct from all other simulation service UIDs. |
-| `credential_directory` | Absolute deployment-provisioned directory owned by the relay UID with no group or other access. It contains the approved `qwen-realtime` credential file. |
+| `credential_directory` | Absolute deployment-provisioned directory owned by the relay UID with no group or other access. It contains the approved `realtime-api-token` credential file. |
 | `settings` | The relay's approved `endpoint`, `model`, `voice`, `io_timeout_ms`, `turn_timeout_ms`, and `max_turns`. The launcher supplies the relay version, Unix socket, and Console UID. |
 | `retained_turns`, `retention_ms` | Optional pair for voice control of skills. Set both to positive integers to retain original Task requests. Omit both for conversation alone. |
 

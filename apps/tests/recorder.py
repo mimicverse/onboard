@@ -21,6 +21,9 @@ from mcap_protobuf.decoder import DecoderFactory
 
 from control_wire import listen, packet
 
+if not __debug__:
+    raise SystemExit("CI verification scripts must not run under Python optimized mode (-O)")
+
 
 def check_quiesce_peer(executable: Path, directory: Path) -> None:
     endpoint = directory / "managed-recorder.sock"

@@ -28,8 +28,16 @@ cleanup() {
     rm -rf -- "$stage"
 }
 trap cleanup EXIT
+if [[ -n ${PYTHON:-} ]]; then
+    py="$PYTHON"
+elif command -v python3.12 >/dev/null 2>&1; then
+    py=$(command -v python3.12)
+else
+    echo "Python 3.12 is required (set PYTHON or install python3.12)." >&2
+    exit 1
+fi
 fixture=tests/sdk-consumer
-python3 -B ../build/archives.py prepare "$fixture/Cargo.lock" "$stage" "${archives[@]}"
+"$py" -B ../build/archives.py prepare "$fixture/Cargo.lock" "$stage" "${archives[@]}"
 cargo_cmd=(cargo --config "$stage/cargo.toml")
 mkdir -- "$stage/consumer"
 cp -R -- "$fixture"/{Cargo.toml,Cargo.lock,src} "$stage/consumer/"
