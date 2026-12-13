@@ -917,7 +917,7 @@ def publish_draft_release(
     promote: Callable[[int], None] = promote_github_draft_release,
 ) -> list[dict]:
     """Promote a draft GitHub Release only after verifying remote release identity, assets, inner evidence, CI, and pre-promote immutability."""
-    handoff_state, revisions = _expected_revisions(release_inputs, allow_candidate=False)
+    _, revisions = _expected_revisions(release_inputs, allow_candidate=False)
     expected_onboard_commit = revisions.get(RELEASE_REPOSITORY, {}).get("commit")
     if not hex_digest(expected_onboard_commit, 40):
         raise ValueError(f"Missing {RELEASE_REPOSITORY} commit in release-inputs.json")

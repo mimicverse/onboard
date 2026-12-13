@@ -386,7 +386,7 @@ impl Observations {
 }
 
 /// Authoritative server-side IMU level & stationary gate evaluation shared across
-/// `/api/control/observations*`, `/api/setup/status`, and `/api/setup/imu/level-check`.
+/// `/api/control/observations*` and `/api/setup/imu/level-check`.
 pub fn evaluate_imu_gate(obs: &Value) -> Option<Value> {
     if obs.get("connected").and_then(Value::as_bool) != Some(true) {
         return None;

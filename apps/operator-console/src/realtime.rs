@@ -596,7 +596,6 @@ enum BrowserWsFrame {
     Image {
         jpeg: Option<String>,
     },
-    BargeIn,
     ToolResult {
         call_id: String,
         result: BrowserSkillToolResult,
@@ -959,12 +958,6 @@ where
                                         camera_gen: camera_sharing_gen,
                                     }
                                 }
-                            }
-                            BrowserWsFrame::BargeIn => {
-                                if !opened {
-                                    continue;
-                                }
-                                StreamClientFrame::BargeIn
                             }
                             BrowserWsFrame::ToolResult { call_id, result } => {
                                 if !opened {
@@ -2648,7 +2641,6 @@ mod tests {
                 .unwrap(),
             ),
             recorder: None,
-            backend_label: None,
             origin: origin.clone(),
             pages: crate::routes::RenderedPages {
                 index: String::new(),

@@ -36,7 +36,6 @@ pub(super) const OBSERVATIONS_STREAM_PATH: &str = "/api/control/observations/str
 pub(super) const TARGETS_PATH: &str = "/api/targets";
 pub(super) const CAMERA_PATH: &str = "/api/media/camera";
 pub(super) const CAMERA_FMP4_PATH: &str = "/api/media/camera/video.mp4";
-pub(super) const CAMERA_MJPEG_PATH: &str = "/api/media/camera/stream.mjpeg";
 pub(super) const CAMERA_HEALTH_PATH: &str = "/api/media/camera/health";
 pub(super) const TACTILE_CAMERA_PREFIX: &str = "/tactile/";
 pub(super) const TACTILE_STATE_PREFIX: &str = "/tactile-state/";
@@ -228,11 +227,8 @@ where
     let is_ws = method == "GET"
         && path == REALTIME_WS_PATH
         && get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let is_stream = method == "GET"
-        && (path == OBSERVATIONS_STREAM_PATH
-            || path == CAMERA_FMP4_PATH
-            || path == CAMERA_MJPEG_PATH
-            || path.ends_with("/stream.mjpeg"));
+    let is_stream =
+        method == "GET" && (path == OBSERVATIONS_STREAM_PATH || path == CAMERA_FMP4_PATH);
 
     // Host verification
     let host_ok = get("host") == Some(config.authority.as_str());

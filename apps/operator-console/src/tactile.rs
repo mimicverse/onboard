@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Result, ensure};
 use onboard_operator_client::tactile::{Config, Kind, Subscription, vision_command};
 use onboard_realtime_wire::{TactileSensorReading, VisionTactileReading};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::server::{self, HttpResponse, json_reply, problem};
 
@@ -62,25 +62,7 @@ impl TactileHub {
         if let Some(tail) = rest.strip_prefix("vision/") {
             return self.handle_vision(method, tail, deadline);
         }
-        if method != "GET" {
-            return problem(405, "Use GET to read tactile sensor state.");
-        }
-        if rest == "all" {
-            let mut out = serde_json::Map::new();
-            for (id, sampler) in &self.samplers {
-                if let Some(snap) = sampler.snapshot(deadline) {
-                    out.insert(id.clone(), snap);
-                }
-            }
-            return json_reply(200, Value::Object(out));
-        }
-        let Some(sampler) = self.samplers.get(rest) else {
-            return problem(404, "This tactile sensor is unavailable.");
-        };
-        match sampler.snapshot(deadline) {
-            Some(value) => json_reply(200, value),
-            None => problem(503, "Tactile sample unavailable."),
-        }
+        problem(404, "This tactile route is unavailable.")
     }
 
     pub(crate) fn has_sensors(&self) -> bool {
@@ -97,7 +79,7 @@ impl TactileHub {
             if method != "POST" {
                 return problem(405, "Use POST to reset vision tactile tracking.");
             }
-            (side, "reset")
+            (side, "reset_tracking")
         } else {
             if method != "GET" {
                 return problem(405, "Use GET to read vision tactile status.");
@@ -111,20 +93,6 @@ impl TactileHub {
             Ok(val) => json_reply(200, val),
             Err(err) => problem(503, &format!("Vision tactile unavailable: {err}")),
         }
-    }
-
-    pub(crate) fn summary(&self, deadline: Instant) -> Value {
-        let mut sensors = serde_json::Map::new();
-        for (id, sampler) in &self.samplers {
-            let val = sampler.snapshot(deadline).unwrap_or(Value::Null);
-            sensors.insert(id.clone(), val);
-        }
-        let mut vision = serde_json::Map::new();
-        for (side, sock) in &self.vision {
-            let val = vision_command(sock, "status", deadline).unwrap_or(Value::Null);
-            vision.insert(side.clone(), val);
-        }
-        json!({ "sensors": sensors, "vision": vision })
     }
 
     pub(crate) fn typed_readings(
@@ -348,6 +316,7 @@ pub fn vision_panel(side: &str, origin: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn typed_readings_project_configured_samplers_without_json_array_guessing() {

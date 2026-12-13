@@ -50,26 +50,6 @@ impl SystemMonitor {
         snap
     }
 
-    pub(crate) fn info(&self, backend_label: Option<&str>, deadline: Instant) -> Value {
-        let mut snap = self.sample(deadline);
-        if let Some(obj) = snap.as_object_mut() {
-            obj.insert("console_version".into(), json!(env!("CARGO_PKG_VERSION")));
-            obj.insert(
-                "backend".into(),
-                json!(backend_label.unwrap_or("Onboard Console")),
-            );
-            obj.insert(
-                "monitor_source".into(),
-                json!(if self.socket.is_some() {
-                    "board-monitor"
-                } else {
-                    "local-proc"
-                }),
-            );
-        }
-        snap
-    }
-
     fn local_fallback(&self) -> Value {
         let sequence = {
             let mut s = self.seq.lock().unwrap_or_else(|e| e.into_inner());

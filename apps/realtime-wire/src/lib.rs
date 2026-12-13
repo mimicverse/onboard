@@ -574,7 +574,6 @@ pub enum StreamClientFrame {
         #[serde(default)]
         camera_gen: u64,
     },
-    BargeIn,
     ToolResult {
         call_id: String,
         result: ToolResultPayload,
@@ -693,7 +692,7 @@ mod tests {
     fn stream_frame_decoder_preserves_boundaries_across_arbitrary_splits() {
         let mut wire = Vec::new();
         for (kind, body) in [
-            (FRAME_CLIENT_JSON, b"{\"type\":\"barge_in\"}".as_slice()),
+            (FRAME_CLIENT_JSON, b"{\"type\":\"close\"}".as_slice()),
             (FRAME_CLIENT_PCM16, &[1u8, 2, 3, 4, 5, 6][..]),
             (FRAME_SERVER_JSON, b"{}".as_slice()),
         ] {
@@ -713,7 +712,7 @@ mod tests {
         assert_eq!(frames.len(), 3);
         assert_eq!(
             frames[0],
-            (FRAME_CLIENT_JSON, b"{\"type\":\"barge_in\"}".to_vec())
+            (FRAME_CLIENT_JSON, b"{\"type\":\"close\"}".to_vec())
         );
         assert_eq!(frames[1], (FRAME_CLIENT_PCM16, vec![1, 2, 3, 4, 5, 6]));
         assert_eq!(frames[2], (FRAME_SERVER_JSON, b"{}".to_vec()));

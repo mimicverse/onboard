@@ -40,7 +40,6 @@ struct Profile {
     #[serde(default)]
     credential_name: Option<String>,
     io_timeout_ms: u64,
-    turn_timeout_ms: u64,
     max_turns: usize,
 }
 
@@ -54,8 +53,7 @@ impl Profile {
                 && !socket_bytes.contains(&0)
                 && self.console_uid != u32::MAX
                 && (1..=32).contains(&self.max_turns)
-                && (1..=60_000).contains(&self.io_timeout_ms)
-                && (1..=300_000).contains(&self.turn_timeout_ms),
+                && (1..=60_000).contains(&self.io_timeout_ms),
             "Invalid Realtime relay profile"
         );
         ensure!(

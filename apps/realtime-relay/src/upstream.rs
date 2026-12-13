@@ -243,7 +243,6 @@ struct FinalResponse {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum FinalItem {
-    Message,
     FunctionCall {
         id: String,
         status: String,
@@ -563,30 +562,21 @@ fn verify_output_format(object: &Value) -> Result<()> {
     Ok(())
 }
 
-fn verify_session(
-    event: &Value,
-    session: &str,
-    endpoint: &Endpoint,
-    voice: &str,
-    partial: bool,
-) -> Result<()> {
+fn verify_session(event: &Value, session: &str, endpoint: &Endpoint, voice: &str) -> Result<()> {
     let confirmed = &event["session"];
     let output = &confirmed["audio"]["output"];
     let reported_voice = output.get("voice").or_else(|| confirmed.get("voice"));
     let audio = confirmed.get("audio");
     let format_matches = |channel: &str, rate| {
-        let channel = audio.and_then(|value| value.get(channel));
-        match channel {
-            None => partial,
-            Some(value) if value.is_object() => value
-                .get("format")
-                .map_or(partial, |format| confirmed_pcm(format, rate)),
-            Some(_) => false,
-        }
+        audio
+            .and_then(|value| value.get(channel))
+            .and_then(|value| value.as_object())
+            .and_then(|value| value.get("format"))
+            .is_some_and(|format| confirmed_pcm(format, rate))
     };
     let vad_matches = confirmed
         .get("turn_detection")
-        .map_or(partial, |value| value["type"] == "server_vad");
+        .is_some_and(|value| value["type"] == "server_vad");
     ensure!(
         event["type"] == "session.updated"
             && field(confirmed, "id")? == session
@@ -722,7 +712,7 @@ async fn establish_session(
     let settings = json!({"type": "session.update", "session": session_obj});
     send(socket, settings, supplier.io).await?;
     let updated = timeout(supplier.io, event(socket)).await??;
-    verify_session(&updated, &session, &supplier.endpoint, voice, false)?;
+    verify_session(&updated, &session, &supplier.endpoint, voice)?;
     Ok(session)
 }
 
@@ -1423,10 +1413,6 @@ async fn run_stream_with_upstream(
                                     }
                                 }
                             }
-                            StreamClientFrame::BargeIn => {
-                                active_response = None;
-                                let _ = send(&mut upstream, json!({"type": "response.cancel"}), supplier.io).await;
-                            }
                             StreamClientFrame::ToolResult { call_id, result } => {
                                 let serialized = serde_json::to_string(&result.sanitized())?;
                                 send(
@@ -1741,14 +1727,13 @@ mod tests {
                 }
             }
         });
-        verify_session(&confirmed, "session", &endpoint, "fixture", false).expect("confirmed PCM");
+        verify_session(&confirmed, "session", &endpoint, "fixture").expect("confirmed PCM");
         let mut omitted = confirmed.clone();
         omitted["session"]
             .as_object_mut()
             .expect("fixture session")
             .remove("turn_detection");
-        assert!(verify_session(&omitted, "session", &endpoint, "fixture", false).is_err());
-        assert!(verify_session(&omitted, "session", &endpoint, "fixture", true).is_ok());
+        assert!(verify_session(&omitted, "session", &endpoint, "fixture").is_err());
         for (field, value) in [
             ("/session/turn_detection", Value::Null),
             ("/session/audio", Value::Null),
@@ -1760,8 +1745,7 @@ mod tests {
             let mut invalid = confirmed.clone();
             *invalid.pointer_mut(field).expect("fixture field") = value;
             assert!(
-                verify_session(&invalid, "session", &endpoint, "fixture", false).is_err()
-                    && verify_session(&invalid, "session", &endpoint, "fixture", true).is_err(),
+                verify_session(&invalid, "session", &endpoint, "fixture").is_err(),
                 "{field}"
             );
         }

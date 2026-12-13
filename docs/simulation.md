@@ -152,11 +152,6 @@ The launcher reads a JSON profile with `schema_version: 1`. Build it from the re
 | `console.control_idle_ms` | Console idle timeout in milliseconds. Required for manual motion or single-joint control. |
 | `operator_joint` | Optional. Enable single-motor control under `services.console_uid` with a dedicated `source`, a read-only `observation`, and an untracked `joint` `mode`. |
 
-When reusing a custom profile from an earlier release, move its existing
-`operator_joint.idle_ms` value to `console.control_idle_ms` and remove the old
-key. Keep the value in milliseconds. For manual motion without single-joint
-control, set `console.control_idle_ms` directly and omit `operator_joint`.
-
 ### Joint mapping and head actuators
 
 In all four bundled profiles, `tracking.policy.joints` binds each policy joint
@@ -373,7 +368,7 @@ The file passed to `--voice-config` is a JSON object with the fields below at it
 | --- | --- |
 | `relay_uid` | Dedicated non-root relay UID, distinct from all other simulation service UIDs. |
 | `credential_directory` | Absolute deployment-provisioned directory owned by the relay UID with no group or other access. It contains the approved `realtime-api-token` credential file. |
-| `settings` | The relay's approved `endpoint`, `model`, `voice`, `io_timeout_ms`, `turn_timeout_ms`, and `max_turns`. The launcher supplies the relay version, Unix socket, and Console UID. |
+| `settings` | The relay's approved `endpoint`, `model`, `voice`, `io_timeout_ms`, and `max_turns`. The launcher supplies the relay version, Unix socket, and Console UID. |
 | `retained_turns`, `retention_ms` | Optional pair for voice control of skills. Set both to positive integers to retain original Task requests. Omit both for conversation alone. |
 
 Run the supervising launcher with effective UID 0 so it can start the services
