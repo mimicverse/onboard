@@ -122,6 +122,8 @@ To match an existing runtime, use the per-program source commits and binary dige
 | `--no-cpu-isolation` | Disable automatic and profile-configured CPU affinity pinning for this launch. |
 | `--voice-config FILE` | Enable the bundled realtime voice relay using a local JSON settings file (requires `sudo` for multi-UID credential isolation). |
 | `--single-joint-only` | Explicitly start in single-motor mode without Skill Runtime (requires `operator_joint` in the profile). |
+| `--models-dir DIR` | Override one or more ONNX policy models, manifests, and optional entry poses/references directly for dev/acceptance testing without rebuilding `library.pb` (mutually exclusive with `--sealed`). See [Adding or replacing a skill](adding-skills.md). |
+| `--sealed` | Enforce strict release-seal verification against top-level `SHA256SUMS` and `check-motion-evidence` (mutually exclusive with `--models-dir`). |
 | `--prepare-motion-request` | Print the motion qualification signing request JSON without starting services. |
 | `--capture-readbacks DIR` | Used with `--prepare-motion-request` to retain Control readback diagnostics under `DIR`. |
 
@@ -140,11 +142,11 @@ The launcher reads a JSON profile with `schema_version: 1`. Build it from the re
 | `console.media` | Optional. Give each Console media option and its arguments as one string array. Use `--camera-preview` for the main image, `--tactile-preview` for each tactile image, `--tactile-state` for pressure and contact, and `--tactile-electrode` for electrode labels. Use absolute socket paths accessible to the Console. From the extracted runtime directory, run `bin/onboard-console --help` for argument order and units. |
 | `camera_provider` | Optional. Set `config` to a locked camera configuration under `payload/` and assign a dedicated service `uid`. Point `executables.camera_provider` to the matching `onboard-simulation-camera`. The launcher supplies the main image stream. Use `console.media` for other streams. |
 | `services` | Supply `control_uid`, `console_uid`, and the shared `service_gid` for strict multi-UID supervision, Realtime or S2. An S2 Profile also requires `skill_uid`, `s2_uid`, and a separate `s2_bridge_gid`. Set a distinct non-root `browser_uid` when starting a desktop browser with separate service identities. Run with `sudo` (effective UID 0) for multi-UID isolation; running as a regular non-root desktop user without Voice or S2 runs all local simulation services in single-user mode under your UID. |
-| `payload` | Source `directory` and `sha256` map keyed by relative member path. Lock the scene manifest and initial pose for every launch, plus the head actuator file when those axes are enabled. The scene manifest inventories the geometry and other scene assets. Skill profiles also lock each configured policy model, manifest, and transition reference under `payload/`. |
+| `payload` | Source `directory` (`"payload"` in packaged releases; do not duplicate a `sha256` map here — top-level `SHA256SUMS` is the single integrity manifest for `--sealed` runs). Contains the locked scene manifest, initial poses, optional head actuator file, and configured policy models, manifests, and transition references under `payload/`. |
 | `control`, `control_source` | Required Control configuration binds axes and limits, clock budgets, receipt capacity, and the stopped-velocity criterion. For skills, add `control_source` with a dedicated `identity` and `generation`. Set `control.control.device.policy_setup` to bind ONNX Runtime and the `same_step` attitude source. |
 | `skill`, `motion_actions` | Required for full-skill launch; may be omitted only when launching explicitly with `--single-joint-only` and `operator_joint` is configured. Supply a managed Skill Runtime Profile v5. Each Console selection specifies its `id`, Task `method_id` and `version`, `control_mode`, and submitted `goal`. The selected method's single step names the library entry and device binding. An optional `initial_pose` names a locked payload file for Reset. |
 | `scene` | Required path `payload/scene/scene.json`. |
-| `initial_pose` | Required relative path to a frozen pose under `payload/` with a matching SHA-256 in the payload inventory. Assign one initial pose to the world. |
+| `initial_pose` | Required relative path to a frozen pose under `payload/` (verified against top-level `SHA256SUMS` in `--sealed` mode). Assign one initial pose to the world. |
 | `head_axes` | Optional. Set to a locked head actuator file under `payload/` to include the head axes. |
 | `motion` | Required for skills. Set `machine`, `reference_frame`, `reference_point`, `calibration_version`, and `max_age_ms` for original motion evidence. For transition actions, `transition_ground_geom` names the fixed scene plane used to measure the height of the floating base origin. |
 | `s2_host` | Required for configured S2 methods. `entry` and `settings.authority_module` name locked `payload/` files. List their additional package metadata and imports in `read_files` as locked `payload/` paths. `settings` follow S2 Host schema 1 and include the frame limit and external credential file. |
@@ -174,11 +176,12 @@ Each axis has `home_rad`, `range_rad`, `max_speed_rad_s`, `max_torque_nm`,
 the passive response while Control checks velocity and torque for handback.
 
 When building from source, copy the selected checkout’s
-`simulation/inputs/head-actuators.json` to `payload/head/actuators.json`. Set
-the top-level `head_axes` field to that path and record its SHA-256 in each
-profile's `payload.sha256`. If the settings change, qualify each affected start
-pose again before exporting. The settings contribute to the calibration and
-motion protection digests.
+`simulation/inputs/head-actuators.json` to `payload/head/actuators.json` and set
+the top-level `head_axes` field to that path. Export records all payload digests
+in the single top-level `SHA256SUMS` manifest (do not duplicate `payload.sha256`
+inside `profile.json`). If the settings change, qualify each affected start pose
+again before exporting. The settings contribute to the calibration and motion
+protection digests.
 
 `control.hardware.scenario` can select actuator settings, `support_geoms`,
 `self_collision`, and `actuation_delay_steps`. The frozen scene supplies the
@@ -199,22 +202,35 @@ the delay queue. Both stages use the same derivative gain. Control resolves the
 receiver from the tracking policy's `terminal.receiver_mode`. If
 `mode_actuation` is set, it must cover all tracking modes.
 
-For a velocity policy, `delay_actor_body_one_tick` delays the actor's
-angular velocity and projected gravity. Protection uses live feedback.
+Observation delay flags (`delay_actor_body_one_tick` and
+`delay_joint_velocity_one_tick`) are declared solely in each policy's
+`manifest.json` (and verified against ONNX metadata when embedded), never
+duplicated in `profile.json`. Protection always uses live feedback.
 `min_home_gravity_alignment` sets the ongoing orientation guard.
 `home_ramp` sets the duration and position threshold for a smooth move
 from measured joint angles to the policy HOME before the actor starts.
 
-Set `terminal.kind` to select how the motion ends. `endpoint_hold` keeps the
-Bipedal to Quadrupedal Transition policy running at the endpoint until the
-measured state settles. `receiver_handoff` blends the Quadrupedal to Bipedal
-Transition policy into zero-command Bipedal Walk once the measured state
-settles. Both rules require `settling` limits for duration, timeout, gravity,
-angular speed, and sample continuity. `receiver_handoff` also requires
-`receiver_mode`, `duration`, and `bipedal_joint_error_rad`, and uses the
-receiving mode's posture envelope during the blend. Control records completion when
-the device adopts the corresponding command. A finite plan can use
-`fixed_pose` with a receiving mode, a duration, and a compensation factor.
+For day-to-day policy iteration and acceptance testing, launch in the default
+dev/unsealed mode (optionally with `--models-dir DIR` containing
+`<mode>.onnx` + `<mode>.manifest.json` [+ `<mode>.entry_poses.json`] or
+`<mode>/model.onnx` + `<mode>/manifest.json` [+ `<mode>/entry_poses.json`]):
+the launcher stages the new policy files and runs the real Rust `check-world`,
+`check-policy`, and `check-config` contract checks without rebuilding
+`library.pb` or re-sealing evidence. Pass `--sealed` when launching a formal
+release bundle to enforce top-level `SHA256SUMS` and `check-motion-evidence`
+verification.
+
+Set `terminal.kind` to select how the motion ends. `endpoint_hold` keeps any
+posture transition (trajectory-guided or self-contained zero-command) running at
+the target posture until the measured state settles. `receiver_handoff` blends a
+trajectory transition policy into its receiving velocity policy once the
+measured state settles. Both rules require `settling` limits for duration,
+timeout, gravity, angular speed, and sample continuity (plus optional joint
+error, RMSE, and joint-speed limits). `receiver_handoff` also requires
+`receiver_mode`, `duration`, and `handoff_joint_error_rad`, and uses the
+receiving mode's `entry` posture gate during the blend. Control records
+completion when the device adopts the corresponding command. A finite plan can
+use `fixed_pose` with a receiving mode, a duration, and a compensation factor.
 
 Motion evidence binds the scene digest, initial pose digest, selected
 scenario, and any configured transition ground geometry. Each Control mode
@@ -299,8 +315,9 @@ motion sources. Other source fields follow the Skill Runtime
 contract.
 
 S2 methods use `decision.kind: "s2"` with approved `memories`. Keep the S2 Host
-bundle layout. Lock the entry, its adjacent package metadata and every imported
-authority file in `payload.sha256`. The launcher grants the Host read access to
+bundle layout. Place the entry, its adjacent package metadata and every imported
+authority file under `payload/` (verified by top-level `SHA256SUMS` in `--sealed`
+releases). The launcher grants the Host read access to
 the entry, authority module and `s2_host.read_files`. The host requires Linux
 POSIX ACLs on the runtime filesystem and the system `setfacl` utility.
 

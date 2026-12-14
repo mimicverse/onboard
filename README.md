@@ -12,6 +12,7 @@ Onboard assembles the runtime and applications of the Gorino Robotics Suite. A t
 <a id="linux-mujoco"></a>
 
 - [Run Onboard](docs/simulation.md#run-on-linux) in MuJoCo. Download the runtime and its matching instructions from [Onboard Releases](https://github.com/mimicverse/onboard/releases).
+- [Add or replace a skill](docs/adding-skills.md) using `--models-dir` or pure profile configuration.
 - [See how Onboard fits together](#where-to-work).
 
 <a id="working-on-onboard"></a>

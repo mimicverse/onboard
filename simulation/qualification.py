@@ -6,12 +6,14 @@
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 
 from build.integrity import is_linux_x86_64_elf, sha256_bytes
+from build.locked_json import json_object
 from simulation.camera_identity import CAMERA_EXECUTABLE, stage_camera_executable
 from simulation.identities import service_directory, share
-from simulation.profiles import write_json
+from simulation.profiles import _check_confined_regular, resolve_payload_member, write_json
 
 
 DANGEROUS_ENV_VARS = frozenset(
@@ -239,17 +241,30 @@ def qualify_s2_host(
         raise ValueError("The simulation S2 Host offer differs from the Skill Runtime requirement")
 
 
+WALK_POLICY_CONTRACT = "onboard-walk-78x23-v1"
+TRANSITION_POLICY_CONTRACT = "onboard-transition-78x23-v1"
+
+
 def collect_motion_selections(
-    profile, control, skill, actions, run, timeout, env, *, capture_readbacks=None, control_identity=None
+    profile,
+    control,
+    skill,
+    actions,
+    run,
+    timeout,
+    env,
+    *,
+    payload_digests,
+    capture_readbacks=None,
+    control_identity=None,
 ):
     modes = {mode["name"]: mode for mode in control["control"]["modes"]}
     hardware = control["hardware"]
     motion = hardware["motion"]
-    inventory = profile["payload"]["sha256"]
 
     def payload_member(path):
         relative = Path(path).relative_to("payload").as_posix()
-        return run / "payload" / relative, inventory[relative]
+        return run / "payload" / relative, payload_digests[relative]
 
     executables = profile["executables"]
     binary = Path(executables["control"]).resolve(strict=True)
@@ -288,6 +303,8 @@ def collect_motion_selections(
         runtime_digest = payload_member(runtime_path)[1]
         manifest, manifest_digest = payload_member(policy["manifest"])
         model_digest = payload_member(policy["model"])[1]
+        if (entry := policy.get("entry")) and isinstance(entry, dict) and "poses_file" in entry:
+            payload_member(entry["poses_file"])
         policy_out, policy_err = check_configuration_captured(
             [binary, "check-policy", "--config", control_path, "--mode", mode],
             run,
@@ -313,8 +330,9 @@ def collect_motion_selections(
             }
         readback = json.loads(policy_out)
         transition = policy.get("transition")
+        has_trajectory = transition is not None and "reference" in transition
         transition_assets = (
-            {key: transition[key] for key in ("direction", "reference")} if transition is not None else None
+            {key: transition[key] for key in ("direction", "reference")} if has_trajectory else None
         )
         if (
             readback.get("binding") != binding["run_binding"]
@@ -359,10 +377,11 @@ def collect_motion_selections(
         if "reset_pose_sha256" in action:
             selection["reset_pose_sha256"] = action["reset_pose_sha256"]
         if transition is not None:
-            selection["control"].update(
-                direction=transition["direction"],
-                reference_sha256=payload_member(transition["reference"])[1],
-            )
+            if has_trajectory:
+                selection["control"].update(
+                    direction=transition["direction"],
+                    reference_sha256=payload_member(transition["reference"])[1],
+                )
             selection["transition_grid"] = readback["transition_grid"]
         motions.append(
             {
@@ -379,19 +398,161 @@ def collect_motion_selections(
     return control_path, motions
 
 
+BOUNDED_SIMULATION_MOTION_PURPOSE = 2
+_MAX_VERIFICATION_REPORT_BYTES = 1 << 20
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"VerificationReport must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"VerificationReport exceeds byte limit ({max_bytes}): {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"VerificationReport exceeds byte limit ({max_bytes}): {path}")
+    return data
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value, shift = 0, 0
+    while pos < len(data) and shift < 64:
+        byte = data[pos]
+        pos += 1
+        if shift == 63 and byte > 0x01:
+            raise ValueError("Overflowing protobuf varint in VerificationReport")
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+    raise ValueError("Invalid protobuf varint in VerificationReport")
+
+
+def _verification_motion_purpose(path: Path) -> int | None:
+    """Read optional field 5 (motion_purpose) from a frozen VerificationReport protobuf."""
+    data = _read_regular_file_bounded(path, _MAX_VERIFICATION_REPORT_BYTES)
+    pos = 0
+    purpose: int | None = None
+    while pos < len(data):
+        tag, pos = _read_varint(data, pos)
+        field_number, wire_type = tag >> 3, tag & 7
+        if field_number == 0:
+            raise ValueError("Invalid protobuf field number 0 in VerificationReport")
+        if field_number in (1, 2, 3) and wire_type != 2:
+            raise ValueError(f"Invalid wire type {wire_type} for VerificationReport field {field_number}")
+        if field_number in (4, 5) and wire_type != 0:
+            raise ValueError(f"Invalid wire type {wire_type} for VerificationReport field {field_number}")
+        if wire_type == 0:
+            value, pos = _read_varint(data, pos)
+            if field_number == 5:
+                if purpose is not None:
+                    raise ValueError("Duplicate motion_purpose field in VerificationReport")
+                purpose = value
+        elif wire_type == 1:
+            if pos + 8 > len(data):
+                raise ValueError("Truncated 64-bit field in VerificationReport")
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _read_varint(data, pos)
+            if pos + length > len(data):
+                raise ValueError("Truncated VerificationReport protobuf field")
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > len(data):
+                raise ValueError("Truncated 32-bit field in VerificationReport")
+            pos += 4
+        else:
+            raise ValueError(f"Unsupported VerificationReport protobuf wire type: {wire_type}")
+    return purpose
+
+
+def uses_bounded_simulation_reports(skill: dict, actions: list[dict]) -> bool:
+    """Return True iff every selected action's installed VerificationReport declares BoundedSimulationExecution."""
+    if not actions:
+        return False
+    entries = {entry["id"]: entry for entry in skill["library"]["entries"]}
+    for action in actions:
+        entry = entries.get(action["entry_id"])
+        report_path = None if entry is None else entry.get("verification")
+        if not isinstance(report_path, str) or not report_path:
+            return False
+        try:
+            if _verification_motion_purpose(Path(report_path)) != BOUNDED_SIMULATION_MOTION_PURPOSE:
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def qualify_motion_contracts(
+    profile,
+    control,
+    skill,
+    actions,
+    run,
+    timeout,
+    env,
+    *,
+    payload_digests,
+    control_identity=None,
+):
+    """Run Rust check-world and check-policy for every mode without requiring a release seal."""
+    control_path, _ = collect_motion_selections(
+        profile,
+        control,
+        skill,
+        actions,
+        run,
+        timeout,
+        env,
+        payload_digests=payload_digests,
+        control_identity=control_identity,
+    )
+    for entry in skill["library"]["entries"]:
+        entry.pop("evidence", None)
+    if uses_bounded_simulation_reports(skill, actions):
+        skill["bounded_simulation"] = True
+    return control_path
+
+
 def qualify_motion_evidence(
-    profile, control, skill, actions, run, timeout, env, *, control_identity=None, skill_identity=None
+    profile,
+    control,
+    skill,
+    actions,
+    run,
+    timeout,
+    env,
+    *,
+    payload_digests,
+    control_identity=None,
+    skill_identity=None,
 ):
     control_path, motions = collect_motion_selections(
-        profile, control, skill, actions, run, timeout, env, control_identity=control_identity
+        profile,
+        control,
+        skill,
+        actions,
+        run,
+        timeout,
+        env,
+        payload_digests=payload_digests,
+        control_identity=control_identity,
     )
     library = skill["library"]
     entries = {entry["id"]: entry for entry in library["entries"]}
     for action, item in zip(actions, motions, strict=True):
         entry = entries[action["entry_id"]]
         name = Path(entry["evidence"]).relative_to("payload")
-        if name.as_posix() not in profile["payload"]["sha256"]:
-            raise ValueError(f"Unpinned motion evidence for {action['entry_id']}")
+        if name.as_posix() not in payload_digests:
+            raise ValueError(f"Unstaged motion evidence for {action['entry_id']}")
         item.update(report=entry["verification"], evidence=str(run / "payload" / name))
 
     request = {
@@ -425,28 +586,26 @@ def qualify_motion_evidence(
     return control_path, bounded_motion
 
 
-def verify_policy_materials(entry, policy, payload_pins):
-    expected = {
-        "control_model": (policy["model"], "application/octet-stream"),
-        "control_manifest": (policy["manifest"], "application/json"),
-    }
-    if transition := policy.get("transition"):
-        expected["transition_reference"] = (transition["reference"], "application/json")
-    roles = {"control_model", "control_manifest", "transition_reference"}
-    declared = {
-        (material["role"], material["sha256"], material["media_type"])
-        for material in entry["metadata"]["materials"]
-        if material["role"] in roles
-    }
-    installed = {
-        (role, payload_pins[Path(path).relative_to("payload").as_posix()], media_type)
-        for role, (path, media_type) in expected.items()
-    }
-    if declared != installed:
-        raise ValueError(f"Control policy materials differ from the Skill entry: {entry['entry_id']}")
+def verify_policy_contract(action, policy, payload_root):
+    kind = action["command"]["kind"]
+    if kind in ("transition", "manual_transition"):
+        expected = TRANSITION_POLICY_CONTRACT
+    elif kind in ("walk", "manual_walk"):
+        expected = WALK_POLICY_CONTRACT
+    else:
+        raise ValueError(f"Unsupported motion command kind for {action['id']}: {kind!r}")
+    manifest_rel = resolve_payload_member(policy.get("manifest"), label=f"Policy manifest for {action['id']}")
+    manifest_path = _check_confined_regular(
+        payload_root.resolve(strict=True), manifest_rel, f"Policy manifest for {action['id']}"
+    )
+    manifest = json_object(manifest_path.read_bytes())
+    if manifest.get("contract") != expected:
+        raise ValueError(
+            f"Control policy contract for {action['id']} differs from expected {expected}: {manifest.get('contract')!r}"
+        )
 
 
-def verified_motion_actions(actions, skill, report, reader_uid, control, payload_pins, payload_root):
+def verified_motion_actions(actions, skill, report, reader_uid, control, payload_root):
     catalog = report["skill_catalog"]
     digest = skill["library"]["sha256"]
     if (
@@ -464,16 +623,6 @@ def verified_motion_actions(actions, skill, report, reader_uid, control, payload
         for mode in control["control"]["modes"]
         if "policy" in (mode.get("tracking") or {})
     }
-    staged = {pin: payload_root / path for path, pin in payload_pins.items()}
-    for entry in entries.values():
-        metadata = entry["metadata"]
-        if metadata is None:
-            continue
-        for material in metadata["materials"]:
-            # stage_payload has already verified these installed bytes against each pin.
-            path = staged.get(material["sha256"])
-            if path is None or path.stat().st_size != material["size_bytes"]:
-                raise ValueError(f"Missing or mismatched {material['role']} material for {entry['entry_id']}")
     visible = []
     for action in actions:
         method = methods[action["method_id"], action["method_version"]]
@@ -493,8 +642,7 @@ def verified_motion_actions(actions, skill, report, reader_uid, control, payload
             or (matched[0].get("dispatch") or {}).get("mode") != action["control_mode"]
         ):
             raise ValueError(f"Selected device differs from the verified binding: {action['id']}")
-        if entry["metadata"] is not None:
-            verify_policy_materials(entry, policies[action["control_mode"]], payload_pins)
+        verify_policy_contract(action, policies[action["control_mode"]], payload_root)
         operations = set(method["operations"])
         if not {"start", "cancel"} <= operations:
             raise ValueError(f"Unsupported motion operations: {action['id']}")
