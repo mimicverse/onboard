@@ -68,7 +68,7 @@ class ProfilePathTests(unittest.TestCase):
             ):
                 for path, base in ((root / "profile.json", root), (bundled, root),
                                    (alias / bundled.relative_to(root), root),
-                                   (unsigned, unsigned.parent), (external, external.parent)):
+                                   (external, external.parent)):
                     with self.subTest(path=path):
                         resolved = launch.load_profile(path)
                         for name, member in profile["executables"].items():
@@ -79,12 +79,15 @@ class ProfilePathTests(unittest.TestCase):
                         self.assertEqual(resolved["skill"]["library"]["manifest"], str(base / "skills/library.pb"))
                         self.assertEqual(resolved["skill"]["library"]["entries"][0]["artifact"],
                                          str(base / "skills/walk.wasm"))
+                # Sealed mode rejects unsigned bundled profiles missing from SHA256SUMS.
+                with self.assertRaisesRegex(ValueError, "missing from SHA256SUMS"):
+                    launch.load_profile(unsigned, require_checksum=True)
                 bundled.write_bytes(data + b"\n")
                 with self.assertRaisesRegex(ValueError, "Bundled Simulation Profile SHA-256 differs"):
-                    launch.load_profile(bundled)
+                    launch.load_profile(bundled, require_checksum=True)
             with patch.object(launch, "CHECKOUT", root):
-                resolved = launch.load_profile(bundled)
-                self.assertEqual(resolved["executables"]["control"], str(bundled.parent / "bin/control"))
+                resolved = launch.load_profile(external)
+                self.assertEqual(resolved["executables"]["control"], str(external.parent / "bin/control"))
 
     def test_bundled_profile_cannot_redirect_to_another_profile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -233,20 +236,20 @@ class MotionActionTests(unittest.TestCase):
             self.assertEqual(actions[1]["command"], {"kind": "manual_transition" if manual else "transition"})
             self.assertEqual([bindings[name]["kind"] for name in ids], list(ids))
 
-        profile["payload"] = {"sha256": {"walk.json": "a" * 64, "transition.json": "b" * 64}}
+        payload_digests = {"walk.json": "a" * 64, "transition.json": "b" * 64}
         for action in profile["motion_actions"]:
             action["initial_pose"] = f"payload/{action['control_mode']}.json"
-        actions, _, _, poses = launch.project_motion_actions(profile, skill, modes, "installation")
+        actions, _, _, poses = launch.project_motion_actions(profile, skill, modes, "installation", payload_digests)
         for action in actions:
             name = action["control_mode"]
             self.assertEqual(poses[name], {"path": f"payload/{name}.json", "sha256": action["reset_pose_sha256"]})
-            self.assertEqual(action["reset_pose_sha256"], profile["payload"]["sha256"][f"{name}.json"])
+            self.assertEqual(action["reset_pose_sha256"], payload_digests[f"{name}.json"])
         for invalid in ("payload/../walk.json", "/walk.json", "payload/other.json"):
             with self.subTest(path=invalid), self.assertRaises(ValueError):
                 profile["motion_actions"][0]["initial_pose"] = invalid
-                launch.project_motion_actions(profile, skill, modes, "installation")
+                launch.project_motion_actions(profile, skill, modes, "installation", payload_digests)
         del profile["motion_actions"][0]["initial_pose"]
-        actions, _, _, poses = launch.project_motion_actions(profile, skill, modes, "installation")
+        actions, _, _, poses = launch.project_motion_actions(profile, skill, modes, "installation", payload_digests)
         self.assertNotIn("reset_pose_sha256", actions[0])
         self.assertEqual(set(poses), {"transition"})
 
@@ -277,11 +280,12 @@ class SimulationStartupTests(unittest.TestCase):
 
     def test_joint_only_projection_keeps_the_world_and_excludes_skill_authority(self):
         head = "gimbal/head.json"
+        payload_digests = {"scene/scene.json": "a", "pose.json": "b", head: "c"}
         profile = {
             "head_axes": f"payload/{head}",
             "scene": "payload/scene/scene.json",
             "initial_pose": "payload/pose.json",
-            "payload": {"sha256": {"scene/scene.json": "a", "pose.json": "b", head: "c"}},
+            "payload": {"directory": "payload"},
             "console": {"io_timeout_ms": 100},
             "motion": {
                 "machine": "machine", "reference_frame": "world", "reference_point": "body",
@@ -304,7 +308,9 @@ class SimulationStartupTests(unittest.TestCase):
             },
         }
         run = Path("/run/simulation")
-        control, skill, actions = launch.project(profile, run, run, 2001, enable_skill=False)
+        control, skill, actions = launch.project(
+            profile, run, run, 2001, payload_digests=payload_digests, enable_skill=False
+        )
         argv = launch.project_operator_joint(profile["operator_joint"], control, 2003)
         binding = control["control"]
         self.assertIsNone(skill)
@@ -337,9 +343,9 @@ class SimulationStartupTests(unittest.TestCase):
                 }],
             }]}],
         }
-        with_operator, skill, _ = launch.project(profile, run, run, 2001)
+        with_operator, skill, _ = launch.project(profile, run, run, 2001, payload_digests=payload_digests)
         profile.pop("operator_joint")
-        without_operator, skill_only, _ = launch.project(profile, run, run, 2001)
+        without_operator, skill_only, _ = launch.project(profile, run, run, 2001, payload_digests=payload_digests)
         self.assertEqual(without_operator["control"]["modes"], with_operator["control"]["modes"])
         self.assertEqual(without_operator["control"]["modes"][0]["scope"],
                          {"joints": {"resources": ["body_joint"]}})
@@ -376,6 +382,148 @@ class SimulationStartupTests(unittest.TestCase):
     def test_manual_walk_uses_task_control_without_a_joint_scope(self):
         self.check_console_startup(desktop=False, manual_walk=True)
 
+    def test_unsealed_dev_launch_uses_contract_check_and_auto_enables_bounded_simulation(self):
+        from simulation import qualification
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library_sha = "a" * 64
+            manifest_bytes = json.dumps({"contract": "onboard-walk-78x23-v1"}).encode()
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+            model_sha = hashlib.sha256(b"new-onnx").hexdigest()
+            report_path = root / "walk.verification.pb"
+            # VerificationReport: field 4 (passed=true), field 5 (motion_purpose=2 BoundedSimulationExecution)
+            report_path.write_bytes(b"\x20\x01\x28\x02")
+            skill = {
+                "limits": {"task_window_ms": 120_000},
+                "socket_path": "/tmp/skill.sock",
+                "library": {
+                    "sha256": library_sha,
+                    "entries": [
+                        {
+                            "id": "walk-entry",
+                            "verification": str(report_path),
+                            "evidence": "payload/evidence/walk.json",
+                        }
+                    ],
+                },
+                "principals": {str(os.getuid()): {"bindings": ["body"]}},
+                "task_methods": [{"method_id": "walk", "version": "1", "steps": [{"entry_id": "walk-entry"}]}],
+            }
+            control = {
+                "sockets": {"skill": "/tmp/control.sock"},
+                "control": {"modes": [{"name": "walking", "tracking": {"policy": {
+                    "model": "payload/models/walk.onnx",
+                    "manifest": "payload/models/walk.json",
+                }}}]},
+                "hardware": {},
+            }
+            actions = [{"id": "forward", "entry_id": "walk-entry", "method_id": "walk",
+                        "method_version": "1", "object": "robot", "goal": "Walk",
+                        "binding_id": "body", "control_mode": "walking",
+                        "command": {"kind": "manual_walk"}}]
+            profile = {
+                "schema_version": 1, "skill": skill,
+                "payload": {"directory": str(root / "payload")},
+                "executables": dict.fromkeys(("control", "skill", "console"), "/bin/true"),
+                "console": {"port": 17856, "io_timeout_ms": 100, "workers": 3, "control_idle_ms": 1_000},
+                "startup_timeout_ms": 100, "shutdown_timeout_ms": 100,
+                "state_directory": str(root / "state"), "runtime_directory": str(root),
+            }
+            seen_bounded: list[bool] = []
+
+            def stage_test_payload(_profile, run_dir, **_kwargs):
+                models_dir = run_dir / "payload/models"
+                models_dir.mkdir(parents=True, exist_ok=True)
+                (models_dir / "walk.onnx").write_bytes(b"new-onnx")
+                (models_dir / "walk.json").write_bytes(manifest_bytes)
+                return None, {"models/walk.onnx": model_sha, "models/walk.json": manifest_sha}
+
+            def check_skill(run, timeout, command, path, component):
+                configured = json.loads(path.read_bytes())
+                bounded = bool(configured.get("bounded_simulation", False))
+                seen_bounded.append(bounded)
+                # Mirror real Skill Runtime: manual_authorization_ms rejects BoundedSimulationExecution unless bounded=True
+                if not bounded:
+                    raise ValueError("Skill Runtime configuration rejected: invalid approved manual motion authority")
+                contract = {"id": "walk-contract", "sha256": "c" * 64}
+                binding = {"binding_id": "body", "object": "robot", "dispatch": {"mode": "walking"}}
+                step = {"entry_id": "walk-entry", "entry_sha256": "e" * 64, "binding_id": "body", "contract": contract}
+                return {"skill_catalog": {
+                    "schema_version": 1, "library_format_version": 2, "library": {"sha256": library_sha},
+                    "entries": [{
+                        "entry_id": "walk-entry", "entry_sha256": step["entry_sha256"], "contract": contract,
+                        "bindings": [binding], "execution_allowed": bounded,
+                        "verification": {"motion_purpose": "bounded_simulation_execution"},
+                        "metadata": {"display_name": "Walk", "maturity": "stable", "required_warnings": [], "materials": []},
+                    }],
+                    "task_methods": [{
+                        "method_id": "walk", "version": "1", "steps": [step],
+                        "operations": ["start", "cancel", "update_target", "stop"], "execution_allowed": bounded,
+                    }],
+                }}
+
+            context = launch.LaunchContext(
+                profile=profile, run=root, state=root / "state",
+                control_uid=os.getuid(), console_uid=os.getuid(),
+                observer_cpus=None, enable_skill=True, skill_uid=os.getuid(), sealed=False,
+            )
+            with (
+                patch.object(launch, "stage_payload", side_effect=stage_test_payload),
+                patch.object(launch, "project", return_value=(control, skill, actions)),
+                patch.object(qualification, "collect_motion_selections", return_value=(root / "control.json", [])) as q_collect,
+                patch.object(launch, "qualify_motion_evidence") as q_evidence,
+                patch.object(launch, "qualify_managed_configuration", side_effect=check_skill),
+            ):
+                prepared = launch.prepare_launch(context, timeout=5.0, env={})
+            q_collect.assert_called_once()
+            q_evidence.assert_not_called()
+            self.assertEqual(seen_bounded, [True])
+            self.assertEqual(len(prepared.actions), 1)
+
+            # Non-bounded reports (QualifiedEffect=3) and malformed/symlink reports must fail closed.
+            self.assertFalse(qualification.uses_bounded_simulation_reports(skill, []))
+            for bad_payload in (
+                b"\x20\x01\x28\x03",  # QualifiedEffect (3), not BoundedSimulationExecution (2)
+                b"\x00\x00",  # illegal field number 0
+                b"\x28\x80",  # truncated varint
+                b"\x28" + b"\x80" * 9 + b"\x02",  # overflowing 10th-byte varint
+                b"\x0a\x05abc",  # truncated length-delimited field
+                b"\x28\x02\x2a\x01\x00",  # field 5 wrong wire type (len-delimited)
+                b"\x28\x02\x28\x02",  # duplicate field 5
+                b"\x33\x00",  # unsupported group wire type (3)
+            ):
+                report_path.write_bytes(bad_payload)
+                self.assertFalse(qualification.uses_bounded_simulation_reports(skill, actions), bad_payload)
+            report_path.write_bytes(b"\x20\x01\x28\x02")
+            self.assertTrue(qualification.uses_bounded_simulation_reports(skill, actions))
+
+            # Symlink verification report must be rejected (O_NOFOLLOW).
+            link_report = root / "walk.link.pb"
+            link_report.symlink_to(report_path)
+            symlink_skill = json.loads(json.dumps(skill))
+            symlink_skill["library"]["entries"][0]["verification"] = str(link_report)
+            self.assertFalse(qualification.uses_bounded_simulation_reports(symlink_skill, actions))
+
+            # Mixed bounded + non-bounded actions must NOT enable bounded_simulation.
+            other_report = root / "other.verification.pb"
+            other_report.write_bytes(b"\x20\x01\x28\x03")
+            mixed_skill = json.loads(json.dumps(skill))
+            mixed_skill["library"]["entries"].append({"id": "other-entry", "verification": str(other_report)})
+            mixed_actions = [*actions, {**actions[0], "id": "other", "entry_id": "other-entry"}]
+            self.assertFalse(qualification.uses_bounded_simulation_reports(mixed_skill, mixed_actions))
+
+            # Wrong manifest contract fails closed even in unsealed dev mode.
+            manifest_bytes = json.dumps({"contract": "onboard-transition-78x23-v1"}).encode()
+            with (
+                patch.object(launch, "stage_payload", side_effect=stage_test_payload),
+                patch.object(launch, "project", return_value=(control, skill, actions)),
+                patch.object(qualification, "collect_motion_selections", return_value=(root / "control.json", [])),
+                patch.object(launch, "qualify_managed_configuration", side_effect=check_skill),
+                self.assertRaisesRegex(ValueError, "Control policy contract"),
+            ):
+                launch.prepare_launch(context, timeout=5.0, env={})
+
     def check_console_startup(self, *, desktop, bounded_motion=True, report=None, manual_walk=False):
         origin = "http://127.0.0.1:17856/"
         ready = (origin + "\n").encode()
@@ -393,15 +541,12 @@ class SimulationStartupTests(unittest.TestCase):
                 }],
             }
             model_bytes = b"onnx"
-            manifest_bytes = b"{}"
+            manifest_bytes = json.dumps({"contract": "onboard-walk-78x23-v1"}).encode()
             model_sha = hashlib.sha256(model_bytes).hexdigest()
             manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
             profile = {
                 "schema_version": 1, "skill": skill,
-                "payload": {"sha256": {
-                    "models/walk.onnx": model_sha,
-                    "models/walk.json": manifest_sha,
-                }},
+                "payload": {"directory": str(root / "payload")},
                 "executables": dict.fromkeys(
                     ("control", "skill", "console"), "/bin/true",
                 ),
@@ -468,7 +613,7 @@ class SimulationStartupTests(unittest.TestCase):
                     self.assertEqual(argv, ["/bin/true", origin])
                 return types.SimpleNamespace(stdout=io.BytesIO(console_report))
 
-            def qualify(profile, control, installed, actions, run, timeout, env):
+            def qualify(profile, control, installed, actions, run, timeout, env, **_kwargs):
                 if bounded_motion:
                     installed["bounded_simulation"] = True
                 return root / "control.json", bounded_motion
@@ -488,22 +633,21 @@ class SimulationStartupTests(unittest.TestCase):
                                  "metadata": {
                                      "display_name": "Walk", "maturity": "stable",
                                      "required_warnings": [],
-                                     "materials": [
-                                         {"role": "control_model", "sha256": model_sha,
-                                          "media_type": "application/octet-stream", "size_bytes": len(model_bytes)},
-                                         {"role": "control_manifest", "sha256": manifest_sha,
-                                          "media_type": "application/json", "size_bytes": len(manifest_bytes)},
-                                     ],
+                                     "materials": [],
                                  }}],
                     "task_methods": [{"method_id": "walk", "version": "1", "steps": [step],
                                       "operations": ops, "execution_allowed": True}],
                 }}
 
-            def stage_test_payload(_profile, run_dir):
+            def stage_test_payload(_profile, run_dir, **_kwargs):
                 models_dir = run_dir / "payload/models"
                 models_dir.mkdir(parents=True, exist_ok=True)
                 (models_dir / "walk.onnx").write_bytes(model_bytes)
                 (models_dir / "walk.json").write_bytes(manifest_bytes)
+                return None, {
+                    "models/walk.onnx": model_sha,
+                    "models/walk.json": manifest_sha,
+                }
 
             if not launches:
                 result = self.assertRaisesRegex(RuntimeError, "configured loopback origin")
@@ -526,7 +670,7 @@ class SimulationStartupTests(unittest.TestCase):
                 patch.object(launch.Runtime, "check", launch.Runtime.signal_stop),
                 result,
             ):
-                launch.launch(profile)
+                launch.launch(profile, sealed=True, checksums={"profile.json": "0" * 64})
             stop.assert_called_once()
             self.assertEqual(check_skill.call_count, 1)
             self.assertEqual(check_console.call_count, int(manual_walk))
@@ -546,10 +690,16 @@ class PayloadBoundaryTests(unittest.TestCase):
         self.scene = self.source / "scene/scene.json"
         self.scene.parent.mkdir()
         self.scene.write_bytes(b"scene")
-        digest = hashlib.sha256(self.scene.read_bytes()).hexdigest()
+        self.scene_digest = hashlib.sha256(self.scene.read_bytes()).hexdigest()
         self.profile = {
             "scene": "payload/scene/scene.json",
-            "payload": {"directory": str(self.source), "sha256": {"scene/scene.json": digest}},
+            "payload": {"directory": str(self.source)},
+            "control": {"control": {"modes": [
+                {"name": "quadrupedal_walk", "tracking": {"policy": {
+                    "model": "payload/models/quadrupedal_walk/model.onnx",
+                    "manifest": "payload/models/quadrupedal_walk/manifest.json",
+                }}},
+            ]}},
         }
         fake = types.ModuleType("simulation.mujoco.scene_assets")
 
@@ -576,8 +726,9 @@ class PayloadBoundaryTests(unittest.TestCase):
 
     def test_stages_locked_scene(self):
         run = Path(self.workspace.name) / "run"
-        launch.stage_payload(self.profile, run)
+        _, digests = launch.stage_payload(self.profile, run)
         self.assertEqual((run / "payload/scene/scene.json").read_bytes(), b"scene")
+        self.assertEqual(digests["scene/scene.json"], self.scene_digest)
 
     def test_rejects_payload_root_symlink(self):
         outside = Path(self.workspace.name) / "outside"
@@ -595,36 +746,81 @@ class PayloadBoundaryTests(unittest.TestCase):
         self.scene.unlink()
         self.scene.parent.rmdir()
         self.source.joinpath("scene").symlink_to(outside, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "outside its source"):
+        with self.assertRaisesRegex(ValueError, "opened safely"):
             launch.stage_payload(self.profile, Path(self.workspace.name) / "run")
 
     def test_rejects_payload_member_symlink(self):
         member = self.source / "model.bin"
-        member.write_bytes(b"model")
-        self.profile["payload"]["sha256"]["model.bin"] = hashlib.sha256(b"model").hexdigest()
-        member.unlink()
         member.symlink_to(self.scene)
         with self.assertRaisesRegex(ValueError, "opened safely"):
             launch.stage_payload(self.profile, Path(self.workspace.name) / "run")
 
-    def test_rejects_missing_payload_member(self):
-        self.profile["payload"]["sha256"]["model.bin"] = "0" * 64
+    def test_sealed_mode_rejects_missing_or_tampered_payload_member(self):
+        checksums = {
+            "payload/scene/scene.json": self.scene_digest,
+            "payload/model.bin": hashlib.sha256(b"expected").hexdigest(),
+        }
         with self.assertRaisesRegex(ValueError, "unavailable"):
-            launch.stage_payload(self.profile, Path(self.workspace.name) / "run")
-
-    def test_rejects_payload_digest_change(self):
-        member = self.source / "model.bin"
-        member.write_bytes(b"model")
-        self.profile["payload"]["sha256"]["model.bin"] = hashlib.sha256(b"expected").hexdigest()
+            launch.stage_payload(self.profile, Path(self.workspace.name) / "run-missing", checksums=checksums)
+        (self.source / "model.bin").write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
-            launch.stage_payload(self.profile, Path(self.workspace.name) / "run")
+            launch.stage_payload(self.profile, Path(self.workspace.name) / "run-tampered", checksums=checksums)
+        (self.source / "model.bin").write_bytes(b"expected")
+        _, digests = launch.stage_payload(self.profile, Path(self.workspace.name) / "run-ok", checksums=checksums)
+        self.assertEqual(digests["model.bin"], checksums["payload/model.bin"])
+
+    def test_models_dir_overrides_flat_and_nested_layouts_and_fails_closed(self):
+        orig_dir = self.source / "models/quadrupedal_walk"
+        orig_dir.mkdir(parents=True)
+        (orig_dir / "model.onnx").write_bytes(b"old-onnx")
+        (orig_dir / "manifest.json").write_bytes(b'{"contract":"onboard-walk-78x23-v1"}')
+
+        flat_dir = Path(self.workspace.name) / "flat-models"
+        flat_dir.mkdir()
+        (flat_dir / "quadrupedal_walk.onnx").write_bytes(b"new-flat-onnx")
+        (flat_dir / "quadrupedal_walk.manifest.json").write_bytes(b'{"contract":"onboard-walk-78x23-v1","v":2}')
+        run_flat = Path(self.workspace.name) / "run-flat"
+        _, digests = launch.stage_payload(self.profile, run_flat, models_dir=flat_dir)
+        self.assertEqual((run_flat / "payload/models/quadrupedal_walk/model.onnx").read_bytes(), b"new-flat-onnx")
+        self.assertEqual(
+            digests["models/quadrupedal_walk/model.onnx"],
+            hashlib.sha256(b"new-flat-onnx").hexdigest(),
+        )
+
+        nested_dir = Path(self.workspace.name) / "nested-models"
+        (nested_dir / "quadrupedal_walk").mkdir(parents=True)
+        (nested_dir / "quadrupedal_walk/model.onnx").write_bytes(b"new-nested-onnx")
+        (nested_dir / "quadrupedal_walk/manifest.json").write_bytes(b'{"contract":"onboard-walk-78x23-v1","v":3}')
+        run_nested = Path(self.workspace.name) / "run-nested"
+        _, digests = launch.stage_payload(self.profile, run_nested, models_dir=nested_dir)
+        self.assertEqual((run_nested / "payload/models/quadrupedal_walk/model.onnx").read_bytes(), b"new-nested-onnx")
+        self.assertEqual(
+            digests["models/quadrupedal_walk/model.onnx"],
+            hashlib.sha256(b"new-nested-onnx").hexdigest(),
+        )
+
+        # Missing companion manifest fails closed; empty dir fails closed; sealed + models_dir fails closed.
+        (flat_dir / "quadrupedal_walk.manifest.json").unlink()
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            launch.stage_payload(self.profile, Path(self.workspace.name) / "run-bad", models_dir=flat_dir)
+        empty_dir = Path(self.workspace.name) / "empty-models"
+        empty_dir.mkdir()
+        with self.assertRaisesRegex(ValueError, "No matching policy overrides"):
+            launch.stage_payload(self.profile, Path(self.workspace.name) / "run-empty", models_dir=empty_dir)
+        with self.assertRaisesRegex(ValueError, "--sealed cannot be combined with --models-dir"):
+            launch.stage_payload(
+                self.profile,
+                Path(self.workspace.name) / "run-conflict",
+                checksums={"payload/scene/scene.json": self.scene_digest},
+                models_dir=nested_dir,
+            )
 
 
 class DesktopExperienceTests(unittest.TestCase):
     def test_bundled_overlay_profile_merges_base_and_verifies_both_checksums(self):
         base = {
             "executables": {"control": "bin/control", "console": "bin/console", "skill": "bin/skill"},
-            "payload": {"directory": "payload", "sha256": {"scene/scene.json": "a" * 64, "base.json": "b" * 64}},
+            "payload": {"directory": "payload"},
             "runtime_directory": "runtime",
             "state_directory": "state",
             "initial_pose": "payload/base.json",
@@ -636,7 +832,6 @@ class DesktopExperienceTests(unittest.TestCase):
         overlay = {
             "extends": "profile.json",
             "initial_pose": "payload/quadrupedal.json",
-            "payload": {"sha256": {"quadrupedal.json": "c" * 64}},
             "control": {"hardware": {"scenario": {"mode_actuation": {"walk": {"entry_targets_rad": {"hip": 0.1}}}}}},
             "skill": {"library": {"manifest": "payload/start-profiles/quadrupedal-home/library.pb", "entries": [{
                 "artifact": "skills/walk.wasm", "verification": "payload/start-profiles/quadrupedal-home/walk.verification.pb",
@@ -657,10 +852,9 @@ class DesktopExperienceTests(unittest.TestCase):
             )
             (root / "SHA256SUMS").write_text(sums, encoding="utf-8")
             with patch.object(launch, "CHECKOUT", root), patch.object(launch, "PACKAGED", True):
-                resolved = launch.load_profile(overlay_path)
+                resolved = launch.load_profile(overlay_path, require_checksum=True)
                 self.assertEqual(resolved["initial_pose"], "payload/quadrupedal.json")
-                self.assertEqual(resolved["payload"]["sha256"]["scene/scene.json"], "a" * 64)
-                self.assertEqual(resolved["payload"]["sha256"]["quadrupedal.json"], "c" * 64)
+                self.assertEqual(resolved["payload"], {"directory": str(root / "payload")})
                 self.assertEqual(resolved["control"]["hardware"]["scenario"]["mode_actuation"]["walk"],
                                  {"kp_gain": 1.0, "entry_targets_rad": {"hip": 0.1}})
                 self.assertEqual(resolved["skill"]["library"]["manifest"],
@@ -670,7 +864,7 @@ class DesktopExperienceTests(unittest.TestCase):
                 # Tampering with the base profile fails SHA-256 verification.
                 base_path.write_bytes(base_bytes + b"\n")
                 with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
-                    launch.load_profile(overlay_path)
+                    launch.load_profile(overlay_path, require_checksum=True)
 
                 # Chained inheritance is rejected.
                 chained = base | {"extends": "other.json"}
@@ -753,7 +947,7 @@ class DesktopExperienceTests(unittest.TestCase):
             "schema_version": 1,
             "scene": "payload/scene/scene.json",
             "initial_pose": "payload/pose.json",
-            "payload": {"sha256": {"scene/scene.json": "a" * 64, "pose.json": "b" * 64}},
+            "payload": {"directory": "payload"},
             "services": {"control_uid": 22001, "console_uid": 22003, "service_gid": 22000},
             "console": {"io_timeout_ms": 100, "port": 17857, "workers": 3, "control_idle_ms": 1000},
             "motion": {
@@ -796,7 +990,9 @@ class DesktopExperienceTests(unittest.TestCase):
         run = Path("/tmp/ob-run")
         sock = Path("/tmp/ob-sock")
         control, skill, _ = launch.project(
-            profile, run, run, uid, skill_uid=uid, socket_root=sock,
+            profile, run, run, uid,
+            payload_digests={"scene/scene.json": "a" * 64, "pose.json": "b" * 64},
+            skill_uid=uid, socket_root=sock,
             remap_console_principal=(22003, uid),
         )
         self.assertEqual(control["sockets"]["control"], str(sock / "control" / "control.sock"))
@@ -828,8 +1024,9 @@ class DesktopExperienceTests(unittest.TestCase):
     def test_qualify_motion_evidence_invokes_skill_runtime_for_linux_x86_64(self):
         profile = {
             "executables": {"control": "/opt/bin/control", "skill": "/opt/bin/skill"},
-            "payload": {"sha256": {"evidence/walk.json": "e" * 64}},
+            "payload": {"directory": "payload"},
         }
+        payload_digests = {"evidence/walk.json": "e" * 64}
         skill = {
             "library": {
                 "manifest": "/opt/skills/library.pb",
@@ -849,7 +1046,9 @@ class DesktopExperienceTests(unittest.TestCase):
             patch.object(qualification, "collect_motion_selections", return_value=(Path("/tmp/control.json"), motions)),
             patch.object(qualification, "check_configuration", return_value=b'{"bounded_motion": true}') as check,
         ):
-            _, bounded = qualification.qualify_motion_evidence(profile, {}, skill, actions, Path("/tmp/run"), 5.0, {})
+            _, bounded = qualification.qualify_motion_evidence(
+                profile, {}, skill, actions, Path("/tmp/run"), 5.0, {}, payload_digests=payload_digests
+            )
         self.assertTrue(bounded)
         self.assertTrue(skill["bounded_simulation"])
         self.assertEqual(check.call_args.args[0], ["/opt/bin/skill", "check-motion-evidence", "--target", "linux-x86_64"])
@@ -952,11 +1151,15 @@ class DesktopExperienceTests(unittest.TestCase):
             launch.main(["--prepare-motion-request", "--no-cpu-isolation"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--list-poses", "--single-joint-only"])
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            launch.main(["--models-dir", "/tmp/models", "--single-joint-only"])
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            launch.main(["--sealed", "--prepare-motion-request"])
 
     def test_full_skill_profile_never_silently_downgrades_to_single_joint(self):
         broken_skill_profile = {
             "executables": {"control": "bin/control", "console": "bin/console"},
-            "payload": {"directory": "payload", "sha256": {}},
+            "payload": {"directory": "payload"},
             "runtime_directory": "runtime",
             "state_directory": "state",
             "operator_joint": {"mode": "single_joint"},
@@ -991,6 +1194,135 @@ class DesktopExperienceTests(unittest.TestCase):
             )
             self.assertNotIn("skill", resolved_explicit)
             self.assertIn("operator_joint", resolved_explicit)
+
+    def test_models_dir_and_sealed_hardening(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "scene").mkdir(parents=True)
+            (source / "models").mkdir(parents=True)
+            (source / "scene/scene.json").write_bytes(b"scene")
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "walk.onnx").write_bytes(b"onnx")
+            (models_dir / "walk.manifest.json").write_bytes(b"{}")
+
+            # 1. Path traversal or scene injection in override targets fails closed.
+            for bad_target in ("payload/../../evil.onnx", "payload/scene/injected.onnx", "payload/scene/scene.json"):
+                profile = {
+                    "scene": "payload/scene/scene.json",
+                    "payload": {"directory": str(source)},
+                    "control": {"control": {"modes": [{
+                        "name": "walk",
+                        "tracking": {"policy": {"model": bad_target, "manifest": "payload/models/m.json"}},
+                    }]}},
+                }
+                with self.assertRaises(ValueError):
+                    launch.stage_payload(profile, root / "run-bad", stage_scene=lambda *_: None, models_dir=models_dir)
+
+            # 2. Dangling symlink in --models-dir fails closed instead of silently skipping.
+            dangling_dir = root / "dangling"
+            dangling_dir.mkdir()
+            (dangling_dir / "walk.onnx").symlink_to(root / "does-not-exist.onnx")
+            good_profile = {
+                "scene": "payload/scene/scene.json",
+                "payload": {"directory": str(source)},
+                "control": {"control": {"modes": [{
+                    "name": "walk",
+                    "tracking": {"policy": {"model": "payload/models/walk.onnx", "manifest": "payload/models/walk.json"}},
+                }]}},
+            }
+            with self.assertRaises(ValueError):
+                launch.stage_payload(good_profile, root / "run-dangle", stage_scene=lambda *_: None, models_dir=dangling_dir)
+
+            # 3. Conflicting shared transition reference overrides fail closed.
+            shared_dir = root / "shared"
+            shared_dir.mkdir()
+            for mode in ("b2q", "q2b"):
+                (shared_dir / f"{mode}.onnx").write_bytes(b"onnx")
+                (shared_dir / f"{mode}.manifest.json").write_bytes(b"{}")
+                (shared_dir / f"{mode}.reference.json").write_bytes(mode.encode())
+            shared_profile = {
+                "scene": "payload/scene/scene.json",
+                "payload": {"directory": str(source)},
+                "control": {"control": {"modes": [
+                    {
+                        "name": "b2q",
+                        "tracking": {"policy": {
+                            "model": "payload/models/b2q.onnx",
+                            "manifest": "payload/models/b2q.json",
+                            "transition": {"reference": "payload/models/reference.json"},
+                        }},
+                    },
+                    {
+                        "name": "q2b",
+                        "tracking": {"policy": {
+                            "model": "payload/models/q2b.onnx",
+                            "manifest": "payload/models/q2b.json",
+                            "transition": {"reference": "payload/models/reference.json"},
+                        }},
+                    },
+                ]}},
+            }
+            with self.assertRaisesRegex(ValueError, "Conflicting --models-dir overrides"):
+                launch.stage_payload(shared_profile, root / "run-shared", stage_scene=lambda *_: None, models_dir=shared_dir)
+
+            # 4. sealed=True without checksums fails closed at launch() and prepare_device_projection().
+            with self.assertRaisesRegex(ValueError, "verified SHA256SUMS"):
+                launch.launch({"schema_version": 1}, sealed=True)
+
+            # 5. --sealed on explicit start-profile path reads SHA256SUMS from release root strictly.
+            rel = root / "release"
+            sp = rel / "payload/start-profiles/bipedal-home/profile.json"
+            sp.parent.mkdir(parents=True)
+            sp.write_text('{"console":{"port":54875},"skill":{}}', encoding="utf-8")
+            (rel / "SHA256SUMS").write_text("not-a-valid-sha256-line\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                launch.main(["--sealed", "--profile", str(sp)])
+            digest = hashlib.sha256(sp.read_bytes()).hexdigest()
+            (rel / "SHA256SUMS").write_text(
+                f"{digest}  payload/start-profiles/bipedal-home/profile.json\n", encoding="utf-8"
+            )
+            with (
+                patch.object(launch, "load_profile", return_value={"console": {"port": 54875}, "skill": {}}),
+                patch.object(launch, "launch") as run_launch,
+            ):
+                launch.main(["--sealed", "--profile", str(sp)])
+            self.assertTrue(run_launch.call_args.kwargs["sealed"])
+            self.assertEqual(
+                run_launch.call_args.kwargs["checksums"],
+                {"payload/start-profiles/bipedal-home/profile.json": digest},
+            )
+
+            # 6. --models-dir supports self-contained zero-command transitions with entry_poses.json.
+            sc_dir = root / "sc-models"
+            (sc_dir / "recovery").mkdir(parents=True)
+            (sc_dir / "recovery/model.onnx").write_bytes(b"sc-onnx")
+            (sc_dir / "recovery/manifest.json").write_bytes(b'{"contract":"onboard-transition-78x23-v1"}')
+            (sc_dir / "recovery/entry_poses.json").write_bytes(b'{"schema_version":1,"poses":[]}')
+            sc_profile = {
+                "scene": "payload/scene/scene.json",
+                "payload": {"directory": str(source)},
+                "control": {"control": {"modes": [{
+                    "name": "recovery",
+                    "tracking": {"policy": {
+                        "model": "payload/models/recovery/model.onnx",
+                        "manifest": "payload/models/recovery/manifest.json",
+                        "entry": {"poses_file": "payload/models/recovery/entry_poses.json"},
+                        "transition": {"tracking_angular_speed_rad_per_s": 8.0},
+                    }},
+                }]}},
+            }
+            sc_run = root / "run-sc"
+            _, sc_digests = launch.stage_payload(
+                sc_profile, sc_run, stage_scene=lambda *_: None, models_dir=sc_dir
+            )
+            self.assertEqual((sc_run / "payload/models/recovery/model.onnx").read_bytes(), b"sc-onnx")
+            self.assertEqual(
+                (sc_run / "payload/models/recovery/entry_poses.json").read_bytes(),
+                b'{"schema_version":1,"poses":[]}',
+            )
+            self.assertIn("models/recovery/entry_poses.json", sc_digests)
 
 
 if __name__ == "__main__":

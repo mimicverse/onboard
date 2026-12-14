@@ -5,13 +5,12 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import fcntl
 import json
 import os
 from pathlib import Path
 import select
-import shutil
 import signal
 import stat
 import sys
@@ -48,8 +47,11 @@ from simulation.profiles import (
     load_profile_document as _load_profile_document,
     milliseconds,
     packaged_realtime_relay,
+    profile_bundle_location,
+    read_strict_checksums,
     realtime_credentials,
     realtime_settings,
+    resolve_payload_member,
     resolve_pose_profile,
     resolve_profile_paths,
     stage_payload,
@@ -69,6 +71,7 @@ from simulation.qualification import (
     collect_motion_selections,
     qualify_camera_provider,
     qualify_managed_configuration,
+    qualify_motion_contracts,
     qualify_motion_evidence,
     qualify_realtime,
     qualify_s2_host,
@@ -118,10 +121,15 @@ def load_profile(
     path: Path,
     *,
     prepare_request: bool = False,
+    packaged_sums: dict[str, str] | None = None,
     require_checksum: bool = False,
     single_joint_only: bool = False,
 ):
-    profile, base_dir = load_profile_document(path, require_checksum=require_checksum)
+    profile, base_dir = load_profile_document(
+        path,
+        packaged_sums=packaged_sums,
+        require_checksum=require_checksum,
+    )
     return resolve_profile_paths(
         profile,
         base_dir,
@@ -183,11 +191,18 @@ class LaunchContext:
     remap_console_principal: dict[str, Any] | None = None
     control_identity: dict[str, Any] | None = None
     skill_identity: dict[str, Any] | None = None
+    sealed: bool = False
+    checksums: dict[str, str] | None = None
+    models_dir: Path | None = None
 
 
 def prepare_device_projection(
     context: LaunchContext,
-) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]], list[str]]:
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]], list[str], dict[str, str]]:
+    if context.sealed and context.models_dir is not None:
+        raise ValueError("--sealed cannot be combined with --models-dir")
+    if context.sealed and context.checksums is None:
+        raise ValueError("--sealed requires verified SHA256SUMS checksums")
     profile = context.profile
     run = context.run
     required = None
@@ -195,10 +210,22 @@ def prepare_device_projection(
         paths = [profile["scene"], profile["initial_pose"], head_asset(profile)]
         if camera := camera_provider_settings(profile):
             paths.append(camera["config"])
-        required = {Path(path).relative_to("payload") for path in paths if path is not None}
-    scene = stage_payload(profile, run) if required is None else stage_payload(profile, run, required=required)
+        required = {
+            resolve_payload_member(path, label="Simulation payload member", allow_scene_json=True)
+            for path in paths
+            if path is not None
+        }
+    stage_kwargs: dict[str, Any] = {}
+    if required is not None:
+        stage_kwargs["required"] = required
+    if context.checksums is not None:
+        stage_kwargs["checksums"] = context.checksums
+    if context.models_dir is not None:
+        stage_kwargs["models_dir"] = context.models_dir
+    scene, payload_digests = stage_payload(profile, run, **stage_kwargs)
     reader = os.getuid() if context.console_uid is None else context.console_uid
     project_kwargs: dict[str, Any] = {
+        "payload_digests": payload_digests,
         "robot_preview": (scene, reader),
         "enable_skill": context.enable_skill,
         "skill_uid": context.skill_uid,
@@ -228,7 +255,7 @@ def prepare_device_projection(
         if operator is not None
         else []
     )
-    return control, skill, actions, operator_argv
+    return control, skill, actions, operator_argv, payload_digests
 
 
 def prepare_launch(
@@ -239,12 +266,19 @@ def prepare_launch(
 ) -> PreparedLaunch:
     profile = context.profile
     run = context.run
-    control, skill, actions, operator_argv = prepare_device_projection(context)
+    control, skill, actions, operator_argv, payload_digests = prepare_device_projection(context)
     if skill is None:
         control_path = write_json(run / "control.json", control)
         return PreparedLaunch(control, operator_argv, actions, control_path, None, None, None, {})
 
-    host = project_s2_host(profile, skill, run, context.s2_identity, socket_root=context.socket_root)
+    host = project_s2_host(
+        profile,
+        skill,
+        run,
+        context.s2_identity,
+        payload_digests=payload_digests,
+        socket_root=context.socket_root,
+    )
     skill_binary = Path(profile["executables"]["skill"])
     if not skill_binary.is_absolute():
         raise ValueError("The Simulation Profile requires an absolute Skill executable path")
@@ -256,19 +290,22 @@ def prepare_launch(
                 share(directory, group, 0o750)
                 for name in files:
                     share(Path(directory) / name, group, 0o440)
+    if context.sealed:
+        qualify_kwargs: dict[str, Any] = {"payload_digests": payload_digests}
+        if context.control_identity is not None or context.skill_identity is not None:
+            qualify_kwargs["control_identity"] = context.control_identity
+            qualify_kwargs["skill_identity"] = context.skill_identity
         control_path, _ = qualify_motion_evidence(
-            profile,
-            control,
-            skill,
-            actions,
-            run,
-            timeout,
-            env,
-            control_identity=context.control_identity,
-            skill_identity=context.skill_identity,
+            profile, control, skill, actions, run, timeout, env, **qualify_kwargs
         )
     else:
-        control_path, _ = qualify_motion_evidence(profile, control, skill, actions, run, timeout, env)
+        contract_kwargs: dict[str, Any] = {"payload_digests": payload_digests}
+        if context.control_identity is not None:
+            contract_kwargs["control_identity"] = context.control_identity
+        control_path = qualify_motion_contracts(
+            profile, control, skill, actions, run, timeout, env, **contract_kwargs
+        )
+
     skill_path = write_json(run / "skill.json", skill)
     if context.skill_identity is not None:
         share(skill_path, context.skill_identity["group"], 0o440)
@@ -278,9 +315,7 @@ def prepare_launch(
     else:
         report = qualify_managed_configuration(run, timeout, [skill_binary], skill_path, "Skill Runtime")
     reader_uid = os.getuid() if context.console_uid is None else context.console_uid
-    actions = verified_motion_actions(
-        actions, skill, report, reader_uid, control, profile["payload"]["sha256"], run / "payload"
-    )
+    actions = verified_motion_actions(actions, skill, report, reader_uid, control, run / "payload")
     if host is not None:
         host_command, host_path, _ = host
         qualify_s2_host(
@@ -472,7 +507,18 @@ def _signal_handlers(handler):
             signal.signal(event, prior)
 
 
-def launch(profile: dict, *, voice_config: Path | None = None) -> None:
+def launch(
+    profile: dict,
+    *,
+    voice_config: Path | None = None,
+    sealed: bool = False,
+    checksums: dict[str, str] | None = None,
+    models_dir: Path | None = None,
+) -> None:
+    if sealed and models_dir is not None:
+        raise ValueError("--sealed cannot be combined with --models-dir")
+    if sealed and checksums is None:
+        raise ValueError("--sealed requires verified SHA256SUMS checksums")
     if profile["schema_version"] != 1:
         raise ValueError("Unsupported Simulation Profile version")
     independent_operator = "operator_joint" in profile
@@ -550,6 +596,9 @@ def launch(profile: dict, *, voice_config: Path | None = None) -> None:
             startup_timeout,
             env,
             enable_skill=enable_skill,
+            sealed=sealed,
+            checksums=checksums,
+            models_dir=models_dir,
         )
         if group is not None:
             for shared in (control_runtime, run / "payload"):
@@ -680,6 +729,9 @@ def _prepare_launch_checked(
     env: dict[str, str],
     *,
     enable_skill: bool,
+    sealed: bool = False,
+    checksums: dict[str, str] | None = None,
+    models_dir: Path | None = None,
 ) -> PreparedLaunch:
     """Prepare the launch strictly for the declared capability mode (never silently downgrade)."""
     context = LaunchContext(
@@ -697,6 +749,9 @@ def _prepare_launch_checked(
         remap_console_principal=ids.remap_console_principal,
         control_identity=ids.control,
         skill_identity=ids.skill,
+        sealed=sealed,
+        checksums=checksums,
+        models_dir=models_dir,
     )
     if enable_skill:
         service_directory(state / "skill", ids.skill, 0o700, exist_ok=True)
@@ -891,7 +946,7 @@ def prepare_motion_request(profile: dict, *, capture_readbacks: Path | None = No
     with TemporaryDirectory(prefix="ob-request-") as directory:
         run = Path(directory)
         with control_environment(profile, run) as (env, _):
-            control, skill, actions, _ = prepare_device_projection(
+            control, skill, actions, _, payload_digests = prepare_device_projection(
                 LaunchContext(
                     profile=profile,
                     run=run,
@@ -911,6 +966,7 @@ def prepare_motion_request(profile: dict, *, capture_readbacks: Path | None = No
                 run,
                 milliseconds(profile["startup_timeout_ms"]),
                 env,
+                payload_digests=payload_digests,
                 capture_readbacks=capture_readbacks,
             )
             entries = {entry["id"]: entry for entry in skill["library"]["entries"]}
@@ -975,6 +1031,19 @@ def main(argv=None) -> None:
         action="store_true",
         help="Explicitly start in single-joint-only mode without Skill Runtime",
     )
+    integrity = parser.add_mutually_exclusive_group()
+    integrity.add_argument(
+        "--models-dir",
+        type=Path,
+        metavar="DIR",
+        default=None,
+        help="Override one or more ONNX policy models and manifests directly for dev/acceptance testing",
+    )
+    integrity.add_argument(
+        "--sealed",
+        action="store_true",
+        help="Enforce strict release-seal verification (top-level SHA256SUMS + motion evidence qualification)",
+    )
     args = parser.parse_args(argv)
     if args.capture_readbacks is not None and not args.prepare_motion_request:
         raise ValueError("--capture-readbacks can only be used with --prepare-motion-request")
@@ -987,6 +1056,10 @@ def main(argv=None) -> None:
         raise ValueError("--no-cpu-isolation cannot be combined with --list-poses or --prepare-motion-request")
     if args.single_joint_only and (args.list_poses or args.prepare_motion_request):
         raise ValueError("--single-joint-only cannot be combined with --list-poses or --prepare-motion-request")
+    if args.models_dir is not None and (args.list_poses or args.prepare_motion_request or args.single_joint_only):
+        raise ValueError("--models-dir cannot be combined with --list-poses, --prepare-motion-request, or --single-joint-only")
+    if args.sealed and (args.list_poses or args.prepare_motion_request):
+        raise ValueError("--sealed cannot be combined with --list-poses or --prepare-motion-request")
     base_profile = default_profile if args.profile is None else args.profile
     if args.list_poses:
         if args.pose is not None:
@@ -994,7 +1067,6 @@ def main(argv=None) -> None:
         for pose in available_poses(base_profile.parent):
             print(pose)
         return
-    bundled_request = PACKAGED and args.profile is None
     if args.pose is not None:
         if args.profile is not None and args.profile.parts[-4:-2] == ("payload", "start-profiles"):
             raise ValueError("Pass either --pose NAME or an explicit start-profile path in --profile")
@@ -1003,14 +1075,22 @@ def main(argv=None) -> None:
         profile_path = base_profile
     if args.prepare_motion_request:
         request = prepare_motion_request(
-            load_profile(profile_path, prepare_request=True, require_checksum=bundled_request),
+            load_profile(profile_path, prepare_request=True),
             capture_readbacks=args.capture_readbacks,
         )
         print(json.dumps(request, sort_keys=True, allow_nan=False))
     else:
+        checksums = None
+        if args.sealed:
+            if PACKAGED and args.profile is None:
+                release_root = CHECKOUT
+            else:
+                _, release_root, _ = profile_bundle_location(profile_path)
+            checksums = read_strict_checksums(release_root / "SHA256SUMS")
         profile = load_profile(
             profile_path,
-            require_checksum=bundled_request,
+            packaged_sums=checksums,
+            require_checksum=args.sealed,
             single_joint_only=args.single_joint_only,
         )
         has_skill = profile.get("skill") is not None
@@ -1020,13 +1100,26 @@ def main(argv=None) -> None:
             raise ValueError(
                 "Full-skill launch requires a Skill configuration; pass --single-joint-only for single-motor control"
             )
-        mode_label = "full-skill" if has_skill else "single-joint-only (explicit)"
+        if not has_skill:
+            mode_label = "single-joint-only (explicit)"
+        elif args.sealed:
+            mode_label = "full-skill (sealed)"
+        elif args.models_dir is not None:
+            mode_label = f"full-skill (dev/unsealed, models_dir={args.models_dir})"
+        else:
+            mode_label = "full-skill (dev/unsealed)"
         print(f"Launch mode: {mode_label}", flush=True)
         if args.port is not None:
             profile["console"]["port"] = args.port
         if args.no_cpu_isolation:
             profile["cpu_affinity"] = None
-        launch(profile, voice_config=args.voice_config)
+        launch(
+            profile,
+            voice_config=args.voice_config,
+            sealed=args.sealed,
+            checksums=checksums,
+            models_dir=args.models_dir,
+        )
 
 
 if __name__ == "__main__":

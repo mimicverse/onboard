@@ -26,26 +26,36 @@ from simulation.python_runtime import verify_sourceless_tree
 
 
 class SupplierRuntimeTests(unittest.TestCase):
-    def test_bundled_start_profile_requires_its_own_model_pin(self):
+    def test_bundled_start_profile_requires_staged_policy_files_and_rejects_payload_sha256(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             profile = root / "payload/start-profiles/quadrupedal-home/profile.json"
             profile.parent.mkdir(parents=True)
             model = root / "payload/policy.onnx"
             model.write_bytes(b"current model")
-            pin = sha256(model.read_bytes()).hexdigest()
+            manifest = root / "payload/manifest.json"
+            manifest.write_bytes(b"{}")
             scene = root / "payload/scene/scene.json"
             scene.parent.mkdir()
             scene.write_bytes(b"locked scene")
-            pins = {"policy.onnx": pin, "scene/scene.json": sha256(scene.read_bytes()).hexdigest()}
-            profile.write_text(json.dumps({"scene": "payload/scene/scene.json",
-                                           "payload": {"directory": "payload", "sha256": pins}}))
+            doc = {
+                "scene": "payload/scene/scene.json",
+                "payload": {"directory": "payload"},
+                "control": {"control": {"modes": [
+                    {"name": "walk", "tracking": {"policy": {
+                        "model": "payload/policy.onnx",
+                        "manifest": "payload/manifest.json",
+                    }}},
+                ]}},
+            }
+            profile.write_text(json.dumps(doc))
             validate_start_profile_payloads(root, tree_inventory(root))
-            model.write_bytes(b"updated model")
-            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload differs: policy.onnx"):
-                validate_start_profile_payloads(root, tree_inventory(root))
             model.unlink()
-            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload differs: policy.onnx"):
+            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload is missing: payload/policy.onnx"):
+                validate_start_profile_payloads(root, tree_inventory(root))
+            model.write_bytes(b"current model")
+            profile.write_text(json.dumps(doc | {"payload": {"directory": "payload", "sha256": {}}}))
+            with self.assertRaisesRegex(ValueError, "must not duplicate payload.sha256"):
                 validate_start_profile_payloads(root, tree_inventory(root))
 
     def test_bundled_start_profile_overlay_extends_root_profile_for_validation(self):
@@ -58,9 +68,7 @@ class SupplierRuntimeTests(unittest.TestCase):
             pose.write_bytes(b"pose")
             base = {
                 "scene": "payload/scene/scene.json",
-                "payload": {"directory": "payload", "sha256": {
-                    "scene/scene.json": sha256(scene.read_bytes()).hexdigest(),
-                }},
+                "payload": {"directory": "payload"},
             }
             (root / "profile.json").write_text(json.dumps(base))
             overlay = root / "payload/start-profiles/quadrupedal-home/profile.json"
@@ -68,11 +76,10 @@ class SupplierRuntimeTests(unittest.TestCase):
             overlay.write_text(json.dumps({
                 "extends": "profile.json",
                 "initial_pose": "payload/quadrupedal-home.json",
-                "payload": {"sha256": {"quadrupedal-home.json": sha256(pose.read_bytes()).hexdigest()}},
             }))
             validate_start_profile_payloads(root, tree_inventory(root))
-            pose.write_bytes(b"tampered")
-            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload differs: quadrupedal-home.json"):
+            pose.unlink()
+            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload is missing: payload/quadrupedal-home.json"):
                 validate_start_profile_payloads(root, tree_inventory(root))
 
     def test_rejects_deployment_voice_in_a_bundled_start_profile(self):
@@ -90,20 +97,17 @@ class SupplierRuntimeTests(unittest.TestCase):
     def test_bundled_start_profile_shares_startup_scene_contract(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
+            (root / "payload").mkdir(parents=True)
             path = root / "payload/start-profiles/other/profile.json"
             path.parent.mkdir(parents=True)
-            scene = "payload/scene/scene.json"
-            pins = {"scene/scene.json": "1" * 64}
             cases = (
-                (scene, {}, "locked scene"),
-                (scene, {"model.onnx": "2" * 64}, "locked scene"),
-                ("payload/model.onnx", pins, "locked scene"),
-                (scene, pins | {"scene/visual.stl": "2" * 64}, "declared by the scene manifest"),
+                ("payload/scene/scene.json", "locked scene"),
+                ("payload/model.onnx", "locked scene"),
             )
-            for location, inventory, message in cases:
-                with self.subTest(location=location, inventory=inventory):
-                    profile = {"scene": location, "payload": {"directory": "payload", "sha256": inventory}}
-                    path.write_text(json.dumps(profile))
+            for location, message in cases:
+                with self.subTest(location=location):
+                    profile = {"scene": location, "payload": {"directory": str(root / "payload")}}
+                    path.write_text(json.dumps({"scene": location, "payload": {"directory": "payload"}}))
                     with self.assertRaisesRegex(ValueError, message):
                         validate_start_profile_payloads(root, tree_inventory(root))
                     with self.assertRaisesRegex(ValueError, message):
@@ -208,7 +212,7 @@ class SupplierRuntimeTests(unittest.TestCase):
             camera_profile = {
                 "executables": executables | {"camera_provider": str(camera)},
                 "camera_provider": {"config": "payload/camera.json", "uid": 2003},
-                "payload": {"sha256": {"camera.json": "e" * 64}},
+                "payload": {"directory": "payload"},
             }
 
             def stage_camera(name):
@@ -291,30 +295,28 @@ class OnnxRuntimeNoticeTests(unittest.TestCase):
                 "runtime/ort-license": b"license",
                 "runtime/ort-notices": b"third-party notices",
             }
-            inventory = {}
             for member, content in files.items():
                 path = source / member
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content)
-                inventory[member] = sha256(content).hexdigest()
             profile = {
                 "control": {"control": {"device": {"policy_setup": {"runtime": "payload/runtime/ort.so"}}}},
-                "payload": {"directory": str(source), "sha256": inventory},
+                "payload": {"directory": str(source)},
                 "scene": "payload/scene/scene.json",
             }
 
-            stage_payload(profile, package, stage_scene=lambda *_: None)
-            validate_onnx_runtime_payload(package, profile)
+            _, staged_digests = stage_payload(profile, package, stage_scene=lambda *_: None)
+            validate_onnx_runtime_payload(package, profile, staged_digests)
             for member in ("runtime/ort-license", "runtime/ort-notices"):
                 self.assertEqual((package / "payload" / member).read_bytes(), files[member])
                 with self.subTest(member=member):
-                    pin = inventory.pop(member)
-                    with self.assertRaisesRegex(ValueError, f"locked ONNX Runtime notice: {member}"):
-                        validate_onnx_runtime_payload(package, profile)
-                    inventory[member] = pin
+                    pin = staged_digests.pop(member)
+                    with self.assertRaisesRegex(ValueError, f"staged ONNX Runtime notice: {member}"):
+                        validate_onnx_runtime_payload(package, profile, staged_digests)
+                    staged_digests[member] = pin
                     (package / "payload" / member).write_bytes(b" \n")
-                    with self.assertRaisesRegex(ValueError, f"locked ONNX Runtime notice: {member}"):
-                        validate_onnx_runtime_payload(package, profile)
+                    with self.assertRaisesRegex(ValueError, f"staged ONNX Runtime notice: {member}"):
+                        validate_onnx_runtime_payload(package, profile, staged_digests)
                     (package / "payload" / member).write_bytes(files[member])
 
 
@@ -355,7 +357,7 @@ class SceneProjectionTests(unittest.TestCase):
             scene = source / "scene/scene.json"
             profile = {
                 "scene": "payload/scene/scene.json",
-                "payload": {"directory": str(source), "sha256": {"description/manifest.json": projection_pin}},
+                "payload": {"directory": str(source)},
             }
             package = root / "package"
 
@@ -363,7 +365,6 @@ class SceneProjectionTests(unittest.TestCase):
                 scene.write_text(json.dumps({"schema_version": 1, "assets": assets, "source": {
                     "description": origin | {"manifest_sha256": projection_pin},
                 }}))
-                profile["payload"]["sha256"]["scene/scene.json"] = sha256(scene.read_bytes()).hexdigest()
                 verified = read_description_projection(geometry, projection_pin)
                 stage_payload(profile, output, stage_scene=partial(stage_scene_files, projection=(geometry, *verified)),
                               description_manifest=verified[0])

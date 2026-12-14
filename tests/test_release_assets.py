@@ -201,11 +201,7 @@ class ReleaseAssetsTest(unittest.TestCase):
                 'task_methods': [{'method_id': 'walk', 'version': '1', 'manual_authorization_ms': 2000,
                                   'steps': [{'entry_id': 'walk', 'binding_id': 'b1', 'allowed_targets': [velocity]}]}],
             },
-            'payload': {'sha256': {
-                'models/walk.onnx': release.digest(model_bytes),
-                'models/walk.json': release.digest(manifest_bytes),
-                'evidence/walk.json': release.digest(ev_bytes),
-            }},
+            'payload': {'directory': 'payload'},
         }
         profile_bytes = release.encoded(profile_obj)
 

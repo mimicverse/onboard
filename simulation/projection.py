@@ -48,13 +48,14 @@ def project_joint_observations(profile, skill, control, paths, run_binding, uid,
     return result
 
 
-def project_motion_actions(profile, skill, modes, run_binding):
+def project_motion_actions(profile, skill, modes, run_binding, payload_digests=None):
     selected = resolve_motion_methods(profile["motion_actions"], skill["task_methods"])
     entries = {entry["id"]: entry for entry in skill["library"]["entries"]}
     if len(entries) != len(skill["library"]["entries"]):
         raise ValueError("The installed Skill entries must have distinct IDs")
     resources = [axis["name"] for axis in profile["control"]["hardware"]["joints"]]
     actions, bindings, motion_bindings, reset_poses = {}, {}, {}, {}
+    digests = {} if payload_digests is None else payload_digests
     for work, action_id, method, step, mode, command in selected:
         entry_id = step["entry_id"]
         binding_id = step["binding_id"]
@@ -92,9 +93,9 @@ def project_motion_actions(profile, skill, modes, run_binding):
                 or pose == Path("payload")
             ):
                 raise ValueError(f"Invalid skill initial pose path: {action_id}")
-            digest = profile["payload"]["sha256"].get(pose.relative_to("payload").as_posix())
+            digest = digests.get(pose.relative_to("payload").as_posix())
             if not hex_digest(digest, 64):
-                raise ValueError(f"Skill initial pose requires a locked payload member: {action_id}")
+                raise ValueError(f"Skill initial pose requires a staged payload member: {action_id}")
             poses = reset_poses.setdefault(mode, {})
             poses.setdefault(digest, {"path": value, "sha256": digest})
             actions[action_id]["reset_pose_sha256"] = digest
@@ -115,6 +116,7 @@ def project(
     uid,
     observer_cpus=None,
     *,
+    payload_digests,
     robot_preview=None,
     enable_skill=True,
     skill_uid=None,
@@ -138,7 +140,7 @@ def project(
         raise ValueError("A simulation requires the staged scene and an explicit physical scenario")
     scene_path = Path(profile["scene"])
     scene_name = scene_path.relative_to("payload").as_posix()
-    scene_digest = profile["payload"]["sha256"][scene_name]
+    scene_digest = payload_digests[scene_name]
     hardware["scene"] = {"path": scene_path.as_posix(), "sha256": scene_digest}
     configured_modes = control["control"]["modes"]
     modes = {configured["name"]: configured for configured in configured_modes}
@@ -147,7 +149,7 @@ def project(
     if {"initial_pose", "reset_poses"} & hardware.keys() or "initial_pose" not in profile:
         raise ValueError("The simulation requires one top-level frozen initial pose")
     initial_path = Path(profile["initial_pose"])
-    initial_digest = profile["payload"]["sha256"][initial_path.relative_to("payload").as_posix()]
+    initial_digest = payload_digests[initial_path.relative_to("payload").as_posix()]
     hardware["initial_pose"] = {"path": initial_path.as_posix(), "sha256": initial_digest}
     runtime_control = socket_root / "control"
     runtime_skill = socket_root / "skill"
@@ -175,7 +177,7 @@ def project(
     scene_inputs = [scene_digest, initial_digest, hardware["scenario"]]
     if head := head_asset(profile):
         path = Path(head)
-        digest = profile["payload"]["sha256"][path.relative_to("payload").as_posix()]
+        digest = payload_digests[path.relative_to("payload").as_posix()]
         hardware["head_axes"] = {"path": path.as_posix(), "sha256": digest}
         scene_inputs.append({"head_axes_sha256": digest})
     if robot_preview is not None:
@@ -198,7 +200,9 @@ def project(
         hardware["scenario"].pop("mode_actuation", None)
         return control, None, []
 
-    actions, bindings, motion_bindings, reset_poses = project_motion_actions(profile, skill, modes, run_binding)
+    actions, bindings, motion_bindings, reset_poses = project_motion_actions(
+        profile, skill, modes, run_binding, payload_digests
+    )
     if reset_poses:
         hardware["reset_poses"] = reset_poses
         scene_inputs.append({"reset_poses": reset_poses})
@@ -369,7 +373,7 @@ def project_operator_joint(settings, control, uid, *, allow_shared_role_uid=Fals
     return argv
 
 
-def project_s2_host(profile, skill, run, identity, *, socket_root=None):
+def project_s2_host(profile, skill, run, identity, *, payload_digests, socket_root=None):
     if socket_root is None:
         socket_root = run
     decisions = [
@@ -395,8 +399,8 @@ def project_s2_host(profile, skill, run, identity, *, socket_root=None):
     def installed_path(value):
         path = Path(value)
         member = path.relative_to("payload").as_posix()
-        if member not in profile["payload"]["sha256"]:
-            raise ValueError("The S2 entry and authority must be locked simulation payload members")
+        if member not in payload_digests:
+            raise ValueError("The S2 entry and authority must be staged simulation payload members")
         return run / path
 
     node = Path(profile["executables"]["s2_node"])

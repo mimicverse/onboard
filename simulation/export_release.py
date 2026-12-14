@@ -40,15 +40,18 @@ from simulation.control_supply import (
 from simulation.identities import simulation_identities
 from simulation.profiles import (
     RELAY_MEMBER,
+    SCENE_MEMBER,
     camera_provider_settings,
     console_media_arguments,
     desktop_browser,
+    head_asset,
     merge_profile_overlay,
-    payload_members,
     require_deployment_voice,
     resolve_extends_path,
+    resolve_payload_member,
     resolve_profile_paths,
     stage_payload,
+    validate_payload_section,
 )
 from simulation.python_runtime import compile_modules, stage_python_dependencies, verify_sourceless_tree
 
@@ -269,16 +272,15 @@ read_scene(root / "payload/scene/scene.json", sys.argv[2])
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", command, root, digest, PYTHON_DIRECTORY], check=True)
 
 
-def validate_onnx_runtime_payload(root, profile):
+def validate_onnx_runtime_payload(root, profile, staged_digests):
     runtime = Path(profile["control"]["control"]["device"]["policy_setup"]["runtime"])
     member = runtime.relative_to("payload")
-    inventory = profile["payload"]["sha256"]
-    if member.as_posix() not in inventory:
-        raise ValueError("ONNX Runtime must be a locked simulation payload member")
+    if member.as_posix() not in staged_digests:
+        raise ValueError("ONNX Runtime must be a staged simulation payload member")
     for filename in ("ort-license", "ort-notices"):
         notice = member.with_name(filename)
-        if notice.as_posix() not in inventory or not (root / "payload" / notice).read_bytes().strip():
-            raise ValueError(f"Simulation release requires a nonempty locked ONNX Runtime notice: {notice}")
+        if notice.as_posix() not in staged_digests or not (root / "payload" / notice).read_bytes().strip():
+            raise ValueError(f"Simulation release requires a nonempty staged ONNX Runtime notice: {notice}")
 
 
 def read_start_profile(root, path, *, base_profile=None):
@@ -347,20 +349,67 @@ def tree_inventory(root):
 def validate_start_profile_payloads(root, inventory):
     for path in sorted((root / "payload/start-profiles").glob("*/profile.json")):
         profile = read_start_profile(root, path)
-        directory = Path(profile["payload"]["directory"])
-        if directory.is_absolute() or not directory.parts or ".." in directory.parts:
-            raise ValueError("Bundled start Profile requires an archive-relative payload directory")
+        directory = validate_payload_section(profile)
+        if directory != Path("payload"):
+            raise ValueError("Bundled start Profile requires payload.directory == 'payload'")
+        name = path.parent.name
+
+        def _require_member(raw: object, label: str, *, allow_scene_json: bool = False) -> Path:
+            rel = resolve_payload_member(raw, label=f"Bundled start Profile {name} {label}", allow_scene_json=allow_scene_json)
+            key = (directory / rel).as_posix()
+            if key not in inventory:
+                raise ValueError(f"Bundled start Profile {name} payload is missing: {raw}")
+            return rel
+
+        if Path(profile.get("scene", "")) != Path("payload") / SCENE_MEMBER:
+            raise ValueError(
+                f"Bundled start Profile {name} requires a locked scene manifest at payload/scene/scene.json"
+            )
+        if (directory / SCENE_MEMBER).as_posix() not in inventory:
+            raise ValueError(f"Bundled start Profile {name} is missing locked scene manifest")
+        if initial_pose := profile.get("initial_pose"):
+            _require_member(initial_pose, "initial_pose")
+        if head := head_asset(profile):
+            _require_member(head, "head_axes")
+        if camera := camera_provider_settings(profile):
+            _require_member(camera["config"], "camera_provider.config")
+        for action in profile.get("motion_actions", ()):
+            if action_pose := action.get("initial_pose"):
+                _require_member(action_pose, f"motion_actions[{action.get('id', '?')}].initial_pose")
+        device = ((profile.get("control") or {}).get("control") or {}).get("device") or {}
+        if policy_setup := device.get("policy_setup"):
+            runtime_rel = _require_member(policy_setup.get("runtime"), "policy_setup.runtime")
+            for notice in ("ort-license", "ort-notices"):
+                notice_key = (directory / runtime_rel.with_name(notice)).as_posix()
+                if notice_key not in inventory:
+                    raise ValueError(f"Bundled start Profile {name} is missing ONNX Runtime notice: {notice}")
+        if s2 := profile.get("s2_host"):
+            _require_member(s2.get("entry"), "s2_host.entry")
+            settings = s2.get("settings") or {}
+            _require_member(settings.get("authority_module"), "s2_host.settings.authority_module")
+            for extra in s2.get("read_files", ()):
+                _require_member(extra, "s2_host.read_files")
+        for mode in (profile.get("control") or {}).get("control", {}).get("modes", ()):
+            policy = (mode.get("tracking") or {}).get("policy")
+            if not isinstance(policy, dict):
+                continue
+            for key in ("model", "manifest"):
+                if key in policy:
+                    _require_member(policy[key], f"policy.{key}")
+            if (entry := policy.get("entry")) and isinstance(entry, dict) and "poses_file" in entry:
+                _require_member(entry["poses_file"], "policy.entry.poses_file")
+            if transition := policy.get("transition"):
+                if "reference" in transition:
+                    _require_member(transition["reference"], "policy.transition.reference")
         if library := (profile.get("skill") or {}).get("library"):
             if inventory.get(library["manifest"]) != library["sha256"]:
-                raise ValueError(f"Bundled start Profile {path.parent.name} Skill Library digest differs")
+                raise ValueError(f"Bundled start Profile {name} Skill Library digest differs")
             for entry in library["entries"]:
                 for field in ("artifact", "verification"):
                     if entry[field] not in inventory:
-                        raise ValueError(f"Bundled start Profile {path.parent.name} selects a missing {field}")
-        for member, expected in payload_members(profile).items():
-            key = (directory / member).as_posix()
-            if key not in inventory or inventory[key] != expected:
-                raise ValueError(f"Bundled start Profile {path.parent.name} payload differs: {member}")
+                        raise ValueError(f"Bundled start Profile {name} selects a missing {field}")
+                if evidence := entry.get("evidence"):
+                    _require_member(evidence, "evidence")
 
 
 def write_archive(root, output):
@@ -412,8 +461,6 @@ def export(args):
         raise ValueError("Supply the Description projection directory and manifest SHA-256 together")
     projection = None
     if args.description is not None:
-        if profile["payload"]["sha256"].get("description/manifest.json") != args.description_sha256:
-            raise ValueError("The Simulation Profile must lock the selected Description projection manifest")
         projection = (args.description, *read_description_projection(args.description, args.description_sha256))
     if (sys.platform != "linux" or os.uname().machine != "x86_64"
             or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)):
@@ -430,10 +477,15 @@ def export(args):
         if tree_inventory(wheels) != build["wheel_sha256"]:
             raise ValueError("Simulation release wheels differ from the Control supplier")
         stage_python_dependencies(root, wheels)
-        stage_payload(profile, root, stage_scene=partial(stage_scene_files, projection=projection),
-                      description_manifest=projection[1] if projection is not None else None)
-        verify_exported_scene(root, profile["payload"]["sha256"]["scene/scene.json"])
-        validate_onnx_runtime_payload(root, profile)
+        _, staged_digests = stage_payload(
+            profile,
+            root,
+            stage_scene=partial(stage_scene_files, projection=projection),
+            description_manifest=projection[1] if projection is not None else None,
+        )
+        scene_rel = Path(profile["scene"]).relative_to("payload").as_posix()
+        verify_exported_scene(root, staged_digests[scene_rel])
+        validate_onnx_runtime_payload(root, profile, staged_digests)
         profile["payload"]["directory"] = "payload"
         stage_library(root, profile["skill"]["library"], profile_path.parent, base_profile=profile)
         profile_bytes = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode()
@@ -446,7 +498,7 @@ def export(args):
             "profile_sha256": sha256_bytes(profile_bytes),
             "executables": artifacts,
             "scene": {"path": profile["scene"],
-                      "sha256": profile["payload"]["sha256"][Path(profile["scene"]).relative_to("payload").as_posix()]},
+                      "sha256": staged_digests[scene_rel]},
             "skill_library": {"path": profile["skill"]["library"]["manifest"],
                               "sha256": profile["skill"]["library"]["sha256"]},
         }

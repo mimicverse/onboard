@@ -453,16 +453,36 @@ def _verify_native_profile_and_skills(native, prefix, native_manifest, native_fi
     require(digest(native_profile_bytes) == native_manifest['profile_sha256'], 'Native Profile SHA-256 differs')
     native_profile = json_object(native_profile_bytes)
     require_deployment_voice(native_profile)
-    payload_pins = native_profile['payload']['sha256']
+    require(
+        isinstance(native_profile.get('payload'), dict)
+        and native_profile['payload'].get('directory') == 'payload'
+        and 'sha256' not in native_profile['payload'],
+        'Native Profile must use payload.directory == "payload" and omit legacy payload.sha256',
+    )
     for mode in native_profile['control']['control']['modes']:
         policy = (mode.get('tracking') or {}).get('policy')
         if policy:
             for key in ('model', 'manifest'):
-                rel = PurePosixPath(policy[key]).relative_to('payload').as_posix()
-                require(
-                    digest(member(native, prefix + 'payload/' + rel)) == payload_pins[rel],
-                    f'Native policy asset differs: {rel}',
-                )
+                raw = policy.get(key)
+                require(isinstance(raw, str), f'Invalid native policy {key} path: {raw!r}')
+                p = PurePosixPath(raw)
+                require(not p.is_absolute() and '..' not in p.parts and p.parts[:1] == ('payload',), f'Unsafe native policy {key} path: {raw!r}')
+                rel = p.relative_to('payload').as_posix()
+                require('payload/' + rel in native_files, f'Missing native policy asset: {rel}')
+            if (entry := policy.get('entry')) and isinstance(entry, dict) and 'poses_file' in entry:
+                raw = entry['poses_file']
+                require(isinstance(raw, str), f'Invalid native entry poses_file path: {raw!r}')
+                p = PurePosixPath(raw)
+                require(not p.is_absolute() and '..' not in p.parts and p.parts[:1] == ('payload',), f'Unsafe native entry poses_file path: {raw!r}')
+                rel = p.relative_to('payload').as_posix()
+                require('payload/' + rel in native_files, f'Missing native entry poses asset: {rel}')
+            if (transition := policy.get('transition')) and 'reference' in transition:
+                raw = transition['reference']
+                require(isinstance(raw, str), f'Invalid native transition reference path: {raw!r}')
+                p = PurePosixPath(raw)
+                require(not p.is_absolute() and '..' not in p.parts and p.parts[:1] == ('payload',), f'Unsafe native transition reference path: {raw!r}')
+                rel = p.relative_to('payload').as_posix()
+                require('payload/' + rel in native_files, f'Missing native transition reference: {rel}')
     lib_ref = native_profile['skill']['library']
     require(
         native_manifest['skill_library'] == {'path': lib_ref['manifest'], 'sha256': lib_ref['sha256']}
@@ -477,11 +497,6 @@ def _verify_native_profile_and_skills(native, prefix, native_manifest, native_fi
         for key in ('artifact', 'verification', 'evidence'):
             target_path = entry[key]
             require(target_path in native_files, f'Missing {key} member for {item.action_id}: {target_path}')
-        ev_rel = PurePosixPath(entry['evidence']).relative_to('payload').as_posix()
-        require(
-            digest(member(native, prefix + entry['evidence'])) == payload_pins[ev_rel],
-            f'Unpinned motion evidence: {ev_rel}',
-        )
 
 
 def _verify_native_checksums(native, prefix, native_files):
@@ -491,7 +506,14 @@ def _verify_native_checksums(native, prefix, native_files):
         require(digest(member(native, prefix + rel)) == expected_digest, f'Native archive checksum mismatch: {rel}')
     for rel in sorted(native_files):
         if PurePosixPath(rel).match('payload/start-profiles/*/profile.json'):
-            require_deployment_voice(json_object(member(native, prefix + rel)))
+            start_profile = json_object(member(native, prefix + rel))
+            require_deployment_voice(start_profile)
+            payload_cfg = start_profile.get('payload')
+            if isinstance(payload_cfg, dict):
+                require(
+                    'sha256' not in payload_cfg,
+                    f'Bundled start Profile {rel} must not duplicate payload.sha256',
+                )
 
 
 def publish_stage(stage, output, identity):
