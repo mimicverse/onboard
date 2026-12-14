@@ -800,7 +800,6 @@ def _build_console_argv(
             "--camera-label",
             "Simulation camera",
             "--local-camera-preview",
-            "--disable-robot-target",
             *media_argv,
         ]
     )
