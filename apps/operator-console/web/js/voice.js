@@ -97,6 +97,32 @@ export function formatToolOutcome(raw) {
   return "";
 }
 
+export function isVisibleVideoReady(video) {
+  if (!video || video.hidden || video.paused) return false;
+  if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false;
+  if (video.srcObject) {
+    return video.srcObject
+      .getVideoTracks()
+      .some((track) => track.readyState === "live" && !track.muted);
+  }
+  return Boolean(video.src) && video.videoWidth > 0 && video.videoHeight > 0;
+}
+
+export function summarizeVoiceBody(voiceBody, now = performance.now()) {
+  if (!voiceBody || now - voiceBody.observedAt > BROWSER_READ_TIMEOUT_MS || !voiceBody.value) {
+    return null;
+  }
+  const round = (vec, scale = 10) =>
+    Array.isArray(vec)
+      ? vec.map((n) => (Number.isFinite(n) ? Math.round(n * scale) / scale + 0 : null))
+      : null;
+  return {
+    p: round(voiceBody.value.position_m, 20),
+    g: round(voiceBody.value.projected_gravity),
+    q: round(voiceBody.value.orientation_wxyz),
+  };
+}
+
 export function initVoice() {
   const voice = element("voice-open");
   if (!voice || voice.disabled) return;
@@ -243,13 +269,12 @@ export function initVoice() {
 
   function visibleCamera() {
     if (phase === "off" || document.hidden || isConsoleChanged()) return undefined;
-    const video = cameraPanel?.querySelector("video:not([hidden])");
-    if (
-      video?.srcObject?.getVideoTracks().some((track) => track.readyState === "live" && !track.muted) &&
-      !video.paused &&
-      video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
-    ) {
-      return video;
+    const videos =
+      typeof cameraPanel?.querySelectorAll === "function"
+        ? cameraPanel.querySelectorAll("video:not([hidden])")
+        : [cameraPanel?.querySelector?.("video:not([hidden])")].filter(Boolean);
+    for (const video of videos) {
+      if (isVisibleVideoReady(video)) return video;
     }
     if (services.sampleRobotCamera) {
       return cameraPanel?.querySelector("canvas:not([hidden])") ?? undefined;
@@ -289,7 +314,7 @@ export function initVoice() {
     document.addEventListener("visibilitychange", syncSharing);
   }
 
-  async function sampleLaptopCamera(video) {
+  async function sampleVideoFrame(video) {
     const key = video.currentTime;
     if (key === lastFrame || !video.videoWidth || !video.videoHeight) return undefined;
     const { width, height } = scaledFrameSize(video.videoWidth, video.videoHeight);
@@ -307,7 +332,7 @@ export function initVoice() {
     if (!current()) return;
     const frame =
       source instanceof HTMLVideoElement
-        ? await sampleLaptopCamera(source)
+        ? await sampleVideoFrame(source)
         : await services.sampleRobotCamera?.(lastFrame, signal);
     if (!current() || frame?.jpeg?.type !== "image/jpeg" || frame.jpeg.size > (imageLimit / 4) * 3) {
       return;
@@ -377,6 +402,7 @@ export function initVoice() {
       context?.scope?.generation,
       context?.original,
       context?.run,
+      summarizeVoiceBody(services.voiceBody),
     ]);
   }
 

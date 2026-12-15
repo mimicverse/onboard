@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: &str = include_str!("../protocol-version");
 const _: () = assert!(VERSION.len() == 8);
-pub const STREAM_VERSION: &[u8; 8] = b"ONBRTS01";
+pub const STREAM_VERSION: &[u8; 8] = b"ONBRTS02";
 const _: () = assert!(VERSION.len() == STREAM_VERSION.len());
 
 pub const FRAME_CLIENT_JSON: u8 = 1;
@@ -116,12 +116,32 @@ pub struct ActiveRun {
     pub walk: Option<ActiveWalk>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyObservation {
-    pub position_m: [f64; 3],
-    pub orientation_wxyz: [f64; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation_wxyz: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_gravity: Option<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GimbalLimits {
+    pub yaw_deg: [f32; 2],
+    pub pitch_deg: [f32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_deg: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotorJointCapability {
+    pub joint: String,
+    pub min_rad: f64,
+    pub max_rad: f64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -131,7 +151,7 @@ pub struct ConversationContext {
     pub reply: String,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareCapabilities {
     #[serde(default)]
@@ -150,6 +170,12 @@ pub struct HardwareCapabilities {
     pub tactile: bool,
     #[serde(default)]
     pub system_status: bool,
+    /// Live gimbal limits when queried from Robot Control (replaces hardcoded schema bounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gimbal_limits: Option<GimbalLimits>,
+    /// Live single-joint control limits when queried from Robot Control.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motor_joints: Vec<MotorJointCapability>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -628,7 +654,7 @@ pub enum StreamServerEvent {
     },
 }
 
-/// Encode the 5-byte `ONBRTS01` frame header `[kind: u8][len: u32 big-endian]`
+/// Encode the 5-byte `ONBRTS02` frame header `[kind: u8][len: u32 big-endian]`
 /// if `payload_len` is within `STREAM_MAX_FRAME_BYTES`.
 pub fn encode_stream_header(kind: u8, payload_len: usize) -> Option<[u8; 5]> {
     if payload_len > STREAM_MAX_FRAME_BYTES {
@@ -640,7 +666,7 @@ pub fn encode_stream_header(kind: u8, payload_len: usize) -> Option<[u8; 5]> {
     Some(header)
 }
 
-/// Persistent, cancellation-safe incremental decoder for length-prefixed `ONBRTS01` frames:
+/// Persistent, cancellation-safe incremental decoder for length-prefixed `ONBRTS02` frames:
 /// `[kind: u8][len: u32 big-endian][payload: len bytes]`.
 ///
 /// Feed chunks from single-shot `AsyncReadExt::read` calls (which are cancellation-safe under
@@ -726,7 +752,9 @@ mod tests {
 
     #[test]
     fn protocol_version_matches_stream_header() {
+        assert_eq!(VERSION, "ONBRTS02");
         assert_eq!(VERSION.as_bytes(), STREAM_VERSION);
+        assert_ne!(STREAM_VERSION, b"ONBRTS01");
     }
 
     #[test]

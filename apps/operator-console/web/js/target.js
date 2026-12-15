@@ -6,10 +6,26 @@ SPDX-License-Identifier: GPL-3.0-only
 import { BROWSER_READ_TIMEOUT_MS, call, consoleFetch, element } from "./api.js";
 import { services } from "./bus.js";
 
+const DEFAULT_ROBOT_PORT = 8088;
+
+function isAllowedRobotHostname(hostname) {
+  if (/^\d+\.\d+\.\d+\.\d+$|^\[/.test(hostname)) return true;
+  if (hostname === "localhost") return true;
+  if (!hostname.endsWith(".local")) return false;
+  const prefix = hostname.slice(0, -".local".length);
+  return (
+    prefix.length > 0 &&
+    hostname.length <= 253 &&
+    prefix
+      .split(".")
+      .every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+  );
+}
+
 export function parseRobotTarget(raw) {
   const input = raw.trim();
   if (!input || /[\s?#@\\]/.test(input)) {
-    throw Error("Enter a robot IP, IP:port, or http(s):// address.");
+    throw Error("Enter a robot IP, localhost, .local host, IP:port, or http(s):// address.");
   }
   let candidate;
   if (/^https?:\/\//i.test(input)) {
@@ -18,8 +34,12 @@ export function parseRobotTarget(raw) {
     const bareIpv6 = !input.startsWith("[") && input.split(":").length > 2;
     const hostPort = bareIpv6 ? `[${input}]` : input;
     const explicitPort = !bareIpv6 && /:\d+$/.test(hostPort);
-    const scheme = explicitPort && !hostPort.endsWith(":443") ? "http" : "https";
-    candidate = `${scheme}://${hostPort}`;
+    if (explicitPort) {
+      const scheme = hostPort.endsWith(":443") ? "https" : "http";
+      candidate = `${scheme}://${hostPort}`;
+    } else {
+      candidate = `http://${hostPort}:${DEFAULT_ROBOT_PORT}`;
+    }
   }
   const address = new URL(candidate);
   if (
@@ -27,9 +47,9 @@ export function parseRobotTarget(raw) {
     (address.pathname && address.pathname !== "/") ||
     address.search ||
     address.hash ||
-    !/^\d+\.\d+\.\d+\.\d+$|^\[/.test(address.hostname)
+    !isAllowedRobotHostname(address.hostname)
   ) {
-    throw Error("Enter a robot IP, IP:port, or http(s):// address.");
+    throw Error("Enter a robot IP, localhost, .local host, IP:port, or http(s):// address.");
   }
   return address.origin;
 }
@@ -63,13 +83,11 @@ export function initTargetPicker() {
         throw Error("This is the current Console.");
       }
       const voiceBlocker = services.voiceSwitchBlocker();
-      if (voiceBlocker) throw Error(voiceBlocker);
+      if (voiceBlocker) {
+        throw Error(voiceBlocker);
+      }
       if (services.controlInUse()) {
-        throw Error(
-          element("control-scope")?.value === "joint"
-            ? "Use Release control to finish the motor session before switching."
-            : "Finish the control request, release the grant and close the session first.",
-        );
+        throw Error("Release control and close the active control session before switching.");
       }
       if (element("recording-start")?.disabled) {
         throw Error("Wait for the Recorder response before switching.");
@@ -86,8 +104,15 @@ export function initTargetPicker() {
           signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
         });
         if (!result.ok) {
+          let detail;
+          try {
+            detail = (await result.json())?.detail;
+          } catch {
+            detail = undefined;
+          }
           throw Error(
-            "Control handback is unconfirmed. Check the original operation on this target.",
+            detail ||
+              "Control handback is unconfirmed. Check the original operation on this target.",
           );
         }
       }
@@ -104,11 +129,21 @@ export function initTargetPicker() {
     }
   }
 
+  function isTrustedDiscoveredTarget(target) {
+    if (!target?.origin) return false;
+    if (target.current) return true;
+    try {
+      return parseRobotTarget(target.origin) === new URL(target.origin).origin;
+    } catch {
+      return false;
+    }
+  }
+
   function renderDiscovered(liveTargets) {
     const merged = [];
     const seen = new Set();
     for (const target of liveTargets) {
-      if (!target?.origin || seen.has(target.origin)) continue;
+      if (!isTrustedDiscoveredTarget(target) || seen.has(target.origin)) continue;
       if (target.kind === "robot" && !allowRobot) continue;
       seen.add(target.origin);
       merged.push(target);

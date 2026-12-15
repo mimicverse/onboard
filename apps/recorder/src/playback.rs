@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use onboard_robot_control_sdk::{JointPosition, JointWaypoint};
+use onboard_robot_control_sdk::{JointObservation, JointPosition, JointWaypoint};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
@@ -93,7 +93,7 @@ pub(crate) fn waypoints(
                     positions: positions
                         .into_values()
                         .map(|(joint, position_rad)| JointPosition {
-                            joint: joint.into(),
+                            joint,
                             position_rad,
                         })
                         .collect(),
@@ -129,7 +129,7 @@ pub(crate) fn waypoints(
     Ok(RawValue::from_string(String::from_utf8(output)?)?)
 }
 
-type Positions<'a> = BTreeMap<u8, (&'a str, f64)>;
+type Positions = BTreeMap<u8, (String, f64)>;
 
 pub(crate) struct TeachingCoverage<'a> {
     binding: &'a str,
@@ -152,7 +152,7 @@ impl<'a> TeachingCoverage<'a> {
         }
     }
 
-    pub fn observe<'event>(&mut self, event: &'event Event) -> Result<Option<Positions<'event>>> {
+    pub fn observe(&mut self, event: &Event) -> Result<Option<Positions>> {
         if event.payload["binding"].as_str() != Some(self.binding) {
             return Ok(None);
         }
@@ -186,7 +186,7 @@ impl<'a> TeachingCoverage<'a> {
                 if self.layout.is_empty() {
                     self.layout = positions
                         .iter()
-                        .map(|(&axis, (joint, _))| (axis, (*joint).into()))
+                        .map(|(&axis, (joint, _))| (axis, joint.clone()))
                         .collect();
                 }
                 ensure!(
@@ -194,7 +194,7 @@ impl<'a> TeachingCoverage<'a> {
                         && positions.iter().all(|(axis, (sample_joint, _))| self
                             .layout
                             .get(axis)
-                            .is_some_and(|joint| joint.as_str() == *sample_joint)),
+                            .is_some_and(|joint| joint == sample_joint)),
                     "Teaching joint layout changed within the range"
                 );
                 let time = event.time_ns.context("Missing teaching sample time")?;
@@ -224,34 +224,27 @@ impl<'a> TeachingCoverage<'a> {
     }
 }
 
-fn positions(samples: &Value) -> Result<Positions<'_>> {
+fn positions(samples: &Value) -> Result<Positions> {
+    let parsed: Vec<(u8, Option<String>, JointObservation)> =
+        serde_json::from_value(samples.clone()).context("Invalid teaching samples")?;
     let mut positions = BTreeMap::new();
     let mut joints = BTreeSet::new();
-    let samples = samples.as_array().context("Missing teaching samples")?;
-    for sample in samples {
-        let fields = sample.as_array().context("Invalid teaching joint sample")?;
-        let [axis, joint, observation] = fields.as_slice() else {
-            anyhow::bail!("Invalid teaching joint sample");
-        };
-        let axis = axis
-            .as_u64()
-            .and_then(|axis| u8::try_from(axis).ok())
-            .context("Invalid teaching axis")?;
+    for (axis, joint, observation) in parsed {
         let joint = joint
-            .as_str()
             .filter(|name| !name.is_empty())
             .context("Missing teaching joint name")?;
-        let measured = &observation["Measured"];
+        let JointObservation::Measured {
+            position_rad,
+            torque_enabled: false,
+            alarm: false,
+            ..
+        } = observation
+        else {
+            anyhow::bail!("Teaching sample does not have torque-off measured feedback");
+        };
+        let rad = position_rad.context("Missing teaching position")?;
         ensure!(
-            measured["torque_enabled"].as_bool() == Some(false)
-                && measured["alarm"].as_bool() == Some(false),
-            "Teaching sample does not have torque-off measured feedback"
-        );
-        let rad = measured["position_rad"]
-            .as_f64()
-            .context("Missing teaching position")?;
-        ensure!(
-            joints.insert(joint) && positions.insert(axis, (joint, rad)).is_none(),
+            joints.insert(joint.clone()) && positions.insert(axis, (joint, rad)).is_none(),
             "Teaching sample contains duplicate joints"
         );
     }

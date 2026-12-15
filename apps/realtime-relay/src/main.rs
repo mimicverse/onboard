@@ -236,3 +236,35 @@ fn hex_lower(bytes: &[u8]) -> String {
     }
     text
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn serve_rejects_legacy_onbrts01_protocol_version() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let endpoint = upstream::Endpoint::new(
+            "wss://example.invalid/realtime",
+            "fixture-model",
+            "alloy",
+            None,
+            None,
+        )
+        .unwrap();
+        let supplier = Arc::new(
+            upstream::Supplier::new(endpoint, "fixture-secret", Duration::from_millis(500))
+                .unwrap(),
+        );
+        client.write_all(b"ONBRTS01").await.unwrap();
+        let err = serve(server, supplier, Duration::from_millis(500))
+            .await
+            .expect_err("legacy ONBRTS01 handshake must be rejected by ONBRTS02 relay");
+        assert!(
+            err.to_string()
+                .contains("Unsupported Realtime relay protocol version"),
+            "unexpected error: {err:#}"
+        );
+    }
+}

@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { consumeNdjsonStream, parseServerMonotonicHeader } from "../operator-console/web/js/api.js";
 import { createRingBuffer, extractJointTelemetry, initMotorCurves } from "../operator-console/web/js/curves.js";
+import { initRobot } from "../operator-console/web/js/robot.js";
 import {
   formatElectrodeIndices,
   initSetupWizard,
@@ -121,7 +122,7 @@ function withFakeGlobals(dom, fetchImpl, fn) {
   let nextRaf = 1;
   globalThis.document = dom.doc;
   globalThis.window = dom.win;
-  globalThis.location = { host: "127.0.0.1:18050", protocol: "http:" };
+  globalThis.location = { host: "127.0.0.1:18050", protocol: "http:", origin: "http://127.0.0.1:18050" };
   globalThis.fetch = fetchImpl;
   globalThis.CustomEvent = class {
     constructor(type, init = {}) {
@@ -654,7 +655,7 @@ test("voice skill bridge reports typed rejected outcome on prepare HTTP 409 inst
   };
 
   await withFakeGlobals(dom, async () => new Response("{}"), async () => {
-    const { createVoiceBridge } = await import("../operator-console/web/js/skill/voice-bridge.js");
+    const { createVoiceBridge } = await import("../operator-console/web/js/skill/panel.js");
     const bridge = createVoiceBridge(store, callbacks);
     bridge.registerVoiceServices();
     const outcome = await services.runVoiceMotion(
@@ -1647,5 +1648,725 @@ test("counterexamples: delayed Setup TTL shows 0ms green, missing E-Stop state i
     );
     assert.equal(cancelledOutcome.ok, true);
     assert.equal(cancelledOutcome.status, "released");
+  });
+});
+
+test("wireSkillModules production wiring settles start, speed, zero-speed, readback, and 429 NotDispatched", async () => {
+  const dom = makeFakeDom([
+    "skill-panel",
+    "skill-select",
+    "skill-experimental-note",
+    "skill-start",
+    "skill-cancel",
+    "skill-text",
+    "skill-command",
+    "skill-command-submit",
+    "skill-recover",
+    "skill-retry",
+    "skill-task-state",
+    "skill-task-reason",
+    "skill-status",
+    "skill-diagnostic",
+    "skill-handback",
+    "skill-check-handback",
+    "skill-recover-release",
+    "skill-stage",
+    "skill-stage-history",
+    "skill-previous-cancellations",
+    "walk-speed",
+    "walk-speed-zero",
+    "walk-speed-adopted",
+    "walk-speed-status",
+    "walk-speed-forward",
+    "walk-speed-lateral",
+    "walk-speed-yaw",
+    "result",
+    "result-body",
+    "result-id",
+    "result-status",
+    "lookup-result",
+    "goal",
+    "revision",
+    "task-state",
+    "executions",
+    "execution-field",
+    "reason",
+    "task-diagnostic",
+    "pending-choices",
+    "motion-choices",
+    "handback-panel",
+    "handback-status",
+    "handback-summary",
+    "handback-executions",
+    "handback-receipts",
+    "check-handback",
+    "connection",
+    "task-id",
+    "original-id",
+    "lookup",
+    "lookup-error",
+    "lookup-mode",
+    "original-field",
+    "original-lookup",
+    "task-field",
+    "find",
+    "submit",
+  ]);
+  for (const id of ["pending-choices", "motion-choices"]) {
+    const el = dom.elements.get(id);
+    const div = dom.doc.createElement("div");
+    const heading = dom.doc.createElement("h2");
+    el.querySelector = (sel) => (sel === "div" ? div : heading);
+  }
+  dom.elements.get("result").hidden = true;
+  dom.elements.get("connection").dataset.state = "available";
+  dom.doc.hasFocus = () => true;
+  for (const id of ["walk-speed-forward", "walk-speed-lateral", "walk-speed-yaw"]) {
+    dom.elements.get(id).value = "0";
+  }
+  const outputs = new Map([
+    ['output[for="walk-speed-forward"]', dom.doc.createElement("output")],
+    ['output[for="walk-speed-lateral"]', dom.doc.createElement("output")],
+    ['output[for="walk-speed-yaw"]', dom.doc.createElement("output")],
+  ]);
+  const speedEl = dom.elements.get("walk-speed");
+  speedEl.contains = () => false;
+  speedEl.querySelector = (sel) => outputs.get(sel) ?? null;
+
+  let mode = "ok";
+  let stageExecId = 5001;
+  const fetchMock = async (path) => {
+    if (path === "/api/motion/start/prepare") {
+      return new Response(
+        JSON.stringify({
+          original: [9, 8, 7],
+          request: [4, 5, 6],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (path === "/api/motion/start/submit") {
+      if (mode === "429") {
+        return new Response(
+          JSON.stringify({
+            disposition: "NotDispatched",
+            detail: "busy preparing previous slot",
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ execution_id: stageExecId }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (path === "/api/motion/submit") {
+      return new Response(
+        JSON.stringify({ task_id: 9001, state: "Active" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (path === "/api/original/submission") {
+      return new Response(
+        JSON.stringify({
+          task_id: 9001,
+          revision: 1,
+          state: "Active",
+          method_id: "bipedal_walk",
+          executions: [5000],
+          next_step: 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (path === "/api/motion/start/original") {
+      return new Response(
+        JSON.stringify({
+          execution_id: stageExecId,
+          state: "Finished",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (path.startsWith("/api/task-handbacks/9001")) {
+      return new Response(
+        JSON.stringify({
+          task_id: 9001,
+          revision: 1,
+          executions: [
+            {
+              execution_id: 5000,
+              grant_owner: 5000,
+              status: "Active",
+              locomotion: {
+                mode: "bipedal_walk",
+                grant: "1",
+                device_generation: "9",
+                phase: "Walking",
+                last_adoption: {
+                  number: "3",
+                  transaction: { generation: "9", request: "4" },
+                  commanded_velocity: { forward_m_per_s: 0.25, lateral_m_per_s: 0, yaw_rad_per_s: 0 },
+                },
+                walk_control: {
+                  forward_m_per_s: [-0.4, 0.4],
+                  lateral_m_per_s: [-0.3, 0.3],
+                  yaw_rad_per_s: [-1.0, 1.0],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  let detailText = "stale";
+  await withFakeGlobals(dom, fetchMock, async () => {
+    const { wireSkillModules } = await import("../operator-console/web/js/skill/panel.js");
+    const { SkillStore, VOICE_STOP_NOT_SENT, collectSkillDom } = await import(
+      "../operator-console/web/js/skill/state.js"
+    );
+    const store = new SkillStore(collectSkillDom());
+    store.catalog.set("bipedal_walk", {
+      id: "bipedal_walk",
+      name: "Bipedal Walk",
+      control_mode: "bipedal_walk",
+      operations: ["set_velocity"],
+      command: {
+        kind: "manual_walk",
+        forward_m_per_s: [-0.4, 0.4],
+        lateral_m_per_s: [-0.3, 0.3],
+        yaw_rad_per_s: [-1.0, 1.0],
+      },
+    });
+    dom.elements.get("skill-select").value = "bipedal_walk";
+    store.checked = true;
+    store.lease = { token: "lease-1" };
+    store.support = {
+      mode: "bipedal_walk",
+      grant: "1",
+      device_generation: "9",
+      phase: "Walking",
+      last_adoption: {
+        number: "3",
+        transaction: { generation: "9", request: "4" },
+        commanded_velocity: { forward_m_per_s: 0.25, lateral_m_per_s: 0, yaw_rad_per_s: 0 },
+      },
+      walk_control: {
+        forward_m_per_s: [-0.4, 0.4],
+        lateral_m_per_s: [-0.3, 0.3],
+        yaw_rad_per_s: [-1.0, 1.0],
+      },
+    };
+
+    const { lifecycle, speedCtrl, execution } = wireSkillModules(store, {
+      display() {},
+      showRunDetail(t) {
+        detailText = t;
+      },
+      showStageHistory() {},
+      updateUI() {},
+    });
+
+    // 1. Start original manual run -> exercises sendOriginal + findOriginal + readSupport via production wiring.
+    store.original = {
+      original: [1, 2, 3],
+      action: "submit",
+      skill: "bipedal_walk",
+      request: [4, 5, 6],
+      manual: true,
+      pending: true,
+    };
+    const startOutcome = await execution.sendOriginal();
+    assert.equal(startOutcome.ok, true, "start must succeed via production wiring");
+    assert.equal(store.original.pending, false, "start must settle cleanly via production wiring");
+    assert.equal(store.task?.task_id, 9001);
+    const supportOutcome = await lifecycle.readSupport(store.task);
+    assert.equal(supportOutcome.ok, true, "readSupport must load locomotion walk_control");
+
+    // 2. Manual speed update (initialSpeedAttempt=true) + HTTP 429 NotDispatched rollback.
+    mode = "429";
+    store.message = VOICE_STOP_NOT_SENT;
+    speedCtrl.render();
+    const scope = speedCtrl.activeSpeedScope();
+    assert.ok(scope, "active speed scope must be available");
+    const res429 = await speedCtrl.enqueueSpeed(
+      scope,
+      { forward_m_per_s: 0.15, lateral_m_per_s: 0, yaw_rad_per_s: 0 },
+      false,
+    );
+    assert.equal(detailText, "", "enqueueSpeed must clear VOICE_STOP_NOT_SENT via showRunDetail");
+    assert.equal(res429.status, "rejected");
+    assert.equal(
+      store.original.manualStart?.disposition,
+      "NotDispatched",
+      "HTTP 429 NotDispatched with initialSpeedAttempt=true must preserve NotDispatched disposition",
+    );
+    assert.equal(store.original.manualStart?.pending, false);
+
+    // 3. Zero-speed update succeeds -> exercises sendStage (focusMode + settleStage + readSupport) + start/original readback.
+    mode = "ok";
+    stageExecId = 5001;
+    const resZero = await speedCtrl.enqueueSpeed(
+      scope,
+      { forward_m_per_s: 0, lateral_m_per_s: 0, yaw_rad_per_s: 0 },
+      true,
+    );
+    assert.equal(resZero.ok, true);
+    assert.equal(resZero.status, "adopted");
+    assert.equal(store.original.manualStart?.pending, false);
+    assert.equal(store.original.manualStart?.execution, 5001);
+
+    // 4. Direct sendStage(focusMode) + findOriginal readback calls setFocusTarget & settleStage without throwing.
+    stageExecId = 5002;
+    store.original = {
+      ...store.original,
+      manualStart: {
+        original: [9, 8, 7],
+        skill: "bipedal_walk",
+        request: [4, 5, 6],
+        velocity: false,
+        zero: false,
+        pending: true,
+      },
+    };
+    const stageOutcome = await execution.sendStage("bipedal_walk", false);
+    assert.equal(stageOutcome, "Admitted");
+    assert.equal(store.original.manualStart?.pending, false);
+    assert.equal(store.original.manualStart?.execution, 5002);
+    // Cancel active task refresh timer and flush microtasks cleanly inside fake globals.
+    clearTimeout(store.refreshTimer);
+    store.refreshTimer = undefined;
+    await new Promise((r) => setTimeout(r, 20));
+  });
+});
+
+test("ControlStore.cancelSlider immediately wakes waitForGimbal with no new telemetry", async () => {
+  const { ControlStore } = await import("../operator-console/web/js/control/store.js");
+  await withFakeGlobals(makeFakeDom([]), async () => new Response("{}"), async () => {
+    const store = new ControlStore({});
+    const session = { scope: "gimbal", binding: "sim/gimbal", grant: "1", gimbalGeneration: "1" };
+    store.session = session;
+    const epoch = store.sliderEpoch;
+    const started = performance.now();
+    const waiter = store.waitForGimbal(session, () => false, 2000, () => store.sliderEpoch === epoch);
+    setTimeout(() => store.cancelSlider(), 15);
+    const result = await waiter;
+    const elapsed = performance.now() - started;
+    assert.equal(result, undefined);
+    assert.ok(elapsed < 300, `cancelSlider must wake waitForGimbal immediately (took ${elapsed.toFixed(1)} ms)`);
+  });
+});
+
+test("call timeoutMs aborts stalled fetch and media camera toggle ignores stale probe after open-close-open", async () => {
+  const { call } = await import("../operator-console/web/js/api.js");
+  const { services } = await import("../operator-console/web/js/bus.js");
+  const { initMedia } = await import("../operator-console/web/js/media.js");
+
+  // Part A: call(..., { timeoutMs }) aborts a hanging fetch via real AbortSignal.
+  let seenSignal;
+  const domA = makeFakeDom([]);
+  await withFakeGlobals(
+    domA,
+    (_path, opts) => {
+      seenSignal = opts.signal;
+      return new Promise((_, reject) => {
+        opts.signal.addEventListener("abort", () => reject(opts.signal.reason), { once: true });
+      });
+    },
+    async () => {
+      const t0 = performance.now();
+      await assert.rejects(
+        () => call("/api/media/camera/health", { timeoutMs: 30 }),
+        (err) => err?.name === "TimeoutError",
+      );
+      assert.ok(seenSignal?.aborted, "fetch must receive a real AbortSignal aborted on timeoutMs");
+      assert.ok(performance.now() - t0 < 400, "timeoutMs must fire promptly");
+    },
+  );
+
+  // Part B: rapid open -> close -> open aborts probe #1 and never double-transfers canvas or clobbers preview #2.
+  const domB = makeFakeDom([
+    "camera-source",
+    "camera-panel",
+    "camera-source-status",
+    "camera-video",
+    "camera-toggle",
+    "camera-status",
+    "camera-sample",
+  ]);
+  const sourceEl = domB.elements.get("camera-source");
+  const panel = domB.elements.get("camera-panel");
+  const toggle = domB.elements.get("camera-toggle");
+  const statusEl = domB.elements.get("camera-status");
+  const sampleEl = domB.elements.get("camera-sample");
+  const videoEl = domB.elements.get("camera-video");
+  videoEl.hidden = true;
+  videoEl.pause = () => {};
+  videoEl.removeAttribute = () => {};
+  videoEl.load = () => {};
+  let transfers = 0;
+  const makeCanvas = () => {
+    const c = domB.doc.createElement("canvas");
+    c.hidden = true;
+    c.transferControlToOffscreen = () => {
+      transfers += 1;
+      if (transfers > 1) throw new Error("Canvas already transferred");
+      return { offscreen: transfers };
+    };
+    c.cloneNode = () => makeCanvas();
+    c.replaceWith = (next) => {
+      canvas = next;
+    };
+    return c;
+  };
+  let canvas = makeCanvas();
+  sourceEl.dataset.previewOrigin = "";
+  sourceEl.dataset.previewPanel = "camera-panel";
+  sourceEl.querySelector = (sel) => (sel === '[id$="-sample"]' ? sampleEl : null);
+  panel.querySelector = (sel) => {
+    if (sel === "button") return toggle;
+    if (sel === '[role="status"]') return statusEl;
+    if (sel === "canvas") return canvas;
+    return null;
+  };
+  domB.doc.querySelectorAll = (sel) => (sel === "[data-preview-origin]" ? [sourceEl] : []);
+
+  const prevWorker = globalThis.Worker;
+  const prevStopMainCamera = services.stopMainCamera;
+  let workerCount = 0;
+  globalThis.Worker = class FakeWorker {
+    constructor() {
+      workerCount += 1;
+      this.terminated = false;
+    }
+    postMessage() {}
+    terminate() {
+      this.terminated = true;
+    }
+  };
+  const probeSignals = [];
+  let resolveFirstProbe;
+  let probeCall = 0;
+  try {
+    await withFakeGlobals(
+      domB,
+      async (path, opts) => {
+        if (path.endsWith("/api/media/camera/health")) {
+          probeCall += 1;
+          probeSignals.push(opts.signal);
+          if (probeCall === 1) {
+            return await new Promise((resolve) => {
+              resolveFirstProbe = () =>
+                resolve(new Response(JSON.stringify({ codec: "NV12", connected: true }), { status: 200 }));
+            });
+          }
+          return new Response(JSON.stringify({ codec: "NV12", connected: true }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+      async () => {
+        initMedia();
+        toggle.click(); // Open #1 (probe #1 hangs)
+        await new Promise((r) => setTimeout(r, 10));
+        toggle.click(); // Close #1 -> must abort probe #1
+        assert.equal(probeSignals[0]?.aborted, true, "stopPreview must abort in-flight health probe");
+        toggle.click(); // Open #2 (probe #2 resolves immediately)
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(workerCount, 1, "Open #2 creates exactly one worker");
+        assert.equal(transfers, 1, "Canvas transferred once");
+        // Now resolve stale probe #1 late -> must be ignored without clobbering Open #2!
+        resolveFirstProbe();
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(workerCount, 1, "Stale probe #1 must not spawn a second worker");
+        assert.equal(transfers, 1, "Stale probe #1 must not re-transfer canvas");
+        assert.notEqual(
+          statusEl.dataset.state,
+          "unavailable",
+          "Stale probe #1 must not overwrite active preview #2 with unavailable",
+        );
+        toggle.click(); // Clean stop
+      },
+    );
+  } finally {
+    globalThis.Worker = prevWorker;
+    services.stopMainCamera = prevStopMainCamera;
+  }
+});
+
+test("initRobot resolves robot manifest, URDF, and paired mesh URLs against location.origin", async () => {
+  const dom = makeFakeDom(["robot-canvas", "robot-status", "robot-turn", "robot-pose-details", "robot-sample"]);
+  dom.elements.get("robot-canvas").getContext = () => ({});
+  const requested = [];
+  const prevDOMParser = globalThis.DOMParser;
+
+  const makeXmlNode = (localName, attrs = {}, children = []) => ({
+    localName,
+    children,
+    firstElementChild: children[0] ?? null,
+    getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+  });
+
+  globalThis.DOMParser = class {
+    parseFromString() {
+      const mesh = makeXmlNode("mesh", { filename: "meshes/base.stl" });
+      const geometry = makeXmlNode("geometry", {}, [mesh]);
+      const visual = makeXmlNode("visual", {}, [geometry]);
+      const link = makeXmlNode("link", { name: "base_link" }, [visual]);
+      return { documentElement: makeXmlNode("robot", {}, [link]) };
+    }
+  };
+
+  const fetchMock = async (url) => {
+    const href = String(url);
+    requested.push(href);
+    if (href === "http://127.0.0.1:18050/api/media/robot/manifest") {
+      return new Response(
+        JSON.stringify({
+          urdf: "robot.urdf",
+          meshes: ["meshes/base.stl"],
+          joints: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (href === "http://127.0.0.1:18050/api/media/robot/robot.urdf") {
+      return new Response("<robot/>", { status: 200, headers: { "Content-Type": "application/xml" } });
+    }
+    if (href === "http://127.0.0.1:18050/api/media/robot/meshes/base.stl") {
+      return new Response(new Uint8Array(84), {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    await withFakeGlobals(dom, fetchMock, async () => {
+      initRobot();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(requested, [
+        "http://127.0.0.1:18050/api/media/robot/manifest",
+        "http://127.0.0.1:18050/api/media/robot/robot.urdf",
+        "http://127.0.0.1:18050/api/media/robot/meshes/base.stl",
+      ]);
+      const statusText = dom.elements.get("robot-status").textContent;
+      assert.doesNotMatch(statusText, /Invalid URL/i);
+      assert.doesNotMatch(statusText, /outside the paired assets/i);
+    });
+  } finally {
+    globalThis.DOMParser = prevDOMParser;
+  }
+});
+
+test("Setup anchors gimbal receive TTL to server monotonic clock so delayed frames render stale", async () => {
+  const { initSetupWizard } = await import("../operator-console/web/js/setup.js");
+  const ids = [
+    "setup-connection",
+    "setup-body-status",
+    "setup-imu-status",
+    "setup-gimbal-status",
+    "setup-audio-status",
+    "setup-imu-tilt",
+    "setup-imu-gyro",
+    "setup-imu-gravity",
+    "setup-imu-gate",
+    "setup-torque-badge",
+    "setup-torque-detail",
+    "setup-joint-rows",
+    "setup-touch-panels",
+    "setup-touch-reset",
+  ];
+  const dom = makeFakeDom(ids);
+  const serverNow = Math.floor(performance.now()) + 20_000;
+  let streamController;
+  const fetchMock = async (path) => {
+    if (path.startsWith("/api/control/observations/stream")) {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            streamController = controller;
+            // Frame produced 90ms ago with a 50ms receive TTL -> already expired on arrival.
+            const delayed = {
+              connected: true,
+              server_monotonic_ms: serverNow - 90,
+              gimbal_recently_received: true,
+              gimbal_receive_valid_for_ms: 50,
+              gimbal: { state: 2, fault: 0 },
+            };
+            controller.enqueue(new TextEncoder().encode(`${JSON.stringify(delayed)}\n`));
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-ndjson",
+            "X-Server-Monotonic-Ms": String(serverNow),
+          },
+        },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  await withFakeGlobals(dom, fetchMock, async () => {
+    initSetupWizard();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      dom.elements.get("setup-gimbal-status").dataset.state,
+      "stale",
+      "Delayed gimbal frame past server-anchored TTL must never render available",
+    );
+    assert.equal(dom.elements.get("setup-gimbal-status").textContent, "Previous sample");
+
+    // A fresh frame on the same stream recovers to available, then expires cleanly.
+    const fresh = {
+      connected: true,
+      server_monotonic_ms: Math.floor(performance.now()) + 20_000,
+      gimbal_recently_received: true,
+      gimbal_receive_valid_for_ms: 40,
+      gimbal: { state: 2, fault: 0 },
+    };
+    streamController.enqueue(new TextEncoder().encode(`${JSON.stringify(fresh)}\n`));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(dom.elements.get("setup-gimbal-status").dataset.state, "available");
+    assert.equal(dom.elements.get("setup-gimbal-status").textContent, "State 2");
+
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(dom.elements.get("setup-gimbal-status").dataset.state, "stale");
+    try {
+      streamController?.close();
+    } catch {
+      // closed
+    }
+  });
+});
+
+test("Setup immediately revokes torque/IMU confirmation and aborts hanging stream on X-Console-Changed", async () => {
+  const { initSetupWizard } = await import("../operator-console/web/js/setup.js");
+  const { consoleFetch } = await import("../operator-console/web/js/api.js");
+
+  const dom = makeFakeDom([
+    "setup-connection",
+    "setup-body-status",
+    "setup-imu-status",
+    "setup-gimbal-status",
+    "setup-audio-status",
+    "setup-imu-tilt",
+    "setup-imu-gyro",
+    "setup-imu-gravity",
+    "setup-imu-gate",
+    "setup-torque-badge",
+    "setup-torque-detail",
+    "setup-joint-rows",
+    "setup-touch-panels",
+    "setup-touch-reset",
+    "console-reload",
+  ]);
+  const serverNow = Math.floor(performance.now()) + 20_000;
+  const goodFrame = {
+    connected: true,
+    feedback_fresh: true,
+    server_monotonic_ms: serverNow,
+    started: { binding: "m3.2-body", clock: { boot: "boot-1", ns: 1 } },
+    feedback: {
+      samples: [[1, "left_hip_pitch_joint", { Measured: { position_rad: 0.1, torque_enabled: false } }]],
+    },
+    torque_safety: {
+      state: "torque_off_confirmed",
+      label: "Torque off confirmed (1/1)",
+      detail: "All verified",
+      valid_for_ms: 120,
+      valid_until_ms: serverNow + 120,
+      binding: "m3.2-body",
+      boot: "boot-1",
+      generation: "1",
+      axes: [
+        {
+          id: 1,
+          joint: "left_hip_pitch_joint",
+          torque_state: "verified_off",
+          torque_label: "OFF (verified)",
+          valid_for_ms: 120,
+          valid_until_ms: serverNow + 120,
+          status_label: "OK",
+          fault: false,
+        },
+      ],
+    },
+    imu_gate: {
+      tilt_deg: 0.2,
+      gyro_norm_rad_s: 0.001,
+      projected_gravity: [0, 0, -1],
+      passed: true,
+      valid_for_ms: 120,
+      valid_until_ms: serverNow + 120,
+      label: "Level and stationary",
+    },
+  };
+
+  let streamSignal;
+  let streamController;
+  const fetchMock = async (path, opts) => {
+    if (path.startsWith("/api/control/observations/stream")) {
+      streamSignal = opts?.signal;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(new TextEncoder().encode(`${JSON.stringify(goodFrame)}\n`));
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-ndjson",
+            "X-Server-Monotonic-Ms": String(serverNow),
+          },
+        },
+      );
+    }
+    if (path === "/api/v1/system") {
+      return new Response(JSON.stringify({ ok: false }), {
+        status: 409,
+        headers: { "Content-Type": "application/json", "X-Console-Changed": "true" },
+      });
+    }
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  await withFakeGlobals(dom, fetchMock, async () => {
+    initSetupWizard();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(dom.elements.get("setup-torque-badge").dataset.state, "available");
+    assert.equal(dom.elements.get("setup-imu-gate").textContent, "Level and stationary");
+
+    // Another request sees X-Console-Changed: true while the old NDJSON stream is still hanging open.
+    await assert.rejects(() => consoleFetch("/api/v1/system"));
+
+    // IMMEDIATELY (before old stream closes and without waiting for TTL):
+    assert.equal(streamSignal?.aborted, true, "Hanging observation stream must be aborted immediately");
+    assert.equal(
+      dom.elements.get("setup-torque-badge").dataset.state,
+      "stale",
+      "Torque badge must immediately revoke to stale on X-Console-Changed",
+    );
+    assert.equal(dom.elements.get("setup-imu-gate").textContent, "Waiting");
+    assert.equal(
+      dom.elements.get("setup-joint-rows").children[0].children[0].textContent,
+      "Console restarted — reload page.",
+    );
+    try {
+      streamController?.close();
+    } catch {
+      // already aborted
+    }
   });
 });

@@ -5,6 +5,7 @@
 
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -118,6 +119,7 @@ def project(
     *,
     payload_digests,
     robot_preview=None,
+    extra_pose_readers=None,
     enable_skill=True,
     skill_uid=None,
     socket_root=None,
@@ -182,14 +184,23 @@ def project(
         scene_inputs.append({"head_axes_sha256": digest})
     if robot_preview is not None:
         scene, console_uid = robot_preview
-        hardware["robot_pose"] = {
+        pose_config = {
             "socket_path": str(runtime_control / "snapshots.sock"),
             "reader_uid": console_uid,
         }
+        if extra_pose_readers:
+            extras = sorted({reader for reader in extra_pose_readers if reader is not None and reader != console_uid})
+            if extras:
+                pose_config["extra_reader_uids"] = extras
+        hardware["robot_pose"] = pose_config
         joints = [axis["name"] for axis in hardware["joints"]]
-        if "head_axes" in hardware:
-            joints.extend(scene.simulation.get("gimbal_joints", ()))
-        write_json(run / "robot-preview.json", scene.preview_manifest("payload/scene", run_binding, joints))
+        gimbal_joints = tuple(scene.simulation.get("gimbal_joints", ())) if "head_axes" in hardware else ()
+        if gimbal_joints:
+            joints.extend(gimbal_joints)
+        write_json(
+            run / "robot-preview.json",
+            scene.preview_manifest("payload/scene", run_binding, joints, gimbal_joints=gimbal_joints),
+        )
     if skill is None:
         binding = control["control"]
         binding["modes"] = [modes[profile["operator_joint"]["mode"]]]
@@ -206,13 +217,6 @@ def project(
     if reset_poses:
         hardware["reset_poses"] = reset_poses
         scene_inputs.append({"reset_poses": reset_poses})
-    if "head_axes" in hardware:
-        for motion in bindings.values():
-            mode = modes[motion["mode"]]
-            scope = {"joints": {"resources": motion["resources"]}}
-            if mode["scope"] not in ("body", scope):
-                raise ValueError("Simulation locomotion requires the frozen body joint order")
-            mode["scope"] = scope
     control["control"]["sources"] = [
         profile["control_source"]
         | {
@@ -295,40 +299,172 @@ def project(
     return control, skill, actions
 
 
-def project_head_axes(control, run):
-    from simulation.mujoco.scene_assets import read_simulation_settings
+DEFAULT_CONSOLE_OBSERVATION = {
+    "capacity": 8,
+    "check_period": {"secs": 0, "nanos": 20_000_000},
+}
 
+
+def project_observations(control, uid, observation=None):
+    """Add an independent Body observation endpoint for Console without coupling to operator_joint."""
+    if uid is None:
+        raise ValueError("Console Body observations require a reader UID")
+    settings = DEFAULT_CONSOLE_OBSERVATION if observation is None else observation
+    if not isinstance(settings, dict) or settings.keys() != {"capacity", "check_period"}:
+        raise ValueError("Invalid Console joint observation settings")
+    binding = control["control"]
+    sockets = control["sockets"]
+    observation_socket = Path(sockets["control"]).with_name("console-observation.sock")
+    has_locomotion = bool(binding.get("device", {}).get("policy_setup")) and any(
+        isinstance((entry.get("tracking") or {}).get("policy"), dict)
+        and "teaching" not in entry["tracking"]["policy"]
+        for entry in binding["modes"]
+    )
+    permit = settings | {
+        "path": str(observation_socket),
+        "uid": uid,
+        "feedback": True,
+        "receipts": False,
+        "standby_feedback": {
+            "period": {"secs": 0, "nanos": 50_000_000},
+            "read_budget": {"secs": 0, "nanos": 35_000_000},
+        },
+    }
+    if has_locomotion:
+        permit["body_feedback"] = True
+    sockets["observations"].append(permit)
+    binding["observation_readers"] = binding.get("observation_readers", 0) + 1
+    return {
+        "socket": str(observation_socket),
+        "local_max_age_ms": 2500,
+    }
+
+
+def project_gimbal(control, run, state, console_uid, *, socket_root=None):
+    """Project an independent 3-axis simulated Gimbal runtime sharing the MuJoCo world with Body."""
+    if console_uid is None:
+        raise ValueError("Simulated gimbal requires a Console service identity")
+    if socket_root is None:
+        socket_root = run
     hardware = control["hardware"]
     head = hardware["head_axes"]
     contents = (run / head["path"]).read_bytes()
     if sha256_bytes(contents) != head["sha256"]:
         raise ValueError("The simulation head axes do not match the staged payload")
     axes = json.loads(contents)
-    scene = hardware["scene"]
-    head_names = read_simulation_settings(run / scene["path"], scene["sha256"]).get("gimbal_joints")
     if (
-        not isinstance(head_names, list)
-        or len(head_names) != 3
-        or not isinstance(axes, dict)
+        not isinstance(axes, dict)
         or axes.keys() != {"schema_version", "pitch", "yaw", "roll"}
+        or axes["schema_version"] != 1
     ):
         raise ValueError("The simulation requires three declared head actuators")
-    joints = hardware["joints"]
-    joint_ids = {joint["id"] for joint in joints}
-    available_ids = [axis for axis in range(256) if axis not in joint_ids][:3]
-    if len(available_ids) != 3:
-        raise ValueError("The simulation has no unused device IDs for the head axes")
-    hardware["joints"] = [
-        *joints,
-        *(
-            {"id": device_id, "name": name, "limits_rad": axes[axis]["range_rad"]}
-            for device_id, name, axis in zip(available_ids, head_names, ("pitch", "yaw", "roll"), strict=True)
-        ),
-    ]
-    return head_names
+
+    def axis_deg(axis_name: str) -> tuple[list[float], float]:
+        cfg = axes[axis_name]
+        lo_rad, hi_rad = cfg["range_rad"]
+        home_rad = cfg["home_rad"]
+        if not (
+            all(isinstance(v, (int, float)) and math.isfinite(v) for v in (lo_rad, hi_rad, home_rad))
+            and lo_rad < hi_rad
+            and lo_rad <= home_rad <= hi_rad
+        ):
+            raise ValueError(f"Invalid simulation head range for axis {axis_name}")
+        return [math.degrees(lo_rad), math.degrees(hi_rad)], math.degrees(home_rad)
+
+    pitch_deg, pitch_home = axis_deg("pitch")
+    yaw_deg, yaw_home = axis_deg("yaw")
+    roll_deg, roll_home = axis_deg("roll")
+
+    runtime_gimbal = socket_root / "gimbal"
+    persistent_gimbal = state / "gimbal"
+    gimbal_binding = f"{control['control']['identity']}/gimbal"
+    mode_name = "discrete"
+    observation_socket = runtime_gimbal / "observations.sock"
+    gimbal = {
+        "version": 2,
+        "runtime_directory": str(runtime_gimbal),
+        "persistent_directory": str(persistent_gimbal),
+        "sockets": {
+            "lock": str(runtime_gimbal / "lock"),
+            "control": str(runtime_gimbal / "control.sock"),
+            "skill": str(runtime_gimbal / "skill.sock"),
+            "management": str(runtime_gimbal / "manage.sock"),
+            "observations": [
+                {
+                    "path": str(observation_socket),
+                    "uid": console_uid,
+                    "feedback": True,
+                    "receipts": False,
+                    "capacity": 8,
+                    "check_period": {"secs": 0, "nanos": 10_000_000},
+                }
+            ],
+        },
+        "ledger": str(persistent_gimbal / "originals.sqlite"),
+        "supervisor_uid": control["supervisor_uid"],
+        "startup_budget": deepcopy(control["startup_budget"]),
+        "local_io_budget": deepcopy(control["local_io_budget"]),
+        "shutdown_check_period": deepcopy(control["shutdown_check_period"]),
+        "max_connections_per_endpoint": control["max_connections_per_endpoint"],
+        "control": {
+            "identity": gimbal_binding,
+            "observation_readers": 1,
+            "device": {"resource": "simulation-head"},
+            "modes": [
+                {
+                    "name": mode_name,
+                    "priority": 1,
+                    "preempts": [],
+                    "scope": {
+                        "yaw_deg": yaw_deg,
+                        "pitch_deg": pitch_deg,
+                        "body_joints": {
+                            "roll_deg": roll_deg,
+                            "max_report_age": {"secs": 1, "nanos": 0},
+                        },
+                    },
+                }
+            ],
+            "sources": [
+                {
+                    "uid": console_uid,
+                    "identity": "onboard-console",
+                    "generation": 1,
+                    "role": "independent",
+                    "modes": [mode_name],
+                }
+            ],
+        },
+        "hardware": {
+            "receipt_capacity": 65536,
+            "yaw_deg": yaw_deg,
+            "pitch_deg": pitch_deg,
+            "roll_deg": roll_deg,
+            "home_deg": [pitch_home, yaw_home, roll_home],
+        },
+    }
+    gimbal_path = write_json(run / "gimbal.json", gimbal)
+    hardware["gimbal_config"] = str(gimbal_path)
+    scope = {
+        "name": "gimbal",
+        "socket": gimbal["sockets"]["control"],
+        "binding": gimbal_binding,
+        "mode": mode_name,
+    }
+    observation = {
+        "socket": str(observation_socket),
+        "binding": gimbal_binding,
+    }
+    return gimbal, gimbal_path, scope, observation
 
 
-def project_operator_joint(settings, control, uid, *, allow_shared_role_uid=False):
+def project_operator_joint(
+    settings,
+    control,
+    uid,
+    *,
+    allow_shared_role_uid=False,
+):
     if not isinstance(settings, dict) or settings.keys() != {"mode", "source", "observation"}:
         raise ValueError("Invalid simulation operator joint settings")
     if uid is None:
@@ -355,22 +491,13 @@ def project_operator_joint(settings, control, uid, *, allow_shared_role_uid=Fals
     if mode is None or mode["scope"] != "joint" or mode.get("tracking") is not None:
         raise ValueError("Joint control requires a configured single-joint Control mode")
     sockets = control["sockets"]
-    observation_socket = Path(sockets["control"]).with_name("console-observation.sock")
-    sockets["observations"].append(
-        observation | {"path": str(observation_socket), "uid": uid, "feedback": True, "receipts": False}
-    )
     binding["sources"].append(source | {"uid": uid, "role": "independent", "modes": [mode["name"]]})
-    binding["observation_readers"] = binding.get("observation_readers", 0) + 1
-    argv = [
-        "--control-scope",
-        "joint",
-        sockets["control"],
-        binding["identity"],
-        mode["name"],
-        "--observation-socket",
-        observation_socket,
-    ]
-    return argv
+    return {
+        "name": "joint",
+        "socket": sockets["control"],
+        "binding": binding["identity"],
+        "mode": mode["name"],
+    }
 
 
 def project_s2_host(profile, skill, run, identity, *, payload_digests, socket_root=None):

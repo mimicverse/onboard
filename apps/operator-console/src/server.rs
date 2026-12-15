@@ -6,7 +6,7 @@
 
 use std::{
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -24,7 +24,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha1::{Digest as _, Sha1};
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_tungstenite::{
@@ -137,7 +137,7 @@ pub(crate) fn reply(status: u16, content_type: &'static str, body: Vec<u8>) -> H
     }
 }
 
-pub(crate) fn json_reply(status: u16, value: Value) -> HttpResponse {
+pub(crate) fn json_reply(status: u16, value: impl serde::Serialize) -> HttpResponse {
     let mut bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     bytes.push(b'\n');
     reply(status, "application/json", bytes)
@@ -152,9 +152,229 @@ pub(crate) fn authority(address: SocketAddr) -> String {
     address.strip_suffix(":80").unwrap_or(&address).to_owned()
 }
 
+fn format_host_port(host: &str, port: u16) -> String {
+    if port == 80 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+pub(crate) fn split_authority(authority: &str, default_port: u16) -> Option<(&str, u16)> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let p = tail.strip_prefix(':')?;
+            let parsed: u16 = p.parse().ok()?;
+            if parsed == 0 || parsed.to_string() != p {
+                return None;
+            }
+            parsed
+        };
+        Some((&authority[..addr.len() + 2], port))
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        let parsed: u16 = p.parse().ok()?;
+        if host.is_empty() || parsed == 0 || parsed.to_string() != p {
+            return None;
+        }
+        Some((host, parsed))
+    } else {
+        Some((authority, default_port))
+    }
+}
+
+pub(crate) fn is_canonical_dns_host(host: &str) -> bool {
+    let domain = host.strip_suffix('.').unwrap_or(host);
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let last = domain.rsplit('.').next().unwrap_or_default();
+    let numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
+    !numeric
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+pub(crate) fn is_local_mdns_host(host: &str) -> bool {
+    host.strip_suffix(".local")
+        .is_some_and(|prefix| !prefix.is_empty())
+        && is_canonical_dns_host(host)
+}
+
+fn local_interface_ips() -> Vec<IpAddr> {
+    let mut result = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates and populates a linked list of interface addresses freed below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return result;
+    }
+    let mut cursor = head;
+    while !cursor.is_null() {
+        // SAFETY: `cursor` points to a live node in the `getifaddrs` list.
+        let node = unsafe { &*cursor };
+        if !node.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a valid `sockaddr` whose `sa_family` tags its concrete layout.
+            let family = i32::from(unsafe { (*node.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+                // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
+                let sin = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
+                    result.push(IpAddr::V4(ip));
+                }
+            } else if family == libc::AF_INET6 {
+                // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout.
+                let sin6 = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in6) };
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                if !ip.is_unspecified() && !ip.is_multicast() {
+                    result.push(IpAddr::V6(ip));
+                }
+            }
+        }
+        cursor = node.ifa_next;
+    }
+    // SAFETY: `head` was returned by `getifaddrs` and is freed exactly once here.
+    unsafe { libc::freeifaddrs(head) };
+    result
+}
+
+fn local_mdns_hostname() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.strip_suffix(".local").unwrap_or(&trimmed);
+    let candidate = format!("{base}.local");
+    is_local_mdns_host(&candidate).then_some(candidate)
+}
+
+fn parse_allowed_ip(host: &str) -> Option<IpAddr> {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let ip = inner.parse::<Ipv6Addr>().ok()?;
+        return (!ip.is_unspecified() && !ip.is_multicast()).then_some(IpAddr::V6(ip));
+    }
+    let ip = host.parse::<Ipv4Addr>().ok()?;
+    (ip.to_string() == host && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+        .then_some(IpAddr::V4(ip))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OriginPolicy {
+    listen_addr: SocketAddr,
+    public_origin: Option<String>,
+    authority: String,
+    own_mdns_host: Option<String>,
+    #[cfg(test)]
+    test_identities: Option<(Vec<IpAddr>, Option<String>)>,
+}
+
+impl OriginPolicy {
+    pub(crate) fn new(listen_addr: SocketAddr, public_origin: Option<String>) -> Self {
+        Self {
+            listen_addr,
+            public_origin,
+            authority: authority(listen_addr),
+            own_mdns_host: local_mdns_hostname(),
+            #[cfg(test)]
+            test_identities: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_local_identities_for_test(
+        mut self,
+        ips: Vec<IpAddr>,
+        mdns_host: Option<String>,
+    ) -> Self {
+        self.test_identities = Some((ips, mdns_host));
+        self
+    }
+
+    fn is_own_host(&self, hostname: &str) -> bool {
+        let lower = hostname.to_ascii_lowercase();
+        if lower == "localhost" {
+            return true;
+        }
+        #[cfg(test)]
+        let mdns = self
+            .test_identities
+            .as_ref()
+            .map_or(self.own_mdns_host.as_deref(), |(_, m)| m.as_deref());
+        #[cfg(not(test))]
+        let mdns = self.own_mdns_host.as_deref();
+        if mdns.is_some_and(|own| lower == own) {
+            return true;
+        }
+        let Some(ip) = parse_allowed_ip(&lower) else {
+            return false;
+        };
+        #[cfg(test)]
+        if let Some((ips, _)) = &self.test_identities {
+            return ips.contains(&ip);
+        }
+        local_interface_ips().contains(&ip)
+    }
+
+    pub(crate) fn host_allowed(&self, host: Option<&str>) -> bool {
+        let Some(host) = host else {
+            return false;
+        };
+        if self.public_origin.is_some() {
+            return host == self.authority;
+        }
+        if host == self.authority {
+            return !self.listen_addr.ip().is_unspecified();
+        }
+        let port = self.listen_addr.port();
+        if self.listen_addr.ip().is_loopback() {
+            return host == format_host_port("localhost", port);
+        }
+        if self.listen_addr.ip().is_unspecified() {
+            return split_authority(host, 80).is_some_and(|(hostname, host_port)| {
+                host_port == port && self.is_own_host(hostname)
+            });
+        }
+        false
+    }
+
+    pub(crate) fn origin_allowed(&self, origin: Option<&str>, host: Option<&str>) -> bool {
+        let Some(origin) = origin else {
+            return false;
+        };
+        if let Some(public) = &self.public_origin {
+            return origin == public;
+        }
+        if let Some(req_host) = host {
+            return self.host_allowed(Some(req_host))
+                && origin
+                    .strip_prefix("http://")
+                    .is_some_and(|origin_host| origin_host == req_host);
+        }
+        origin
+            .strip_prefix("http://")
+            .is_some_and(|origin_host| self.host_allowed(Some(origin_host)))
+    }
+}
+
 pub(crate) struct ServerConfig {
-    pub authority: String,
-    pub console_origin: String,
+    pub origin_policy: OriginPolicy,
     pub instance: Arc<str>,
     pub timeout: Duration,
     pub max_body: usize,
@@ -230,10 +450,11 @@ where
     let is_stream =
         method == "GET" && (path == OBSERVATIONS_STREAM_PATH || path == CAMERA_FMP4_PATH);
 
-    // Host verification
-    let host_ok = get("host") == Some(config.authority.as_str());
+    // Host & Origin verification (same-origin enforcement with loopback localhost & dynamic 0.0.0.0 IP/mDNS support)
+    let host = get("host");
+    let host_ok = config.origin_policy.host_allowed(host);
     let origin = get("origin");
-    let accepted_origin = origin == Some(config.console_origin.as_str());
+    let accepted_origin = config.origin_policy.origin_allowed(origin, host);
     let no_origin = origin.is_none();
     let cross_site_stream = (is_stream || is_ws)
         && get("sec-fetch-site").is_some_and(|value| !value.eq_ignore_ascii_case("same-origin"));
@@ -510,8 +731,7 @@ mod tests {
         let origin = format!("http://{authority}");
         let instance = "test-instance-1234";
         let config = Arc::new(ServerConfig {
-            authority: authority.clone(),
-            console_origin: origin.clone(),
+            origin_policy: OriginPolicy::new(addr, None),
             instance: Arc::from(instance),
             timeout: Duration::from_secs(5),
             max_body: 64 * 1024,
@@ -565,5 +785,75 @@ mod tests {
         assert!(ws_resp.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 
         server_task.abort();
+    }
+
+    #[test]
+    fn origin_policy_allows_localhost_on_loopback_and_blocks_cross_origin() {
+        let policy = OriginPolicy::new("127.0.0.1:8080".parse().unwrap(), None);
+        assert!(policy.host_allowed(Some("127.0.0.1:8080")));
+        assert!(policy.host_allowed(Some("localhost:8080")));
+        assert!(!policy.host_allowed(Some("localhost:9999")));
+        assert!(!policy.host_allowed(Some("evil.example:8080")));
+
+        assert!(policy.origin_allowed(Some("http://127.0.0.1:8080"), Some("127.0.0.1:8080")));
+        assert!(policy.origin_allowed(Some("http://localhost:8080"), Some("localhost:8080")));
+        assert!(!policy.origin_allowed(Some("http://127.0.0.1:8080"), Some("localhost:8080")));
+        assert!(!policy.origin_allowed(Some("http://evil.example:8080"), Some("localhost:8080")));
+    }
+
+    #[test]
+    fn origin_policy_allows_own_lan_ip_and_hostname_on_unspecified_bind_and_blocks_foreign_hosts() {
+        let policy = OriginPolicy::new("0.0.0.0:8088".parse().unwrap(), None)
+            .with_local_identities_for_test(
+                vec![
+                    "127.0.0.1".parse().unwrap(),
+                    "198.51.100.2".parse().unwrap(),
+                    "fe80::1".parse().unwrap(),
+                ],
+                Some("robot-unit.local".into()),
+            );
+        assert!(policy.host_allowed(Some("198.51.100.2:8088")));
+        assert!(policy.host_allowed(Some("127.0.0.1:8088")));
+        assert!(policy.host_allowed(Some("localhost:8088")));
+        assert!(policy.host_allowed(Some("LOCALHOST:8088")));
+        assert!(policy.host_allowed(Some("robot-unit.local:8088")));
+        assert!(policy.host_allowed(Some("ROBOT-UNIT.LOCAL:8088")));
+        assert!(policy.host_allowed(Some("[fe80::1]:8088")));
+        assert!(!policy.host_allowed(Some("0.0.0.0:8088")));
+        assert!(!policy.host_allowed(Some("198.51.100.2:9999")));
+        assert!(!policy.host_allowed(Some("attacker.com:8088")));
+        // Foreign `.local` names and non-local IPs MUST be rejected!
+        assert!(!policy.host_allowed(Some("attacker.local:8088")));
+        assert!(!policy.host_allowed(Some("203.0.113.99:8088")));
+        assert!(!policy.host_allowed(Some("224.0.0.1:8088")));
+
+        assert!(policy.origin_allowed(Some("http://198.51.100.2:8088"), Some("198.51.100.2:8088")));
+        assert!(policy.origin_allowed(
+            Some("http://robot-unit.local:8088"),
+            Some("robot-unit.local:8088")
+        ));
+        assert!(!policy.origin_allowed(Some("http://203.0.113.5:8088"), Some("198.51.100.2:8088")));
+        assert!(
+            !policy.origin_allowed(Some("https://198.51.100.2:8088"), Some("198.51.100.2:8088"))
+        );
+        assert!(
+            !policy.origin_allowed(Some("http://attacker.com:8088"), Some("attacker.com:8088"))
+        );
+        assert!(!policy.origin_allowed(
+            Some("http://attacker.local:8088"),
+            Some("attacker.local:8088")
+        ));
+    }
+
+    #[test]
+    fn origin_policy_enforces_exact_public_origin() {
+        let policy = OriginPolicy::new(
+            "127.0.0.1:8088".parse().unwrap(),
+            Some("https://robot.example:8443".into()),
+        );
+        assert!(policy.host_allowed(Some("127.0.0.1:8088")));
+        assert!(!policy.host_allowed(Some("localhost:8088")));
+        assert!(policy.origin_allowed(Some("https://robot.example:8443"), Some("127.0.0.1:8088")));
+        assert!(!policy.origin_allowed(Some("http://127.0.0.1:8088"), Some("127.0.0.1:8088")));
     }
 }

@@ -108,6 +108,10 @@ export function collectSkillDom() {
   return {
     panel,
     simulation: panel.dataset.simulation === "true",
+    uprightHold:
+      panel.dataset.uprightHold !== undefined
+        ? panel.dataset.uprightHold === "true"
+        : panel.dataset.simulation !== "true",
     select: element("skill-select"),
     warning: element("skill-experimental-note"),
     start: element("skill-start"),
@@ -163,6 +167,20 @@ export class SkillStore {
     this.switching = undefined;
     this.message = "";
     this.voiceFeedback = undefined;
+    this.handbackState = "";
+    this.returnedToInitialPose = false;
+  }
+
+  setHandbackState(state = "", returnedToInitialPose = false) {
+    this.handbackState = state;
+    this.returnedToInitialPose = Boolean(returnedToInitialPose);
+    const el = this.dom?.handback;
+    if (el?.dataset) {
+      if (state) el.dataset.state = state;
+      else delete el.dataset.state;
+      if (this.returnedToInitialPose) el.dataset.returnedToInitialPose = "true";
+      else delete el.dataset.returnedToInitialPose;
+    }
   }
 
   skillName(id) {

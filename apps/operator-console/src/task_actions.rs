@@ -122,8 +122,9 @@ pub(super) struct MotionActions {
 
 impl MotionActions {
     pub(super) fn open(path: &Path, simulation_reset: bool) -> Result<Self> {
-        let bytes =
-            fs::read(path).with_context(|| format!("Read motion actions {}", path.display()))?;
+        let resolved = crate::args::resolve_file_asset_path(path, "Motion action profile")?;
+        let bytes = fs::read(&resolved)
+            .with_context(|| format!("Read motion actions {}", path.display()))?;
         let actions: Vec<Action> =
             serde_json::from_slice(&bytes).context("Parse motion actions")?;
         let mut by_selection = BTreeMap::new();
@@ -173,7 +174,9 @@ impl MotionActions {
         }
         let descriptions = descriptions
             .map(|path| -> Result<BTreeMap<String, Description>> {
-                let bytes = fs::read(path).context("Read Assistant skill descriptions")?;
+                let resolved =
+                    crate::args::resolve_file_asset_path(path, "Assistant descriptions")?;
+                let bytes = fs::read(&resolved).context("Read Assistant skill descriptions")?;
                 let entries: Vec<Description> = serde_json::from_slice(&bytes)?;
                 let mut by_selection = BTreeMap::new();
                 for entry in entries {

@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
-<section class="panel" aria-labelledby="skill-title" id="skill-panel" data-simulation="<!-- skill-simulation -->">
+<section class="panel" aria-labelledby="skill-title" id="skill-panel" data-simulation="<!-- skill-simulation -->" data-upright-hold="<!-- skill-upright-hold -->" data-motion-configured="<!-- skill-configured -->" data-body-read-only="<!-- skill-body-read-only -->">
   <h2 id="skill-title">Skill</h2>
   <label for="skill-select">Skill library</label>
   <select id="skill-select" disabled></select>
@@ -51,6 +51,6 @@ SPDX-License-Identifier: GPL-3.0-only
     <button id="skill-recover" class="secondary" type="button" disabled>Check original request</button>
     <ul id="skill-stage-history" aria-label="Original skill start receipts"></ul>
     <button id="skill-retry" class="secondary" type="button" hidden>Retry original request</button>
-    <ul id="skill-previous-cancellations" aria-label="Previous simulation cancellations" hidden></ul>
+    <ul id="skill-previous-cancellations" aria-label="Previous session cancellations" hidden></ul>
   </details>
 </section>

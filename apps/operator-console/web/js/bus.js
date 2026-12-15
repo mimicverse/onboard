@@ -28,10 +28,13 @@ export const services = {
   controlInUse: () => false,
   getControlSession: () => undefined,
   getJointMode: () => undefined,
+  getGimbalMode: () => undefined,
+  getObservedBinding: () => undefined,
+  hasSelectableMotor: () => false,
+  updateObservedJoints: () => {},
   showGimbalMeasurements: () => {},
 
   // Observation & viewport hooks
-  showMotorMeasurements: () => {},
   voiceBody: undefined,
 
   // Media & voice hooks

@@ -287,26 +287,33 @@ def desktop_browser(profile: dict) -> list[str] | None:
     return command
 
 
-def console_media_arguments(groups: object) -> list[str]:
-    sizes = {
-        "--camera-preview": 5,
-        "--tactile-preview": 5,
-        "--tactile-state": 6,
-        "--tactile-electrode": 4,
-    }
-    if not isinstance(groups, list):
-        raise ValueError("Console media must be a list of sensor argument groups")
-    arguments = []
-    for group in groups:
-        if (
-            not isinstance(group, list)
-            or not group
-            or not all(isinstance(arg, str) for arg in group)
-            or sizes.get(group[0]) != len(group)
-        ):
-            raise ValueError("Invalid Console sensor argument group")
-        arguments.extend(group)
-    return arguments
+ALLOWED_CONSOLE_MEDIA_KEYS = frozenset(
+    {"camera", "tactile_previews", "tactile_states", "vision_tactile"}
+)
+
+
+def console_media_config(media: object) -> dict:
+    if media is None:
+        return {}
+    if not isinstance(media, dict):
+        raise ValueError("Console media must be a JSON object of external sensor settings")
+    unknown = set(media) - ALLOWED_CONSOLE_MEDIA_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unsupported Console media setting(s): {', '.join(sorted(unknown))}"
+        )
+    if "camera" in media and not isinstance(media["camera"], dict):
+        raise ValueError("Console media.camera must be a JSON object")
+    if "tactile_previews" in media and not isinstance(media["tactile_previews"], dict):
+        raise ValueError("Console media.tactile_previews must be a JSON object")
+    if "tactile_states" in media and (
+        not isinstance(media["tactile_states"], list)
+        or any(not isinstance(item, dict) for item in media["tactile_states"])
+    ):
+        raise ValueError("Console media.tactile_states must be a list of JSON objects")
+    if "vision_tactile" in media and not isinstance(media["vision_tactile"], dict):
+        raise ValueError("Console media.vision_tactile must be a JSON object")
+    return deepcopy(media)
 
 
 def head_asset(profile: dict) -> str | None:

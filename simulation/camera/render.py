@@ -5,13 +5,10 @@
 
 from contextlib import ExitStack, contextmanager
 import ctypes
-from html.parser import HTMLParser
 import json
 from pathlib import Path
+import socket
 from time import monotonic_ns
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import mujoco
 import numpy as np
@@ -20,35 +17,6 @@ from simulation.mujoco.scene_assets import read_scene
 
 
 POSE_BYTES = 64 * 1024
-PAGE_BYTES = 256 * 1024
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-class MediaOrigin(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.values = {}
-
-    def handle_starttag(self, tag, attributes):
-        fields = dict(attributes)
-        if tag == "meta" and fields.get("name") in {"media-origin", "console-instance"}:
-            name = fields["name"]
-            if name in self.values:
-                raise ValueError("Console repeated its media identity")
-            self.values[name] = fields["content"]
-
-
-def origin(value, path):
-    parsed = urlsplit(value)
-    if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1"
-            or parsed.port is None or parsed.netloc != f"127.0.0.1:{parsed.port}"
-            or parsed.path != path or parsed.query or parsed.fragment):
-        raise ValueError("Expected the current loopback Console origin")
-    return f"http://{parsed.netloc}"
 
 
 @contextmanager
@@ -100,16 +68,16 @@ def offscreen_context(width, height):
 
 
 def nv12(rgb, stride):
-    red, green, blue = rgb.astype(float).transpose(2, 0, 1)
+    red, green, blue = rgb.astype(np.float32).transpose(2, 0, 1)
     height, width = red.shape
     output = np.empty((height + height // 2, stride), dtype=np.uint8)
     output[:height, :width] = np.rint(
-        16 + (65.738 * red + 129.057 * green + 25.064 * blue) / 256
+        16.0 + (65.738 * red + 129.057 * green + 25.064 * blue) / 256.0
     ).clip(16, 235)
     output[:height, width:] = 16
     output[height:, width:] = 128
-    cb = 128 + (-37.945 * red - 74.203 * green + 112.0 * blue) / 256
-    cr = 128 + (112.0 * red - 93.786 * green - 18.214 * blue) / 256
+    cb = 128.0 + (-37.945 * red - 74.203 * green + 112.0 * blue) / 256.0
+    cr = 128.0 + (112.0 * red - 93.786 * green - 18.214 * blue) / 256.0
     for index, plane in enumerate((cb, cr)):
         output[height:, index:width:2] = np.rint(
             plane.reshape(height // 2, 2, width // 2, 2).mean(axis=(1, 3))
@@ -150,11 +118,9 @@ class Renderer:
         self.model.vis.global_.offheight = self.height
         self.viewport = mujoco.MjrRect(0, 0, self.width, self.height)
         self.pixels = np.empty((self.height, self.width, 3), dtype=np.uint8)
-        self.console = origin(runtime["console_origin"], "/")
+        self.pose_socket = Path(runtime["pose_socket"])
         self.world_binding = runtime["world_binding"]
-        self.client = build_opener(ProxyHandler({}), NoRedirect())
         self.timeout = runtime["io_timeout_ms"]
-        self.pose_request = None
         self.last_sample = 0
         self.resources = ExitStack()
 
@@ -171,41 +137,28 @@ class Renderer:
     def close(self):
         self.resources.close()
 
-    def read(self, request, maximum):
-        with self.client.open(request, timeout=self.timeout / 1000) as response:
-            body = response.read(maximum + 1)
-        if len(body) > maximum:
-            raise ValueError("Console media response is too large")
+    def read_pose_socket(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+            channel.settimeout(self.timeout / 1000)
+            channel.connect(str(self.pose_socket))
+            if channel.send(b"\x02") != 1:
+                raise ValueError("Simulation camera could not request a robot pose")
+            body = channel.recv(POSE_BYTES + 1)
+        if len(body) > POSE_BYTES:
+            raise ValueError("Control pose response is too large")
+        if not body:
+            return None
         return body
-
-    def connect(self):
-        page = MediaOrigin()
-        page.feed(self.read(self.console + "/", PAGE_BYTES).decode())
-        media = origin(page.values["media-origin"], "")
-        instance = page.values["console-instance"]
-        if not instance or any(character in instance for character in "\r\n"):
-            raise ValueError("The Console media instance is invalid")
-        self.pose_request = Request(
-            media + "/api/media/robot/pose",
-            headers={"Origin": self.console, "X-Console-Instance": instance},
-        )
 
     def frame(self):
         try:
-            if self.pose_request is None:
-                self.connect()
-            pose = json.loads(self.read(self.pose_request, POSE_BYTES))
-        except HTTPError as error:
-            if error.code != 503:
-                raise
-            error.close()
+            raw = self.read_pose_socket()
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError,
+                BlockingIOError, ConnectionResetError, BrokenPipeError):
             return None
-        except TimeoutError:
+        if raw is None:
             return None
-        except URLError as error:
-            if not isinstance(error.reason, TimeoutError):
-                raise
-            return None
+        pose = json.loads(raw)
         timestamp = pose["sampled_at_ns"]
         if (pose["binding"] != self.world_binding or type(timestamp) is not int
                 or not 0 < timestamp <= monotonic_ns() or timestamp < self.last_sample

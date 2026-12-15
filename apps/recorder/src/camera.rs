@@ -7,17 +7,17 @@ use anyhow::{Context, Result, ensure};
 use mcap::records::MessageHeader;
 use onboard_operator_client::{
     ObservationEnd,
-    camera::{Config, ReadFrame, clock_domain, frame_bounds, minimum_frame_bytes},
+    camera::{
+        Binding as CameraBinding, Config, Frame as CameraFrame, ReadFrame, clock_domain,
+        frame_bounds, minimum_frame_bytes,
+    },
 };
 use prost::Message;
-use prost_reflect::{DynamicMessage, Value};
+use prost_reflect::{DynamicMessage, MessageDescriptor, Value};
 use prost_types::field_descriptor_proto::Type;
 use serde::Serialize;
 
-use crate::{
-    archive::{Archive, protobuf_type, record_descriptor},
-    stop,
-};
+use crate::archive::{Archive, protobuf_type, record_descriptor};
 
 const CLOCK_METADATA: [(&str, &str); 3] = [
     ("clock_epoch", "linux-time-namespace"),
@@ -160,6 +160,57 @@ impl Coverage {
     }
 }
 
+pub(crate) fn channel_metadata(
+    binding: &CameraBinding,
+    include_interval: bool,
+) -> BTreeMap<String, String> {
+    let mut metadata = BTreeMap::from([
+        ("fourcc".into(), binding.format.name().into()),
+        ("width".into(), binding.width.to_string()),
+        ("height".into(), binding.height.to_string()),
+        ("stride".into(), binding.stride.to_string()),
+        ("clock_boot_id".into(), binding.boot.clone()),
+        (
+            "clock_namespace_inode".into(),
+            binding.namespace.to_string(),
+        ),
+        (
+            "clock_mapping_error_ns".into(),
+            binding.mapping_error.to_string(),
+        ),
+        ("stream".into(), binding.stream.clone()),
+        ("sensor_entity".into(), binding.sensor.clone()),
+        ("binding_id".into(), binding.binding_id.clone()),
+    ]);
+    if include_interval {
+        metadata.insert(
+            "frame_interval_numerator".into(),
+            binding.interval.0.to_string(),
+        );
+        metadata.insert(
+            "frame_interval_denominator".into(),
+            binding.interval.1.to_string(),
+        );
+    }
+    for (key, value) in CLOCK_METADATA {
+        metadata.insert(key.into(), value.into());
+    }
+    metadata
+}
+
+pub(crate) fn encode_frame(schema: &MessageDescriptor, frame: CameraFrame) -> Vec<u8> {
+    let mut record = DynamicMessage::new(schema.clone());
+    record.set_field_by_name("pixels", Value::Bytes(frame.pixels.into()));
+    record.set_field_by_name("driver_sequence", Value::U32(frame.sequence));
+    if let Some(skipped) = frame.skipped {
+        record.set_field_by_name("driver_skipped", Value::U32(skipped));
+    }
+    record.set_field_by_name("driver_timestamp_ns", Value::U64(frame.timestamp));
+    record.set_field_by_name("driver_timestamp_flags", Value::U32(frame.flags));
+    record.set_field_by_name("received_ns", Value::U64(frame.received));
+    record.encode_to_vec()
+}
+
 pub fn record(
     socket: &Path,
     expected_stream: &str,
@@ -171,27 +222,9 @@ pub fn record(
     let config = Config::new(socket, expected_stream, expected_sensor, max_frame, timeout)?;
     ensure!(!output.try_exists()?, "Archive destination already exists");
 
-    let stop = stop::signal()?;
+    let stop = crate::stop_signal()?;
     let mut subscription = config.subscribe(Some(stop.as_fd()))?;
-    let binding = &subscription.binding;
-    let metadata = [
-        ("fourcc", binding.format.name().into()),
-        ("width", binding.width.to_string()),
-        ("height", binding.height.to_string()),
-        ("stride", binding.stride.to_string()),
-        ("frame_interval_numerator", binding.interval.0.to_string()),
-        ("frame_interval_denominator", binding.interval.1.to_string()),
-        ("clock_boot_id", binding.boot.clone()),
-        ("clock_namespace_inode", binding.namespace.to_string()),
-        ("clock_mapping_error_ns", binding.mapping_error.to_string()),
-        ("stream", binding.stream.clone()),
-        ("sensor_entity", binding.sensor.clone()),
-        ("binding_id", binding.binding_id.clone()),
-    ]
-    .into_iter()
-    .chain(CLOCK_METADATA.map(|(key, value)| (key, value.into())))
-    .map(|(key, value)| (key.into(), value))
-    .collect();
+    let metadata = channel_metadata(&subscription.binding, true);
 
     let descriptor = descriptor_set();
     let schema = protobuf_type(MESSAGE, &descriptor)?;
@@ -208,17 +241,9 @@ pub fn record(
             ReadFrame::Frame(frame) => frame,
             ReadFrame::End(reason) => break reason,
         };
-        let mut record = DynamicMessage::new(schema.clone());
-        record.set_field_by_name("pixels", Value::Bytes(frame.pixels.into()));
-        record.set_field_by_name("driver_sequence", Value::U32(frame.sequence));
-        if let Some(skipped) = frame.skipped {
-            record.set_field_by_name("driver_skipped", Value::U32(skipped));
-        }
-        record.set_field_by_name("driver_timestamp_ns", Value::U64(frame.timestamp));
-        record.set_field_by_name("driver_timestamp_flags", Value::U32(frame.flags));
-        record.set_field_by_name("received_ns", Value::U64(frame.received));
-        archive.write_live(channel, frame.received, &record.encode_to_vec())?;
-        last_received = frame.received;
+        let received = frame.received;
+        archive.write_live(channel, received, &encode_frame(&schema, frame))?;
+        last_received = received;
     };
     drop(subscription);
     let mut end = DynamicMessage::new(schema);

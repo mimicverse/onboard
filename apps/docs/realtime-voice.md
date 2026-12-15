@@ -7,6 +7,21 @@ SPDX-License-Identifier: GPL-3.0-only
 
 Assistant voice is optional. It requires a configured Realtime relay, network access from the relay to its provider, and provider credentials stored by the relay service. Open the Web Console on localhost or over HTTPS and grant browser access to a microphone. Local simulation controls work offline.
 
+## 3-step Voice Quickstart
+
+On a deployed robot with `onboard-realtime-relay` included in the profile, all endpoint, model, voice, socket, and UID settings are pre-wired — you only supply **one API key**:
+
+1. **Provision the API key** (stored strictly outside the profile and browser):
+   ```sh
+   sudo install -d -m 0700 /etc/onboard/credentials
+   printf '%s' "$REALTIME_API_KEY" | sudo install -m 0600 /dev/stdin /etc/onboard/credentials/realtime-api-token
+   ```
+2. **Start or reload the relay and Console**:
+   ```sh
+   sudo systemctl restart onboard-realtime-relay.service onboard-console.service
+   ```
+3. **Open the Web Console in a secure context** (`http://localhost:8088` via SSH/ADB forward, or your configured `https://` origin), select **Assistant → Voice**, allow microphone access, and wait for **Listening**.
+
 <a id="use-assistant-voice"></a>
 
 ## Full-duplex voice, barge-in, and playback
@@ -47,10 +62,10 @@ Run `onboard-realtime-relay serve --config <profile.json>` under its dedicated s
 
 Supply the approved Realtime WebSocket endpoint (`wss://...`), model, voice, and optional ASR model in the profile. The relay appends the `model` query parameter and uses the deployment's TLS trust store. Provide the API token through the service manager's `realtime-api-token` credential in `$CREDENTIALS_DIRECTORY`. Keep it out of the profile and browser.
 
-Keep the runtime directory private. Give the Console group access to the socket and have the service manager remove the old listener after shutdown. On connection, the Console and relay verify each other’s peer UID and perform the `ONBRTS01` full-duplex stream handshake.
+Keep the runtime directory private. Give the Console group access to the socket and have the service manager remove the old listener after shutdown. On connection, the Console and relay verify each other’s peer UID and perform the `ONBRTS02` full-duplex stream handshake.
 
-Before startup, run `onboard-realtime-relay check-config --config <profile.json> --service-uid <approved-uid>`. Record the relay’s `config_sha256`. Match its socket path and protocol (`ONBRTS01`) to the Console’s `realtime_relay` settings. Verify that each service expects the other service’s UID and that the two UIDs are distinct. The offline check reads neither the socket nor the credential.
+Before startup, run `onboard-realtime-relay check-config --config <profile.json> --service-uid <approved-uid>`. Record the relay’s `config_sha256`. Match its socket path and protocol (`ONBRTS02`) to the Console’s `realtime_relay` settings. Verify that each service expects the other service’s UID and that the two UIDs are distinct. The offline check reads neither the socket nor the credential.
 
-Connect the Console to the relay with `--realtime-turns <absolute-relay-socket> <relay-uid>`. This opens full-duplex voice conversation and any configured direct hardware tools. To also enable voice control of skills, configure the authorized Task endpoint and motion actions, then append `<absolute-state-directory> <retained-turns> <retention-ms>` to that option. Give the Console a private, pre-existing state directory for retained skill requests so it can query the Task Runtime after a lost reply.
+Connect the Console to the relay in its `console-config-v1` JSON config (`realtime.relay_socket` and `realtime.relay_uid`). This opens full-duplex voice conversation and any configured direct hardware tools. To also enable voice control of skills, configure `task.socket`, `task.motion_actions`, `task.assistant_descriptions`, and `realtime.history` (`directory`, `capacity`, `retention_ms`). Give the Console a private, pre-existing state directory for retained skill requests so it can query the Task Runtime after a lost reply.
 
 The provider must confirm voice activity detection and mono PCM at 16 kHz input and 24 kHz output. The relay checks the reported output format on every response start and completion, suppresses tool calls from superseded or barge-in-cancelled responses, and forwards only validated tool calls matching the active context.

@@ -279,7 +279,7 @@ pub fn panel(
     id: &str,
     title: &str,
     endpoint_path: &str,
-    electrodes: &BTreeMap<u8, &str>,
+    electrodes: &BTreeMap<u8, String>,
 ) -> Result<String> {
     Ok(include_str!("../web/tactile.html")
         .replace("<!-- tactile-id -->", id)
@@ -291,16 +291,15 @@ pub fn panel(
         .replace("<!-- tactile-title -->", &crate::escape_html(title)))
 }
 
-pub fn vision_panel(side: &str, origin: &str) -> String {
+pub fn vision_panel(side: &str) -> String {
     let label = match side {
         "left" => "Left vision tactile",
         "right" => "Right vision tactile",
         _ => "Vision tactile",
     };
     let safe_side = crate::escape_html(side);
-    let safe_origin = crate::escape_html(origin);
     format!(
-        r#"<tr id="vision-tactile-{safe_side}" data-vision-tactile-side="{safe_side}" data-vision-tactile-origin="{safe_origin}">
+        r#"<tr id="vision-tactile-{safe_side}" data-vision-tactile-side="{safe_side}">
   <th scope="row">{label}</th>
   <td>
     <div class="tactile-reading" role="status">Checking…</div>

@@ -42,34 +42,41 @@ def sanitized_env(env=None) -> dict[str, str]:
     return {k: v for k, v in base.items() if k not in DANGEROUS_ENV_VARS}
 
 
-def check_configuration(command, run, timeout, description, **options):
-    env = sanitized_env(options.pop("env", None))
-    try:
-        result = subprocess.run(command, cwd=run, env=env, capture_output=True, timeout=timeout, **options)
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"{description} qualification exceeded the startup timeout") from error
-    if result.returncode != 0:
-        raise ValueError(f"{description} rejected: {result.stderr.decode(errors='replace').strip()}")
-    return result.stdout
-
-
-def check_configuration_captured(argv, run, timeout, label, *, env=None, **options):
+def _run_qualification(command, run, timeout, label, *, exc_type, verb, env=None, **options):
+    if "input" not in options:
+        options.setdefault("stdin", subprocess.DEVNULL)
     try:
         result = subprocess.run(
-            argv,
+            command,
             cwd=run,
             env=sanitized_env(env),
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
             **options,
         )
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"{label} check exceeded the startup timeout") from error
+        raise RuntimeError(f"{label} {verb} exceeded the startup timeout") from error
     if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip() or f"exit status {result.returncode}"
-        raise RuntimeError(f"{label} check failed: {detail}")
+        detail = result.stderr.decode(errors="replace").strip()
+        if exc_type is RuntimeError:
+            detail = detail or f"exit status {result.returncode}"
+            raise RuntimeError(f"{label} check failed: {detail}")
+        raise exc_type(f"{label} rejected: {detail}")
     return result.stdout, result.stderr
+
+
+def check_configuration(command, run, timeout, description, **options):
+    env = options.pop("env", None)
+    stdout, _ = _run_qualification(
+        command, run, timeout, description, exc_type=ValueError, verb="qualification", env=env, **options
+    )
+    return stdout
+
+
+def check_configuration_captured(argv, run, timeout, label, *, env=None, **options):
+    return _run_qualification(
+        argv, run, timeout, label, exc_type=RuntimeError, verb="check", env=env, **options
+    )
 
 
 def qualify_managed_configuration(run, timeout, command, path, component, **options):
@@ -91,7 +98,7 @@ def qualify_camera_provider(
     profile,
     control,
     run,
-    console_origin,
+    pose_socket,
     console_uid,
     identity,
     timeout,
@@ -116,20 +123,18 @@ def qualify_camera_provider(
     service_directory(directory, identity, 0o750 if identity is not None else 0o700)
     endpoint = directory / "camera.sock"
     scene = control["hardware"]["scene"]
-    configuration = write_json(
-        run / "camera.json",
-        {
-            "schema_version": 1,
-            "camera_config": str(run / camera["config"]),
-            "scene": {"path": str(run / scene["path"]), "sha256": scene["sha256"]},
-            "head_axes_enabled": "head_axes" in control["hardware"],
-            "world_binding": control["control"]["identity"],
-            "console_origin": console_origin,
-            "console_uid": console_uid,
-            "io_timeout_ms": profile["console"]["io_timeout_ms"],
-            "socket_path": str(endpoint),
-        },
-    )
+    runtime_config = {
+        "schema_version": 1,
+        "camera_config": str(run / camera["config"]),
+        "scene": {"path": str(run / scene["path"]), "sha256": scene["sha256"]},
+        "head_axes_enabled": "head_axes" in control["hardware"],
+        "world_binding": control["control"]["identity"],
+        "pose_socket": str(pose_socket),
+        "console_uid": console_uid,
+        "io_timeout_ms": profile["console"]["io_timeout_ms"],
+        "socket_path": str(endpoint),
+    }
+    configuration = write_json(run / "camera.json", runtime_config)
     if identity is not None:
         share(configuration, identity["group"], 0o440)
     else:
@@ -165,14 +170,13 @@ def qualify_camera_provider(
         or not 0 < report["max_frame_bytes"] < 2**32
     ):
         raise ValueError("Simulation camera did not qualify its configured stream")
-    argv = [
-        "--camera-preview",
-        str(endpoint),
-        report["stream"],
-        report["sensor_entity"],
-        str(report["max_frame_bytes"]),
-    ]
-    return binary, configuration, endpoint, argv
+    camera_media = {
+        "socket": str(endpoint),
+        "stream": report["stream"],
+        "sensor": report["sensor_entity"],
+        "max_frame_bytes": report["max_frame_bytes"],
+    }
+    return binary, configuration, endpoint, camera_media
 
 
 def qualify_realtime(

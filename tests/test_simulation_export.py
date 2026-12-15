@@ -178,6 +178,25 @@ class SupplierRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "relay differs"):
                 packaged_realtime_relay(standard_root)
 
+            task_bin = supplier / "bin" / BINARIES["task"]
+            task_bytes = relay.read_bytes() + b"task"
+            task_bin.write_bytes(task_bytes)
+            task_record = {
+                "repository": "mimicverse/onboard",
+                "source_commit": "2" * 40,
+                "source_tree": "3" * 40,
+                "sha256": sha256(task_bytes).hexdigest(),
+            }
+            with_task_root = root / "with-task"
+            with_task_artifacts = stage_binaries(
+                with_task_root,
+                {"executables": executables.copy()},
+                roles | {"task": task_record},
+                executable_paths=[*relay_override, ("task", str(task_bin))],
+            )
+            self.assertIn("task", with_task_artifacts)
+            self.assertEqual((with_task_root / "bin" / BINARIES["task"]).read_bytes(), task_bytes)
+
             portable = {"executables": {role: f"bin/{BINARIES[role]}" for role in executables}}
             rebuilt = root / "rebuilt"
             stage_binaries(rebuilt, portable, roles, executable_paths=[*executables.items(), *relay_override])

@@ -30,13 +30,15 @@ let currentLookup;
 const pendingHandbacks = new Map();
 const pendingCancelReceipts = new Map();
 
-export const skillServiceAvailable = () => connection.dataset.state === "available";
+export const skillServiceAvailable = () =>
+  (element("connection") ?? connection)?.dataset?.state === "available";
 export const getRuntimeIdentity = () => runtimeIdentity;
 export const getRuntimeFailure = () => runtimeFailure;
 export const getCurrentLookup = () => currentLookup;
 export const getHandbackSelection = () => handbackSelection;
 export const setTaskInputValue = (value) => {
-  taskInput.value = value;
+  const input = element("task-id") ?? taskInput;
+  if (input) input.value = value;
 };
 
 function setConnection(state, text) {
@@ -44,8 +46,11 @@ function setConnection(state, text) {
     state = "unavailable";
     text = "Reload required";
   }
-  connection.dataset.state = state;
-  connection.textContent = text;
+  const conn = element("connection") ?? connection;
+  if (conn) {
+    conn.dataset.state = state;
+    conn.textContent = text;
+  }
   services.updateSkillActions();
   scheduleRuntimeRetry();
 }
@@ -493,5 +498,8 @@ export function initRuntimeSupport() {
   if (taskConfigured) {
     void checkRuntime();
     document.addEventListener("visibilitychange", checkRuntime);
+  } else if (connection) {
+    connection.dataset.state = "idle";
+    connection.textContent = "Not configured";
   }
 }

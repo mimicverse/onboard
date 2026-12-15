@@ -11,16 +11,40 @@ mod live;
 mod playback;
 mod service;
 mod session;
-mod stop;
 
 use std::{
     env,
     ffi::OsStr,
     io::{self, Write},
+    mem::MaybeUninit,
+    os::fd::{FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
+
+pub(crate) fn stop_signal() -> io::Result<OwnedFd> {
+    let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: sigemptyset initializes signals. Subsequent calls use the same
+    // valid set, and a successful signalfd call transfers a new descriptor.
+    unsafe {
+        if libc::sigemptyset(signals.as_mut_ptr()) != 0
+            || libc::sigaddset(signals.as_mut_ptr(), libc::SIGINT) != 0
+            || libc::sigaddset(signals.as_mut_ptr(), libc::SIGTERM) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let result = libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut());
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        let fd = libc::signalfd(-1, signals.as_ptr(), libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
 
 use anyhow::{Context, Result, bail};
 use onboard_operator_client::recording::{self, Finish, Quiescence, Response};
@@ -233,8 +257,10 @@ fn record_session_cli(output_dir: &Path, mut rest: &[std::ffi::OsString]) -> Res
     let mut cfg = session::SessionConfig::with_defaults(output_dir.to_path_buf());
     while !rest.is_empty() {
         rest = match rest {
-            [flag, path, next @ ..] if flag == "--observations" => {
-                cfg.observations = Some(PathBuf::from(path));
+            [flag, path, next @ ..]
+                if flag == "--observations" || flag == "--gimbal-observations" =>
+            {
+                cfg.observations.push(PathBuf::from(path));
                 next
             }
             [flag, socket, stream, sensor, max_frame, next @ ..] if flag == "--camera" => {
@@ -330,4 +356,4 @@ const USAGE: &str = "Usage:
   onboard-recorder inspect-live <absolute-observation-socket> <io-timeout-ms>
   onboard-recorder record <absolute-observation-socket> <io-timeout-ms> <output.mcap>
   onboard-recorder record-camera <absolute-camera-socket> <stream> <sensor> <max-frame-bytes> <io-timeout-ms> <output.mcap>
-  onboard-recorder record-session <output-dir> [--observations <sock>] [--camera <sock> <stream> <sensor> <max-bytes>]... [--tactile <pressure|touch> <sock> <stream> <bus> <addr>]... [--audio <sock>] [--io-timeout-ms <ms>] [--chunk-bytes <bytes>] [--max-segment-bytes <bytes>] [--min-free-bytes <bytes>]";
+  onboard-recorder record-session <output-dir> [--observations <sock>]... [--gimbal-observations <sock>] [--camera <sock> <stream> <sensor> <max-bytes>]... [--tactile <pressure|touch> <sock> <stream> <bus> <addr>]... [--audio <sock>] [--io-timeout-ms <ms>] [--chunk-bytes <bytes>] [--max-segment-bytes <bytes>] [--min-free-bytes <bytes>]";

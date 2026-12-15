@@ -8,7 +8,6 @@ SPDX-License-Identifier: GPL-3.0-only
     <label for="control-scope" hidden>Control mode<select id="control-scope" disabled></select></label>
     <button id="control-connect" type="button" class="secondary" disabled>Open control session</button>
   </div>
-  <!-- head-axes -->
   <div id="joint-control" hidden>
     <div id="jog-joint-selection">
       <label for="jog-joint">Motor</label>
@@ -21,22 +20,25 @@ SPDX-License-Identifier: GPL-3.0-only
     <label class="target-label" for="jog-position"><span id="jog-target-label">Target (rad)</span> <output id="jog-target" for="jog-position">—</output></label>
     <input id="jog-position" type="range" step="any" disabled>
   </div>
-  <fieldset id="gimbal-control" hidden>
-    <legend>Gimbal control</legend>
-    <button id="gimbal-acquire" type="button">Acquire gimbal</button>
-    <details class="panel-details" id="gimbal-settings" open>
-      <summary>Calibration and relative control</summary>
-      <p id="gimbal-resource"></p>
-      <button id="gimbal-calibrate" type="button" class="secondary" disabled>Calibrate</button>
-      <button id="gimbal-home" type="button" class="secondary" disabled>Home</button>
-      <label for="gimbal-yaw">Relative yaw (°)</label>
-      <input id="gimbal-yaw" type="number" step="any" required disabled>
-      <label for="gimbal-pitch">Relative pitch (°)</label>
-      <input id="gimbal-pitch" type="number" step="any" required disabled>
-      <button id="gimbal-relative" type="button" disabled>Apply relative angles</button>
-    </details>
-    <button id="gimbal-stop" type="button" class="secondary" disabled>Stop gimbal</button>
-  </fieldset>
+  <details id="gimbal-tools" class="panel-details" hidden>
+    <summary>Head gimbal tools</summary>
+    <fieldset id="gimbal-control" hidden>
+      <legend>Gimbal control</legend>
+      <button id="gimbal-acquire" type="button">Acquire gimbal</button>
+      <details class="panel-details" id="gimbal-settings" open>
+        <summary>Calibration and relative control</summary>
+        <p id="gimbal-resource"></p>
+        <button id="gimbal-calibrate" type="button" class="secondary" disabled>Calibrate</button>
+        <button id="gimbal-home" type="button" class="secondary" disabled>Home</button>
+        <label for="gimbal-yaw">Relative yaw (°)</label>
+        <input id="gimbal-yaw" type="number" step="any" required disabled>
+        <label for="gimbal-pitch">Relative pitch (°)</label>
+        <input id="gimbal-pitch" type="number" step="any" required disabled>
+        <button id="gimbal-relative" type="button" disabled>Apply relative angles</button>
+      </details>
+      <button id="gimbal-stop" type="button" class="secondary" disabled>Stop gimbal</button>
+    </fieldset>
+  </details>
   <fieldset id="teaching-control" hidden>
     <legend id="teaching-heading"></legend>
     <button id="teaching-acquire" type="button">Acquire grant</button>

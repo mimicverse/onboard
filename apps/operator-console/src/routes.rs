@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, TryLockError},
     time::{Duration, Instant},
@@ -23,7 +22,7 @@ use crate::{
     media::MediaHub,
     observation::Sources,
     realtime::SkillCommands,
-    server::{self, HttpResponse, Request, json_reply, problem, reply},
+    server::{self, HttpResponse, OriginPolicy, Request, json_reply, problem, reply},
     system::SystemMonitor,
     tactile::TactileHub,
     task_actions::MotionActions,
@@ -87,38 +86,24 @@ const STATIC_ASSETS: &[(&str, &str, &str)] = &[
     ("/js/robot.js", JS, include_str!("../web/js/robot.js")),
     ("/js/runtime.js", JS, include_str!("../web/js/runtime.js")),
     ("/js/setup.js", JS, include_str!("../web/js/setup.js")),
+    ("/js/stream.js", JS, include_str!("../web/js/stream.js")),
     ("/js/system.js", JS, include_str!("../web/js/system.js")),
     ("/js/target.js", JS, include_str!("../web/js/target.js")),
     ("/js/voice.js", JS, include_str!("../web/js/voice.js")),
-    (
-        "/js/control/gimbal.js",
-        JS,
-        include_str!("../web/js/control/gimbal.js"),
-    ),
-    (
-        "/js/control/jog.js",
-        JS,
-        include_str!("../web/js/control/jog.js"),
-    ),
     (
         "/js/control/panel.js",
         JS,
         include_str!("../web/js/control/panel.js"),
     ),
     (
-        "/js/control/session.js",
+        "/js/control/store.js",
         JS,
-        include_str!("../web/js/control/session.js"),
+        include_str!("../web/js/control/store.js"),
     ),
     (
         "/js/skill/execution.js",
         JS,
         include_str!("../web/js/skill/execution.js"),
-    ),
-    (
-        "/js/skill/handback.js",
-        JS,
-        include_str!("../web/js/skill/handback.js"),
     ),
     (
         "/js/skill/lifecycle.js",
@@ -131,11 +116,6 @@ const STATIC_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../web/js/skill/panel.js"),
     ),
     (
-        "/js/skill/renderer.js",
-        JS,
-        include_str!("../web/js/skill/renderer.js"),
-    ),
-    (
         "/js/skill/speed.js",
         JS,
         include_str!("../web/js/skill/speed.js"),
@@ -144,16 +124,6 @@ const STATIC_ASSETS: &[(&str, &str, &str)] = &[
         "/js/skill/state.js",
         JS,
         include_str!("../web/js/skill/state.js"),
-    ),
-    (
-        "/js/skill/switching.js",
-        JS,
-        include_str!("../web/js/skill/switching.js"),
-    ),
-    (
-        "/js/skill/voice-bridge.js",
-        JS,
-        include_str!("../web/js/skill/voice-bridge.js"),
     ),
 ];
 
@@ -176,7 +146,9 @@ enum ConsoleRoute<'a> {
     ControlStopAll,
     ControlStopAllClear,
     ControlSessionDelete,
-    Control,
+    Control {
+        priority: bool,
+    },
     MotionActions,
     MotionHoldState,
     MotionReclaim,
@@ -240,8 +212,14 @@ impl<'a> ConsoleRoute<'a> {
         if method == "DELETE" && path == "/api/control/session" {
             return Self::ControlSessionDelete;
         }
+        if method == "POST"
+            && (path.starts_with("/api/control/gimbal/stop/")
+                || path.starts_with("/api/control/releases/"))
+        {
+            return Self::Control { priority: true };
+        }
         if path.starts_with("/api/control/") {
-            return Self::Control;
+            return Self::Control { priority: false };
         }
         if method == "GET" && path == "/api/motion/actions" {
             return Self::MotionActions;
@@ -362,8 +340,12 @@ pub(super) struct RouteContext {
     pub media: Arc<MediaHub>,
     pub tactile: Arc<TactileHub>,
     pub recorder: Option<RecorderHttp>,
-    pub origin: String,
+    pub origin_policy: OriginPolicy,
     pub pages: RenderedPages,
+}
+
+fn origin_ok(request: &Request, origin_policy: &OriginPolicy) -> bool {
+    origin_policy.origin_allowed(request.header("Origin"), request.header("Host"))
 }
 
 pub(super) fn handle_at_epoch(
@@ -376,7 +358,9 @@ pub(super) fn handle_at_epoch(
     let control = &ctx.control;
     let observations = ctx.observations.as_ref();
     let audio = &ctx.audio;
-    let origin = ctx.origin.as_str();
+    if request.method != "GET" && !origin_ok(request, &ctx.origin_policy) {
+        return problem(403, "This action requires a request from this console.");
+    }
     match ConsoleRoute::parse(&request.method, &request.path) {
         ConsoleRoute::Page => reply(
             200,
@@ -391,22 +375,14 @@ pub(super) fn handle_at_epoch(
         ConsoleRoute::StaticAsset { content_type, body } => asset(content_type, body),
         ConsoleRoute::SystemGet => json_reply(200, ctx.system.sample(deadline)),
         ConsoleRoute::AudioGet => json_reply(200, audio.snapshot(deadline)),
-        ConsoleRoute::AudioPost => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "Audio controls require a request from this console.");
-            }
-            match serde_json::from_slice::<Value>(&request.body) {
-                Ok(payload) => match audio.handle_action(&payload, deadline) {
-                    Ok(state) => json_reply(200, state),
-                    Err((code, detail)) => problem(code, &detail),
-                },
-                Err(_) => problem(400, "Invalid JSON payload for audio action."),
-            }
-        }
+        ConsoleRoute::AudioPost => match serde_json::from_slice::<Value>(&request.body) {
+            Ok(payload) => match audio.handle_action(&payload, deadline) {
+                Ok(state) => json_reply(200, state),
+                Err((code, detail)) => problem(code, &detail),
+            },
+            Err(_) => problem(400, "Invalid JSON payload for audio action."),
+        },
         ConsoleRoute::AudioUpload => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "Audio upload requires a request from this console.");
-            }
             let name = request
                 .header("X-Audio-Filename")
                 .filter(|n| !n.trim().is_empty())
@@ -416,18 +392,8 @@ pub(super) fn handle_at_epoch(
                 Err((code, detail)) => problem(code, &detail),
             }
         }
-        ConsoleRoute::SetupImuLevelCheck => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "IMU level check requires a request from this console.");
-            }
-            handle_setup_imu_level_check(observations)
-        }
-        ConsoleRoute::SetupSelfTest => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "Setup self-test requires a request from this console.");
-            }
-            handle_setup_self_test(ctx, deadline)
-        }
+        ConsoleRoute::SetupImuLevelCheck => handle_setup_imu_level_check(observations),
+        ConsoleRoute::SetupSelfTest => handle_setup_self_test(ctx, deadline),
         ConsoleRoute::Recorder => {
             let Some(rec) = &ctx.recorder else {
                 return problem(404, "Recorder is unavailable in this console.");
@@ -441,31 +407,18 @@ pub(super) fn handle_at_epoch(
             )
         }
         ConsoleRoute::Observations => {
-            if !observations.has_expected_body()
-                && let Some(expected) = resolve_expected_body(ctx, deadline)
-            {
-                observations.set_expected_body(expected);
-            }
+            observations.refresh_expected_body_if_needed(deadline);
             handle_observations(observations)
         }
         ConsoleRoute::ControlStopAll => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "Emergency stop requires a request from this console.");
-            }
             // Start the E-Stop withdrawal budget AFTER request parsing completes so slow HTTP
             // body arrival can never starve withdrawal execution.
             let stop_deadline = Instant::now() + Duration::from_secs(3);
-            let (status, payload) =
-                execute_emergency_stop(&ctx.emergency_stop, control, task, stop_deadline);
-            json_reply(status, payload)
+            let outcome =
+                execute_emergency_stop_typed(&ctx.emergency_stop, control, task, stop_deadline);
+            json_reply(outcome.http_status, outcome)
         }
         ConsoleRoute::ControlStopAllClear => {
-            if request.header("Origin") != Some(origin) {
-                return problem(
-                    403,
-                    "Clearing emergency stop requires a request from this console.",
-                );
-            }
             handle_emergency_stop_clear(&request.body, &ctx.emergency_stop, control, task)
         }
         ConsoleRoute::SimulationReset(number) => {
@@ -489,7 +442,6 @@ pub(super) fn handle_at_epoch(
             };
             simulation_reset(
                 request,
-                origin,
                 operator,
                 task.motion.as_deref(),
                 number,
@@ -499,27 +451,41 @@ pub(super) fn handle_at_epoch(
         }
         ConsoleRoute::ControlSessionDelete => handle_control(
             request,
-            origin,
             control.provider.as_ref(),
             &ctx.emergency_stop,
             dispatched_open_epoch,
             deadline,
         ),
-        ConsoleRoute::Control => match control.request.try_lock() {
-            Ok(_slot) if Instant::now() < deadline => handle_control(
-                request,
-                origin,
-                control.provider.as_ref(),
-                &ctx.emergency_stop,
-                dispatched_open_epoch,
-                deadline,
-            ),
-            Ok(_) => problem(408, "The control request deadline elapsed."),
-            Err(TryLockError::WouldBlock) => {
-                problem(429, "Another control request is in progress.")
+        ConsoleRoute::Control { priority } => {
+            let slot = if priority {
+                match crate::control::lock_until(&control.request, deadline) {
+                    Some(guard) => guard,
+                    None => return problem(408, "The control request deadline elapsed."),
+                }
+            } else {
+                match control.request.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => {
+                        return problem(429, "Another control request is in progress.");
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
+                        return problem(503, "Console control is unavailable.");
+                    }
+                }
+            };
+            let _slot = slot;
+            if Instant::now() < deadline {
+                handle_control(
+                    request,
+                    control.provider.as_ref(),
+                    &ctx.emergency_stop,
+                    dispatched_open_epoch,
+                    deadline,
+                )
+            } else {
+                problem(408, "The control request deadline elapsed.")
             }
-            Err(TryLockError::Poisoned(_)) => problem(503, "Console control is unavailable."),
-        },
+        }
         ConsoleRoute::MotionActions => task.motion.as_ref().map_or_else(
             || problem(404, "Motion tasks are unavailable in this console."),
             |actions| json_reply(200, json!(actions.projection())),
@@ -539,9 +505,6 @@ pub(super) fn handle_at_epoch(
             ),
         },
         ConsoleRoute::MotionReclaim => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "Motion reclaim requires a request from this console.");
-            }
             let Some(_admit) =
                 dispatched_open_epoch.and_then(|epoch| ctx.emergency_stop.admit(epoch).ok())
             else {
@@ -581,7 +544,6 @@ pub(super) fn handle_at_epoch(
             task,
             &ctx.emergency_stop,
             dispatched_open_epoch,
-            origin,
             deadline,
         ),
         ConsoleRoute::TaskHandbacks(tail) => {
@@ -592,36 +554,35 @@ pub(super) fn handle_at_epoch(
             Ok(id) if id > 0 => dispatch_lookup(task, Lookup::Task(id), deadline),
             _ => problem(400, "Enter a positive task ID."),
         },
-        ConsoleRoute::TaskOriginal { amendment } => handle_original_lookup(
-            request,
-            task,
-            &ctx.emergency_stop,
-            origin,
-            amendment,
-            deadline,
-        ),
+        ConsoleRoute::TaskOriginal { amendment } => {
+            handle_original_lookup(request, task, &ctx.emergency_stop, amendment, deadline)
+        }
         ConsoleRoute::NotFound => problem(404, "This console route is unavailable."),
     }
 }
 
 fn handle_setup_imu_level_check(observations: &Sources) -> HttpResponse {
-    let Ok(obs) = observations.snapshot() else {
-        return problem(503, "Observation stream is unavailable.");
-    };
-    if obs.get("connected").and_then(Value::as_bool) != Some(true) {
-        return problem(503, "Body observation stream is disconnected.");
+    match observations.imu_level_check() {
+        Ok(Ok(imu)) => {
+            #[derive(serde::Serialize)]
+            struct ImuLevelCheckResponse {
+                #[serde(flatten)]
+                imu: crate::observation::ImuGate,
+                check_type: &'static str,
+                modifies_calibration: bool,
+            }
+            json_reply(
+                200,
+                ImuLevelCheckResponse {
+                    imu,
+                    check_type: "instantaneous_level_check",
+                    modifies_calibration: false,
+                },
+            )
+        }
+        Ok(Err(detail)) => problem(503, detail),
+        Err(_) => problem(503, "Observation stream is unavailable."),
     }
-    let Some(mut imu) = crate::observation::evaluate_imu_gate(&obs) else {
-        return problem(503, "No fresh IMU gravity/gyro sample is available.");
-    };
-    if let Some(obj) = imu.as_object_mut() {
-        obj.insert(
-            "check_type".into(),
-            Value::String("instantaneous_level_check".into()),
-        );
-        obj.insert("modifies_calibration".into(), Value::Bool(false));
-    }
-    json_reply(200, imu)
 }
 
 #[derive(serde::Deserialize)]
@@ -759,12 +720,43 @@ fn withdraw_tracked_finite_tasks(
     crate::motion_session::StopStatus::ConfirmedReleased
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct EmergencyStopOutcome {
+    #[serde(skip)]
+    pub(super) http_status: u16,
+    pub(super) ok: bool,
+    pub(super) scope: &'static str,
+    pub(super) latched: bool,
+    pub(super) emergency_stop: Value,
+    pub(super) status: &'static str,
+    pub(super) message: &'static str,
+    pub(super) stopped_control_scope: Option<String>,
+    pub(super) control_release: &'static str,
+    pub(super) withdrew_motion: bool,
+    pub(super) motion_release: &'static str,
+    pub(super) finite_tasks_release: &'static str,
+}
+
+#[cfg(test)]
 pub(super) fn execute_emergency_stop(
     emergency_stop: &EmergencyStop,
     control: &ControlHttp,
     task: &TaskHttp,
     deadline: Instant,
 ) -> (u16, Value) {
+    let out = execute_emergency_stop_typed(emergency_stop, control, task, deadline);
+    (
+        out.http_status,
+        serde_json::to_value(&out).expect("serialize emergency stop outcome"),
+    )
+}
+
+pub(super) fn execute_emergency_stop_typed(
+    emergency_stop: &EmergencyStop,
+    control: &ControlHttp,
+    task: &TaskHttp,
+    deadline: Instant,
+) -> EmergencyStopOutcome {
     let epoch = emergency_stop.latch();
     let now = Instant::now();
     let stop_deadline = deadline.min(now + Duration::from_secs(3));
@@ -864,267 +856,131 @@ pub(super) fn execute_emergency_stop(
     };
     emergency_stop.record_outcome(epoch, ok);
 
-    (
+    EmergencyStopOutcome {
         http_status,
-        json!({
-            "ok": ok,
-            "scope": "console_control_and_motion",
-            "latched": true,
-            "emergency_stop": emergency_stop.status_json(),
-            "status": overall_status,
-            "message": message,
-            "stopped_control_scope": control_report.scope,
-            "control_release": control_report.state,
-            "withdrew_motion": motion_status != crate::motion_session::StopStatus::Idle
-                || finite_status != crate::motion_session::StopStatus::Idle,
-            "motion_release": motion_status.as_str(),
-            "finite_tasks_release": finite_status.as_str(),
-        }),
-    )
-}
-
-fn resolve_expected_body(
-    ctx: &RouteContext,
-    deadline: Instant,
-) -> Option<(String, BTreeSet<String>)> {
-    if let Some(configured) = ctx
-        .control
-        .provider
-        .as_ref()
-        .and_then(|provider| provider.query_configured_body(deadline))
-    {
-        return Some(configured);
+        ok,
+        scope: "console_control_and_motion",
+        latched: true,
+        emergency_stop: emergency_stop.status_json(),
+        status: overall_status,
+        message,
+        stopped_control_scope: control_report.scope,
+        control_release: control_report.state,
+        withdrew_motion: motion_status != crate::motion_session::StopStatus::Idle
+            || finite_status != crate::motion_session::StopStatus::Idle,
+        motion_release: motion_status.as_str(),
+        finite_tasks_release: finite_status.as_str(),
     }
-    let model = ctx.media.model().or(ctx.task.simulation_model.as_deref())?;
-    let binding = model.binding();
-    let joints = model.feedback_joints();
-    (!binding.is_empty() && !joints.is_empty()).then(|| (binding.to_owned(), joints))
-}
-
-fn evaluate_body_self_test(
-    obs: &Value,
-    expected: Option<(&str, &BTreeSet<String>)>,
-) -> (&'static str, String) {
-    let connected = obs.get("connected").and_then(Value::as_bool) == Some(true);
-    let obs_binding = obs
-        .pointer("/started/binding")
-        .and_then(Value::as_str)
-        .filter(|b| !b.is_empty());
-    let samples = obs
-        .pointer("/feedback/samples")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let fresh = obs.get("feedback_fresh").and_then(Value::as_bool) == Some(true);
-    let expected_joints = expected.map(|(_, joints)| joints);
-    let mut seen_ids = BTreeSet::new();
-    let mut seen_joints = BTreeSet::new();
-    let mut invalid_or_duplicate = 0usize;
-    let mut unexpected_joints = 0usize;
-    let mut measured = 0usize;
-    let mut missing_kinematics = 0usize;
-    let mut not_sampled = 0usize;
-    let mut faults = 0usize;
-    let mut torque_on = 0usize;
-    for entry in samples {
-        let Some(axis_id) = entry.get(0).and_then(Value::as_u64) else {
-            invalid_or_duplicate += 1;
-            continue;
-        };
-        if !seen_ids.insert(axis_id) {
-            invalid_or_duplicate += 1;
-            continue;
-        }
-        let Some(joint_name) = entry
-            .get(1)
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-        else {
-            invalid_or_duplicate += 1;
-            continue;
-        };
-        if !seen_joints.insert(joint_name) {
-            invalid_or_duplicate += 1;
-            continue;
-        }
-        if let Some(expected_set) = expected_joints
-            && !expected_set.contains(joint_name)
-        {
-            unexpected_joints += 1;
-        }
-        if let Some(reading) = entry.get(2) {
-            if let Some(fault) = reading.get("Fault") {
-                if fault["kind"] == "NotSampled" {
-                    not_sampled += 1;
-                } else {
-                    faults += 1;
-                }
-            } else if let Some(m) = reading.get("Measured") {
-                measured += 1;
-                let has_position = m
-                    .get("position_rad")
-                    .and_then(Value::as_f64)
-                    .is_some_and(f64::is_finite);
-                let has_velocity = m
-                    .get("velocity_rad_per_s")
-                    .and_then(Value::as_f64)
-                    .is_some_and(f64::is_finite);
-                if !has_position || !has_velocity {
-                    missing_kinematics += 1;
-                }
-                if m.get("alarm").and_then(Value::as_bool) == Some(true) {
-                    faults += 1;
-                }
-                if m.get("torque_enabled").and_then(Value::as_bool) == Some(true) {
-                    torque_on += 1;
-                }
-            }
-        }
-    }
-
-    let Some((expected_binding, expected_set)) =
-        expected.filter(|(b, set)| !b.is_empty() && !set.is_empty())
-    else {
-        let status = if connected { "warn" } else { "fail" };
-        let detail = format!(
-            "{measured} measured, {not_sampled} unsampled, {faults} faults; configured body binding and axis set unavailable"
-        );
-        return (status, detail);
-    };
-    let binding_matches = obs_binding == Some(expected_binding);
-    let expected_axes = expected_set.len();
-    let missing_axes = expected_set
-        .iter()
-        .filter(|joint| !seen_joints.contains(joint.as_str()))
-        .count();
-    let body_pass = connected
-        && fresh
-        && binding_matches
-        && invalid_or_duplicate == 0
-        && unexpected_joints == 0
-        && missing_axes == 0
-        && missing_kinematics == 0
-        && measured == expected_axes
-        && not_sampled == 0
-        && faults == 0;
-    let status = if body_pass {
-        "pass"
-    } else if connected {
-        "warn"
-    } else {
-        "fail"
-    };
-    let mut detail = format!(
-        "{measured}/{expected_axes} measured, {not_sampled} unsampled, {faults} faults, {torque_on} torque-on"
-    );
-    if !binding_matches {
-        match obs_binding {
-            Some(actual) => {
-                detail.push_str(&format!(
-                    ", binding mismatch (got {actual}, expected {expected_binding})"
-                ));
-            }
-            None => {
-                detail.push_str(&format!(
-                    ", missing observation binding (expected {expected_binding})"
-                ));
-            }
-        }
-    }
-    if missing_axes > 0 {
-        detail.push_str(&format!(", {missing_axes} missing"));
-    }
-    if missing_kinematics > 0 {
-        detail.push_str(&format!(", {missing_kinematics} missing kinematics"));
-    }
-    if invalid_or_duplicate > 0 {
-        detail.push_str(&format!(", {invalid_or_duplicate} duplicate/invalid"));
-    }
-    if unexpected_joints > 0 {
-        detail.push_str(&format!(", {unexpected_joints} unexpected"));
-    }
-    (status, detail)
 }
 
 fn handle_setup_self_test(ctx: &RouteContext, deadline: Instant) -> HttpResponse {
-    let expected_body = resolve_expected_body(ctx, deadline);
-    if let Some(expected) = expected_body.clone() {
-        ctx.observations.set_expected_body(expected);
-    }
-    let obs = ctx
-        .observations
-        .snapshot()
-        .unwrap_or_else(|_| json!({"connected": false}));
-    let (body_status, body_detail) = evaluate_body_self_test(
-        &obs,
-        expected_body
+    ctx.observations.refresh_expected_body_if_needed(deadline);
+    let summary = ctx.observations.self_test_summary().unwrap_or_else(|_| {
+        crate::observation::SelfTestObservation {
+            body: crate::observation::BodySelfTest {
+                status: "fail",
+                detail: "Observation stream unavailable".into(),
+            },
+            imu: None,
+            gimbal_ok: false,
+        }
+    });
+    let gimbal_configured = ctx.observations.gimbal.is_some()
+        || ctx
+            .control
+            .provider
             .as_ref()
-            .map(|(binding, joints)| (binding.as_str(), joints)),
-    );
-    let imu = crate::observation::evaluate_imu_gate(&obs);
-    let gimbal_src = obs.get("gimbal_observation").unwrap_or(&obs);
-    let gimbal_ok = gimbal_src.get("connected").and_then(Value::as_bool) == Some(true)
-        && gimbal_src
-            .get("gimbal_recently_received")
-            .and_then(Value::as_bool)
-            == Some(true)
-        && gimbal_src.pointer("/gimbal/fault").and_then(Value::as_u64) == Some(0);
-    let audio = ctx.audio.snapshot(deadline);
-    let audio_ok = audio.get("available").and_then(Value::as_bool) == Some(true);
-    let camera = ctx.media.main_health();
-    let camera_ok = camera
+            .is_some_and(|provider| provider.scope(Some("gimbal")).is_some());
+    let audio_configured = ctx.audio.is_configured();
+    let audio = audio_configured.then(|| ctx.audio.snapshot(deadline));
+    let audio_ok = audio
+        .as_ref()
+        .and_then(|a| a.get("available").and_then(Value::as_bool))
+        == Some(true);
+    let camera_deadline = deadline.min(Instant::now() + Duration::from_millis(800));
+    let camera = ctx.media.probe_main_health(camera_deadline);
+    let camera_connected = camera
         .as_ref()
         .and_then(|c| c.get("connected").and_then(Value::as_bool))
         .unwrap_or(false);
-    let system = ctx.system.sample(deadline);
-    let system_ok = system.get("ok").and_then(Value::as_bool) == Some(true);
+    let camera_has_frame = camera
+        .as_ref()
+        .and_then(|c| c.get("has_frame").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let camera_ok = camera_connected && camera_has_frame;
+    let system = ctx.system.self_test(deadline);
 
     let checks = vec![
         json!({
             "name": "Body actuators",
-            "status": body_status,
-            "detail": body_detail,
+            "status": summary.body.status,
+            "detail": summary.body.detail,
         }),
         json!({
             "name": "IMU quality gate",
-            "status": match imu.as_ref().and_then(|v| v["passed"].as_bool()) {
-                Some(true) => "pass",
-                Some(false) => "warn",
+            "status": match &summary.imu {
+                Some(v) if v.passed => "pass",
+                Some(_) => "warn",
                 None => "fail",
             },
-            "detail": match imu.as_ref() {
+            "detail": match &summary.imu {
                 Some(v) => format!(
                     "tilt {:.2} deg, gyro {:.4} rad/s",
-                    v["tilt_deg"].as_f64().unwrap_or(0.0),
-                    v["gyro_norm_rad_s"].as_f64().unwrap_or(0.0),
+                    v.tilt_deg, v.gyro_norm_rad_s,
                 ),
                 None => "No IMU sample".into(),
             },
         }),
         json!({
             "name": "Gimbal",
-            "status": if gimbal_ok { "pass" } else { "warn" },
-            "detail": if gimbal_ok { "Live, fault=0" } else { "Unavailable or faulted" },
+            "status": if !gimbal_configured { "skip" } else if summary.gimbal_ok { "pass" } else { "warn" },
+            "detail": if !gimbal_configured {
+                "Not configured"
+            } else if summary.gimbal_ok {
+                "Live, fault=0"
+            } else {
+                "Unavailable or faulted"
+            },
         }),
         json!({
             "name": "Camera",
-            "status": if camera_ok { "pass" } else if camera.is_none() { "skip" } else { "warn" },
-            "detail": camera.as_ref().map(|c| format!("codec={}, {}x{} @ {} fps",
-                c["codec"].as_str().unwrap_or("none"),
-                c["width"].as_u64().unwrap_or(0),
-                c["height"].as_u64().unwrap_or(0),
-                c["fps"].as_f64().unwrap_or(0.0)
-            )).unwrap_or_else(|| "Not configured".into()),
+            "status": if camera.is_none() { "skip" } else if camera_ok { "pass" } else if camera_connected { "warn" } else { "fail" },
+            "detail": camera.as_ref().map(|c| {
+                if camera_ok {
+                    format!(
+                        "codec={}, {}x{} @ {} fps (live frame ready)",
+                        c["codec"].as_str().unwrap_or("none"),
+                        c["width"].as_u64().unwrap_or(0),
+                        c["height"].as_u64().unwrap_or(0),
+                        c["fps"].as_f64().unwrap_or(0.0)
+                    )
+                } else if camera_connected {
+                    format!(
+                        "Connected (codec={}, {}x{}), awaiting valid live frame",
+                        c["codec"].as_str().unwrap_or("none"),
+                        c["width"].as_u64().unwrap_or(0),
+                        c["height"].as_u64().unwrap_or(0),
+                    )
+                } else {
+                    "Disconnected".into()
+                }
+            }).unwrap_or_else(|| "Not configured".into()),
         }),
         json!({
             "name": "Audio",
-            "status": if audio_ok { "pass" } else { "warn" },
-            "detail": if audio_ok { "Provider ready" } else { audio["error"].as_str().unwrap_or("Unavailable") },
+            "status": if !audio_configured { "skip" } else if audio_ok { "pass" } else { "warn" },
+            "detail": if !audio_configured {
+                "Not configured"
+            } else if audio_ok {
+                "Provider ready"
+            } else {
+                audio.as_ref().and_then(|a| a["error"].as_str()).unwrap_or("Unavailable")
+            },
         }),
         json!({
             "name": "System telemetry",
-            "status": if system_ok { "pass" } else { "warn" },
-            "detail": format!("CPU {:.1}%", system["cpu_usage_percent"].as_f64().unwrap_or(0.0)),
+            "status": if system.ok { "pass" } else { "warn" },
+            "detail": system.detail,
         }),
     ];
     let overall_pass = checks
@@ -1154,12 +1010,8 @@ fn handle_motion_post(
     task: &TaskHttp,
     emergency_stop: &EmergencyStop,
     dispatched_open_epoch: Option<u64>,
-    origin: &str,
     deadline: Instant,
 ) -> HttpResponse {
-    if request.header("Origin") != Some(origin) {
-        return problem(403, "Task actions require a request from this console.");
-    }
     let is_stop_or_recovery = matches!(
         request.path.as_str(),
         "/api/motion/cancel" | "/api/motion/withdraw" | "/api/motion/start/original"
@@ -1278,13 +1130,9 @@ fn handle_original_lookup(
     request: &Request,
     task: &TaskHttp,
     emergency_stop: &EmergencyStop,
-    origin: &str,
     amendment: bool,
     deadline: Instant,
 ) -> HttpResponse {
-    if request.header("Origin") != Some(origin) {
-        return problem(403, "Original IDs require a request from this console.");
-    }
     if request.header("Content-Type") != Some("application/octet-stream") {
         return problem(415, "Select a binary original request ID.");
     }
@@ -1390,35 +1238,27 @@ pub(super) fn task_response(result: LookupResult) -> HttpResponse {
 
 fn handle_control(
     request: &Request,
-    origin: &str,
     control: Option<&Control>,
     emergency_stop: &EmergencyStop,
     dispatched_open_epoch: Option<u64>,
     deadline: Instant,
 ) -> HttpResponse {
-    if request.method == "GET" && request.path == "/api/control/scopes" {
-        let configured = control
-            .as_ref()
-            .map(|control| control.scope_names().collect::<Vec<_>>());
-        return json_reply(200, json!(configured.unwrap_or_default()));
-    }
-    if request.method == "GET" && request.path == "/api/control/jog/mode" {
+    if request.method == "GET" && request.path == "/api/control/motors" {
         let Some(operator) = control else {
-            return problem(404, "Single motor control is unavailable in this console.");
+            return json_reply(
+                200,
+                json!({ "scopes": [], "joint_mode": null, "gimbal_mode": null, "scope_states": {} }),
+            );
         };
-        return match operator.joint_mode(deadline) {
-            Ok(Some(mode)) => json_reply(200, mode),
-            Ok(None) => problem(503, "Single motor mode is unavailable on this target."),
+        return match operator.motor_catalog(deadline) {
+            Ok(catalog) => json_reply(200, catalog),
             Err(error) => {
-                eprintln!("Read Robot Control joint mode: {error:#}");
+                eprintln!("Read Robot Control motor catalog: {error:#}");
                 problem(503, "Could not read the available motors on this target.")
             }
         };
     }
     if request.method == "POST" && request.path == "/api/control/session/settle" {
-        if request.header("Origin") != Some(origin) {
-            return problem(403, "Target changes require a request from this console.");
-        }
         if let Some(operator) = control
             && operator.settle_previous(deadline).is_err()
         {
@@ -1438,7 +1278,6 @@ fn handle_control(
         };
         return control_session(
             request,
-            origin,
             operator,
             emergency_stop,
             dispatched_open_epoch,
@@ -1449,7 +1288,7 @@ fn handle_control(
         let Some(operator) = control else {
             return problem(404, "Robot Control is unavailable in this console.");
         };
-        return control_release(request, path, origin, operator, deadline);
+        return control_release(request, path, operator, deadline);
     }
     if let Some((route, tail)) = request
         .path
@@ -1469,7 +1308,6 @@ fn handle_control(
         };
         return control_operation(
             request,
-            origin,
             operator,
             emergency_stop,
             dispatched_open_epoch,
@@ -1482,7 +1320,6 @@ fn handle_control(
 
 fn simulation_reset(
     request: &Request,
-    origin: &str,
     operator: &Control,
     actions: Option<&MotionActions>,
     number: &str,
@@ -1501,12 +1338,6 @@ fn simulation_reset(
     let until = match request.method.as_str() {
         "GET" => None,
         "POST" => {
-            if request.header("Origin") != Some(origin) {
-                return problem(
-                    403,
-                    "Simulation reset requires a request from this console.",
-                );
-            }
             if operator
                 .scope(Some("joint"))
                 .is_none_or(|scope| scope.binding != binding)
@@ -1593,15 +1424,11 @@ fn simulation_reset(
 
 fn control_session(
     request: &Request,
-    origin: &str,
     operator: &Control,
     emergency_stop: &EmergencyStop,
     dispatched_open_epoch: Option<u64>,
     deadline: Instant,
 ) -> HttpResponse {
-    if request.header("Origin") != Some(origin) {
-        return problem(403, "Control sessions require a request from this console.");
-    }
     let Some(scope) = operator.session_scope(request.header("X-Control-Scope")) else {
         return problem(400, "Choose a configured control scope.");
     };
@@ -1681,7 +1508,6 @@ fn control_session(
 fn control_release(
     request: &Request,
     path: &str,
-    origin: &str,
     operator: &Control,
     deadline: Instant,
 ) -> HttpResponse {
@@ -1704,9 +1530,6 @@ fn control_release(
             )
         }
         "POST" => {
-            if request.header("Origin") != Some(origin) {
-                return problem(403, "Release requires a request from this console.");
-            }
             let Some((number, grant)) = path.split_once('/').and_then(|(number, grant)| {
                 Some((operation_number(number)?, operation_number(grant)?))
             }) else {
@@ -1890,7 +1713,6 @@ fn control_teaching(
 
 fn control_operation(
     request: &Request,
-    origin: &str,
     operator: &Control,
     emergency_stop: &EmergencyStop,
     dispatched_open_epoch: Option<u64>,
@@ -1932,9 +1754,7 @@ fn control_operation(
                     "Emergency stop is latched. Clear E-Stop before issuing control operations.",
                 );
             };
-            if request.header("Origin") != Some(origin)
-                || !operator.owns(request.header("X-Control-Session"), &scope.name)
-            {
+            if !operator.owns(request.header("X-Control-Session"), &scope.name) {
                 return problem(403, "This request has no active control session.");
             }
             let operation = match manual_operation(request, action) {
@@ -2098,138 +1918,6 @@ mod tests {
         assert!(relative_gimbal_command(&json!({"yaw_deg": 5, "roll_deg": 7})).is_none());
         assert!(relative_gimbal_command(&json!([5, -2])).is_none());
         assert!(relative_gimbal_command(&json!({"yaw_deg": 5, "pitch_deg": 1e40})).is_none());
-    }
-
-    #[test]
-    fn body_self_test_rejects_unsampled_missing_duplicate_binding_mismatch_and_unconfigured() {
-        let expected_joints: BTreeSet<String> =
-            ["j1", "j2"].into_iter().map(String::from).collect();
-        let expected = ("m3.2-body", &expected_joints);
-
-        let all_unsampled = json!({
-            "connected": true,
-            "started": { "binding": "m3.2-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Fault": { "kind": "NotSampled", "detail": "outside scope" } }],
-                    [2, "j2", { "Fault": { "kind": "NotSampled", "detail": "outside scope" } }],
-                ]
-            }
-        });
-        let (status, detail) = evaluate_body_self_test(&all_unsampled, Some(expected));
-        assert_eq!(status, "warn");
-        assert!(detail.contains("0/2 measured, 2 unsampled"));
-
-        let partial = json!({
-            "connected": true,
-            "started": { "binding": "m3.2-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                    [2, "j2", { "Fault": { "kind": "NotSampled", "detail": "outside scope" } }],
-                ]
-            }
-        });
-        assert_eq!(evaluate_body_self_test(&partial, Some(expected)).0, "warn");
-
-        // Missing configured axis (only 1 of 2 reported) must NOT pass as 1/1.
-        let missing_axis = json!({
-            "connected": true,
-            "started": { "binding": "m3.2-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                ]
-            }
-        });
-        let (miss_status, miss_detail) = evaluate_body_self_test(&missing_axis, Some(expected));
-        assert_eq!(miss_status, "warn");
-        assert!(miss_detail.contains("1/2 measured") && miss_detail.contains("1 missing"));
-
-        // Duplicate axis ID must be rejected even if both names are present.
-        let duplicate_id = json!({
-            "connected": true,
-            "started": { "binding": "m3.2-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                    [1, "j2", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                ]
-            }
-        });
-        let (dup_status, dup_detail) = evaluate_body_self_test(&duplicate_id, Some(expected));
-        assert_eq!(dup_status, "warn");
-        assert!(dup_detail.contains("1 duplicate/invalid"));
-
-        // Missing observation binding must NOT pass even when joint names match.
-        let missing_binding = json!({
-            "connected": true,
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                    [2, "j2", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                ]
-            }
-        });
-        let (mb_status, mb_detail) = evaluate_body_self_test(&missing_binding, Some(expected));
-        assert_eq!(mb_status, "warn");
-        assert!(mb_detail.contains("missing observation binding"));
-
-        // Mismatched observation binding must NOT pass even when joint names match.
-        let wrong_binding = json!({
-            "connected": true,
-            "started": { "binding": "other-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                    [2, "j2", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                ]
-            }
-        });
-        let (wb_status, wb_detail) = evaluate_body_self_test(&wrong_binding, Some(expected));
-        assert_eq!(wb_status, "warn");
-        assert!(wb_detail.contains("binding mismatch"));
-
-        // Measured samples missing finite position_rad or velocity_rad_per_s must NOT pass.
-        let missing_kinematics = json!({
-            "connected": true,
-            "started": { "binding": "m3.2-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "alarm": false, "torque_enabled": false } }],
-                    [2, "j2", { "Measured": { "position_rad": 0.1, "alarm": false, "torque_enabled": false } }],
-                ]
-            }
-        });
-        let (mk_status, mk_detail) = evaluate_body_self_test(&missing_kinematics, Some(expected));
-        assert_eq!(mk_status, "warn");
-        assert!(mk_detail.contains("2 missing kinematics"));
-
-        let healthy = json!({
-            "connected": true,
-            "started": { "binding": "m3.2-body" },
-            "feedback_fresh": true,
-            "feedback": {
-                "samples": [
-                    [1, "j1", { "Measured": { "position_rad": 0.0, "velocity_rad_per_s": 0.0, "alarm": false, "torque_enabled": false } }],
-                    [2, "j2", { "Measured": { "position_rad": -0.25, "velocity_rad_per_s": 0.01, "alarm": false, "torque_enabled": false } }],
-                ]
-            }
-        });
-        // Without a configured expected binding + joint set, self-test cannot claim "pass".
-        assert_eq!(evaluate_body_self_test(&healthy, None).0, "warn");
-        assert_eq!(evaluate_body_self_test(&healthy, Some(expected)).0, "pass");
-        assert_eq!(
-            evaluate_body_self_test(&json!({"connected": false}), Some(expected)).0,
-            "fail"
-        );
     }
 
     #[test]
@@ -4707,8 +4395,72 @@ mod tests {
         .unwrap()
         .with_emergency_stop(estop.clone());
 
-        let origin = "http://127.0.0.1:18050".to_owned();
-        let ctx = RouteContext {
+        let origin = "http://127.0.0.1:18050";
+        let ctx = test_route_context(
+            estop.clone(),
+            Some(provider),
+            true,
+            OriginPolicy::new("127.0.0.1:18050".parse().unwrap(), None),
+        );
+
+        // Complete a full Stop -> Confirmed -> Clear cycle so the console transitions Open(epoch0) -> Open(epoch1).
+        let latched = estop.latch();
+        estop.record_outcome(latched, true);
+        estop.try_clear(latched).unwrap();
+        let epoch1 = estop.open_epoch().unwrap();
+        assert_ne!(epoch0, epoch1);
+
+        let reset_req = Request::for_test(
+            "POST",
+            "/api/control/simulation-reset/7",
+            &[
+                ("Origin", origin),
+                ("X-Simulation-Binding", "body"),
+                ("X-Reset-Boot", "boot-id"),
+                ("X-Reset-Until", "999999999"),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            handle_at_epoch(
+                &reset_req,
+                &ctx,
+                Some(epoch0),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .status,
+            423
+        );
+        let session_req = Request::for_test(
+            "POST",
+            "/api/control/session",
+            &[("Origin", origin), ("X-Control-Scope", "joint")],
+            Vec::new(),
+        );
+        assert_eq!(
+            handle_at_epoch(
+                &session_req,
+                &ctx,
+                Some(epoch0),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .status,
+            423
+        );
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero writes/connections on writable peer, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_route_context(
+        estop: EmergencyStop,
+        provider: Option<Control>,
+        simulation_reset: bool,
+        origin_policy: OriginPolicy,
+    ) -> RouteContext {
+        RouteContext {
             task: Arc::new(TaskHttp {
                 endpoint: None,
                 simulation_model: None,
@@ -4720,16 +4472,16 @@ mod tests {
                 voice_commands: None,
             }),
             control: ControlHttp {
-                simulation_reset: true,
-                provider: Some(provider),
+                simulation_reset,
+                provider,
                 request: Mutex::new(()),
             },
             emergency_stop: estop.clone(),
-            observations: Arc::new(crate::observation::Sources::default()),
+            observations: Arc::new(Sources::default()),
             audio: crate::audio::MachineAudio::new(None),
-            system: crate::system::SystemMonitor::new(None, estop.clone()),
+            system: SystemMonitor::new(None, estop),
             media: Arc::new(
-                crate::media::MediaHub::start(
+                MediaHub::start(
                     None,
                     std::collections::BTreeMap::new(),
                     None,
@@ -4746,62 +4498,76 @@ mod tests {
                 .unwrap(),
             ),
             recorder: None,
-            origin: origin.clone(),
+            origin_policy,
             pages: RenderedPages {
                 index: String::new(),
                 setup: String::new(),
             },
-        };
+        }
+    }
 
-        // Complete a full Stop -> Confirmed -> Clear cycle so the console transitions Open(epoch0) -> Open(epoch1).
-        let latched = estop.latch();
-        estop.record_outcome(latched, true);
-        estop.try_clear(latched).unwrap();
-        let epoch1 = estop.open_epoch().unwrap();
-        assert_ne!(epoch0, epoch1);
-
-        // 1. Stale POST /api/control/simulation-reset/7 dispatched during Open(epoch0) MUST be rejected
-        //    with HTTP 423 even though system is now Open(epoch1), with ZERO bytes written to peer!
-        let reset_req = Request::for_test(
+    #[test]
+    fn settle_route_enforces_origin_and_gimbal_stop_waits_for_busy_lock() {
+        let ctx = Arc::new(test_route_context(
+            EmergencyStop::default(),
+            None,
+            false,
+            OriginPolicy::new("127.0.0.1:8080".parse().unwrap(), None),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ok_req = Request::for_test(
             "POST",
-            "/api/control/simulation-reset/7",
+            "/api/control/session/settle",
             &[
-                ("Origin", &origin),
-                ("X-Simulation-Binding", "body"),
-                ("X-Reset-Boot", "boot-id"),
-                ("X-Reset-Until", "999999999"),
+                ("Host", "localhost:8080"),
+                ("Origin", "http://localhost:8080"),
             ],
             Vec::new(),
         );
-        let reset_resp = handle_at_epoch(
-            &reset_req,
-            &ctx,
-            Some(epoch0),
-            Instant::now() + Duration::from_secs(2),
+        assert_eq!(
+            handle_at_epoch(&ok_req, &ctx, Some(0), deadline).status,
+            204
         );
-        assert_eq!(reset_resp.status, 423);
-
-        // 2. Stale POST /api/control/session dispatched during Open(epoch0) MUST also be rejected with HTTP 423!
-        let session_req = Request::for_test(
+        let bad_req = Request::for_test(
             "POST",
-            "/api/control/session",
-            &[("Origin", &origin), ("X-Control-Scope", "joint")],
+            "/api/control/session/settle",
+            &[
+                ("Host", "localhost:8080"),
+                ("Origin", "http://evil.example:8080"),
+            ],
             Vec::new(),
         );
-        let session_resp = handle_at_epoch(
-            &session_req,
-            &ctx,
-            Some(epoch0),
-            Instant::now() + Duration::from_secs(2),
+        assert_eq!(
+            handle_at_epoch(&bad_req, &ctx, Some(0), deadline).status,
+            403
         );
-        assert_eq!(session_resp.status, 423);
 
-        // Verify the live writable control listener received ZERO connections / ZERO writes.
-        match listener.accept() {
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            other => panic!("expected zero writes/connections on writable peer, got {other:?}"),
-        }
+        let holder_ctx = Arc::clone(&ctx);
+        let locked = Arc::new(std::sync::Barrier::new(2));
+        let holder_barrier = Arc::clone(&locked);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_ctx.control.request.lock().unwrap();
+            holder_barrier.wait();
+            std::thread::sleep(Duration::from_millis(25));
+        });
+        locked.wait();
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let headers = [
+            ("Host", "127.0.0.1:8080"),
+            ("Origin", "http://127.0.0.1:8080"),
+        ];
+        let ordinary = Request::for_test(
+            "POST",
+            "/api/control/gimbal/body-joint/7",
+            &headers,
+            Vec::new(),
+        );
+        assert_eq!(
+            handle_at_epoch(&ordinary, &ctx, Some(0), deadline).status,
+            429
+        );
+        let stop = Request::for_test("POST", "/api/control/gimbal/stop/8", &headers, Vec::new());
+        assert_eq!(handle_at_epoch(&stop, &ctx, Some(0), deadline).status, 404);
+        holder.join().unwrap();
     }
 }

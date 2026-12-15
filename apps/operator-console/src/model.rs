@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
-    io::{self, Cursor},
+    io,
     os::{
         fd::{FromRawFd, OwnedFd},
         unix::net::UnixDatagram,
@@ -21,7 +21,8 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 
-use crate::media::AssetBody;
+pub type PoseSocketId = (u64, u64, i64, i64);
+pub type PoseSample = (serde_json::Value, Option<PoseSocketId>);
 
 pub struct Model {
     manifest: Manifest,
@@ -37,6 +38,8 @@ struct Manifest {
     binding: String,
     #[serde(deserialize_with = "joint_map")]
     joints: BTreeMap<String, Joint>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    gimbal_joints: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,7 +88,7 @@ fn joint_map<'de, D: Deserializer<'de>>(input: D) -> Result<BTreeMap<String, Joi
     input.deserialize_map(JointMap)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pose<'a> {
     binding: &'a str,
@@ -93,25 +96,28 @@ struct Pose<'a> {
     root_position_m: [f64; 3],
     root_orientation_wxyz: [f64; 4],
     joint_positions_rad: BTreeMap<&'a str, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     angular_velocity_rad_s: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     projected_gravity: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ground_contacts_m: Option<Vec<[f64; 3]>>,
-}
-
-fn json_asset(bytes: Vec<u8>) -> (&'static str, AssetBody, usize) {
-    let size = bytes.len();
-    ("application/json", Box::new(Cursor::new(bytes)), size)
 }
 
 impl Model {
     pub fn open(manifest: &Path, pose_socket: Option<&Path>) -> Result<Self> {
-        ensure!(
-            manifest.is_absolute(),
-            "Robot preview manifest path must be absolute"
-        );
-        let manifest = manifest
-            .canonicalize()
-            .context("Resolve installed robot preview manifest")?;
+        let manifest = crate::args::resolve_file_asset_path(manifest, "Robot preview manifest")?;
+        Self::open_canonical(manifest, pose_socket)
+    }
+
+    #[cfg(test)]
+    fn open_in(base: &Path, manifest: &Path, pose_socket: Option<&Path>) -> Result<Self> {
+        let manifest =
+            crate::args::resolve_file_asset_path_in(base, manifest, "Robot preview manifest")?;
+        Self::open_canonical(manifest, pose_socket)
+    }
+
+    fn open_canonical(manifest: PathBuf, pose_socket: Option<&Path>) -> Result<Self> {
         let root = manifest
             .parent()
             .context("Robot preview manifest has no asset directory")?;
@@ -213,7 +219,7 @@ impl Model {
         })
     }
 
-    fn read_pose(&self, path: &Path, deadline: Instant) -> Result<Vec<u8>> {
+    fn read_pose_value(&self, path: &Path, deadline: Instant) -> Result<serde_json::Value> {
         let bytes = Self::read_snapshot(path, 2, deadline)?;
         let pose: Pose<'_> = serde_json::from_slice(&bytes)?;
         let norm_squared: f64 = pose.root_orientation_wxyz.iter().map(|n| n * n).sum();
@@ -241,7 +247,7 @@ impl Model {
                     .is_some_and(|value| value.is_finite())),
             "Robot pose does not match the paired model"
         );
-        Ok(bytes)
+        Ok(serde_json::to_value(&pose)?)
     }
 
     pub fn binding(&self) -> &str {
@@ -252,45 +258,110 @@ impl Model {
         self.pose_socket.is_some()
     }
 
-    pub fn read_pose_value(&self, deadline: Instant) -> Option<serde_json::Value> {
+    pub fn read_pose_sample(&self, deadline: Instant) -> Option<PoseSample> {
         let path = self.pose_socket.as_deref()?;
-        let bytes = self.read_pose(path, deadline).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let meta = std::fs::metadata(path).ok();
+        let value = self.read_pose_value(path, deadline).ok()?;
+        #[cfg(unix)]
+        let socket_id = meta.map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        });
+        #[cfg(not(unix))]
+        let socket_id = None;
+        Some((value, socket_id))
     }
 
     pub fn feedback_joints(&self) -> BTreeSet<String> {
         self.manifest.joints.keys().cloned().collect()
     }
 
-    pub fn asset(
-        &self,
-        name: &str,
-        deadline: Instant,
-    ) -> Option<Result<(&'static str, AssetBody, usize)>> {
-        if name == "pose" {
-            return Some(
-                self.read_pose(self.pose_socket.as_deref()?, deadline)
-                    .map(json_asset),
-            );
-        }
+    pub fn gimbal_joints(&self) -> &BTreeSet<String> {
+        &self.manifest.gimbal_joints
+    }
+
+    pub fn asset(&self, name: &str) -> Option<Result<(&'static str, Vec<u8>)>> {
         if name == "manifest" {
             return Some(
                 serde_json::to_vec(&self.manifest)
-                    .map(json_asset)
+                    .map(|bytes| ("application/json", bytes))
                     .map_err(Into::into),
             );
         }
         let path = self.files.get(name)?;
         Some((|| {
-            let file = File::open(path)?;
-            let metadata = file.metadata()?;
+            let metadata = std::fs::metadata(path)?;
             ensure!(metadata.is_file(), "Robot preview asset is not a file");
-            let size = usize::try_from(metadata.len())?;
-            Ok((
-                "application/octet-stream",
-                Box::new(file) as AssetBody,
-                size,
-            ))
+            Ok(("application/octet-stream", std::fs::read(path)?))
         })())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_in_loads_confined_relative_payload_manifest_and_rejects_escapes() {
+        let root = unique_temp_dir("console-model-payload");
+        let payload = root.join("payload");
+        fs::create_dir_all(payload.join("urdf")).unwrap();
+        fs::create_dir_all(payload.join("meshes")).unwrap();
+        fs::write(payload.join("urdf/robot.urdf"), b"<robot name=\"robot\"/>").unwrap();
+        fs::write(
+            payload.join("meshes/body.stl"),
+            b"solid body\nendsolid body\n",
+        )
+        .unwrap();
+        let manifest_json = serde_json::json!({
+            "urdf": "urdf/robot.urdf",
+            "meshes": ["meshes/body.stl"],
+            "binding": "test-binding",
+            "joints": {
+                "hip": {"name": "hip_joint", "direction": 1, "offset_rad": 0.0}
+            }
+        });
+        fs::write(
+            payload.join("robot-preview.json"),
+            manifest_json.to_string(),
+        )
+        .unwrap();
+
+        let model = Model::open_in(&root, Path::new("payload/robot-preview.json"), None)
+            .expect("relative payload/robot-preview.json should open cleanly");
+        assert_eq!(model.binding(), "test-binding");
+        assert!(model.asset("urdf/robot.urdf").unwrap().is_ok());
+        assert!(model.asset("meshes/body.stl").unwrap().is_ok());
+
+        // Parent traversal and outside-payload paths must fail closed.
+        assert!(Model::open_in(&root, Path::new("payload/../outside.json"), None).is_err());
+        assert!(Model::open_in(&root, Path::new("other/robot-preview.json"), None).is_err());
+
+        // Symlink inside payload/ pointing outside payload/ must be rejected after canonicalization.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-manifest.json");
+            fs::write(&outside, manifest_json.to_string()).unwrap();
+            let link = payload.join("escape.json");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                Model::open_in(&root, Path::new("payload/escape.json"), None).is_err(),
+                "symlink escaping payload/ must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

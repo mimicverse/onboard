@@ -14,14 +14,15 @@ use std::{
 };
 
 use onboard_realtime_wire::{
-    ControlReleaseState, Motion, PowerReading, ThermalZoneReading, ToolOutcomeStatus,
-    ToolResultData, ToolResultPayload,
+    ControlReleaseState, Motion, ToolOutcomeStatus, ToolResultData, ToolResultPayload,
 };
 use onboard_robot_control_sdk::{Adoption, Outcome};
 
 use crate::{
     AppState,
-    control::{AdmissionGuard, Control, EmergencyStopLatched, GimbalCommand, JogOperation},
+    control::{
+        AdmissionGuard, Control, EmergencyStopLatched, GimbalCommand, JogOperation, OpenedSession,
+    },
     realtime::{DirectToolOutcome, VoiceSessionGate},
     routes,
 };
@@ -276,7 +277,7 @@ fn open_voice_scope(
     admit: &AdmissionGuard,
     scope: &str,
     deadline: Instant,
-) -> ToolResult<(String, serde_json::Value)> {
+) -> ToolResult<OpenedSession> {
     ensure_admitted(gate, admit, &format!("opening {scope} control"))?;
     if slot.is_some() {
         let release_state = release_held_control(provider, slot, deadline);
@@ -308,46 +309,29 @@ fn open_voice_scope(
             "Control session is currently held by the operator panel.",
         )));
     }
-    let opened = match provider.open_in_epoch(scope, admit.epoch(), deadline) {
-        Ok(Some(val)) => val,
-        Ok(None) => {
-            return Err(Box::new(ToolResultPayload::simple(
-                false,
-                ToolOutcomeStatus::Unavailable,
-                format!("Control mode '{scope}' is unavailable."),
-            )));
-        }
-        Err(error) => {
-            return Err(Box::new(classify_control_error(
-                &error,
-                &format!("opening {scope} control"),
-                false,
-                None,
-            )));
-        }
-    };
-    let Some(token) = opened
-        .get("session")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-    else {
-        return Err(Box::new(ToolResultPayload::simple(
+    match provider.open_in_epoch(scope, admit.epoch(), deadline) {
+        Ok(Some(opened)) => Ok(opened),
+        Ok(None) => Err(Box::new(ToolResultPayload::simple(
             false,
-            ToolOutcomeStatus::Failed,
-            "Missing control session token.",
-        )));
-    };
-    Ok((token, opened))
+            ToolOutcomeStatus::Unavailable,
+            format!("Control mode '{scope}' is unavailable."),
+        ))),
+        Err(error) => Err(Box::new(classify_control_error(
+            &error,
+            &format!("opening {scope} control"),
+            false,
+            None,
+        ))),
+    }
 }
 
-fn find_joint_limits(opened: &serde_json::Value, joint: &str) -> ToolResult<(f64, f64)> {
+fn find_joint_limits(opened: &OpenedSession, joint: &str) -> ToolResult<(f64, f64)> {
     let entry = opened
-        .get("joint_limits")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|entry| entry.get("joint").and_then(serde_json::Value::as_str) == Some(joint))
-        })
+        .joint_limits
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|entry| entry.joint == joint)
         .ok_or_else(|| {
             Box::new(ToolResultPayload::simple(
                 false,
@@ -355,15 +339,7 @@ fn find_joint_limits(opened: &serde_json::Value, joint: &str) -> ToolResult<(f64
                 format!("Joint '{joint}' is not available for single-motor control."),
             ))
         })?;
-    let lo = entry
-        .get("min_rad")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(f64::NEG_INFINITY);
-    let hi = entry
-        .get("max_rad")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(f64::INFINITY);
-    Ok((lo, hi))
+    Ok((entry.min_rad, entry.max_rad))
 }
 
 fn check_joint_bounds(joint: &str, position_rad: f64, (lo, hi): (f64, f64)) -> ToolResult<()> {
@@ -437,22 +413,27 @@ fn execute_voice_motor_jog(
             return *err;
         }
     } else {
-        let (token, opened) =
-            match open_voice_scope(provider, &mut held, gate, &admit, "joint", deadline) {
-                Ok(pair) => pair,
-                Err(err) => return *err,
-            };
+        let opened = match open_voice_scope(provider, &mut held, gate, &admit, "joint", deadline) {
+            Ok(opened) => opened,
+            Err(err) => return *err,
+        };
         let bounds = match find_joint_limits(&opened, joint)
             .and_then(|bounds| check_joint_bounds(joint, position_rad, bounds).map(|()| bounds))
         {
             Ok(bounds) => bounds,
             Err(err) => {
-                let _ = provider.close_and_settle(&token, "joint", None, next_voice_op(), deadline);
+                let _ = provider.close_and_settle(
+                    &opened.session,
+                    "joint",
+                    None,
+                    next_voice_op(),
+                    deadline,
+                );
                 return *err;
             }
         };
         *held = Some(VoiceLease {
-            token,
+            token: opened.session,
             scope: "joint".into(),
             joint: Some(joint.to_owned()),
             limits: Some(bounds),
@@ -619,10 +600,11 @@ fn execute_voice_gimbal(
         );
     };
     let mut held = lease.lock().unwrap_or_else(|e| e.into_inner());
-    let (token, _) = match open_voice_scope(provider, &mut held, gate, &admit, "gimbal", deadline) {
-        Ok(pair) => pair,
+    let opened = match open_voice_scope(provider, &mut held, gate, &admit, "gimbal", deadline) {
+        Ok(opened) => opened,
         Err(err) => return *err,
     };
+    let token = opened.session;
     *held = Some(VoiceLease {
         token,
         scope: "gimbal".into(),
@@ -696,108 +678,45 @@ pub(crate) fn execute_ws_tool(
     let deadline = Instant::now() + state.timeout;
     match motion {
         Motion::EmergencyStop => {
-            let (_, payload) = routes::execute_emergency_stop(
+            let outcome = routes::execute_emergency_stop_typed(
                 &state.routes.emergency_stop,
                 &state.routes.control,
                 &state.routes.task,
                 deadline,
             );
-            let control_release = payload
-                .get("control_release")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown");
-            if matches!(control_release, "confirmed_released" | "idle") {
+            if matches!(outcome.control_release, "confirmed_released" | "idle") {
                 *lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-            let ok = payload.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-            let status = match payload
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-            {
+            let status = match outcome.status {
                 "confirmed_released" => ToolOutcomeStatus::Released,
                 "requested_pending" => ToolOutcomeStatus::Pending,
                 _ => ToolOutcomeStatus::Unknown,
             };
             DirectToolOutcome::Result(ToolResultPayload::with_data(
-                ok,
+                outcome.ok,
                 status,
-                payload
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Emergency stop latched."),
+                outcome.message,
                 ToolResultData::EmergencyStop {
-                    latched: true,
-                    control_release: control_release.to_owned(),
-                    motion_release: payload
-                        .get("motion_release")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                    finite_tasks_release: payload
-                        .get("finite_tasks_release")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
+                    latched: outcome.latched,
+                    control_release: outcome.control_release.to_owned(),
+                    motion_release: outcome.motion_release.to_owned(),
+                    finite_tasks_release: outcome.finite_tasks_release.to_owned(),
                 },
             ))
         }
         Motion::ReadSystemStatus => {
-            let sample = state.routes.system.sample(deadline);
-            let result = if sample.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-                let thermal_zones = sample
-                    .get("thermal_zones")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|zone| {
-                                Some(ThermalZoneReading {
-                                    name: zone.get("name")?.as_str()?.to_owned(),
-                                    temperature_c: zone.get("temperature_c")?.as_f64()?,
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let power = sample
-                    .get("power")
-                    .and_then(serde_json::Value::as_object)
-                    .map(|obj| PowerReading {
-                        voltage_v: obj.get("voltage_v").and_then(serde_json::Value::as_f64),
-                        current_a: obj.get("current_a").and_then(serde_json::Value::as_f64),
-                        power_w: obj.get("power_w").and_then(serde_json::Value::as_f64),
-                        soc_percent: obj.get("soc_percent").and_then(serde_json::Value::as_f64),
-                    });
-                ToolResultPayload::with_data(
+            let result = match state.routes.system.voice_status(deadline) {
+                Some(data) => ToolResultPayload::with_data(
                     true,
                     ToolOutcomeStatus::Completed,
                     "Read system status.",
-                    ToolResultData::SystemStatus {
-                        cpu_usage_percent: sample
-                            .get("cpu_usage_percent")
-                            .and_then(serde_json::Value::as_f64),
-                        memory_total_bytes: sample
-                            .get("memory_total_bytes")
-                            .and_then(serde_json::Value::as_u64),
-                        memory_available_bytes: sample
-                            .get("memory_available_bytes")
-                            .and_then(serde_json::Value::as_u64),
-                        disk_available_bytes: sample
-                            .get("disk_available_bytes")
-                            .and_then(serde_json::Value::as_u64),
-                        uptime_secs: sample
-                            .get("uptime_secs")
-                            .and_then(serde_json::Value::as_u64),
-                        thermal_zones,
-                        power,
-                    },
-                )
-            } else {
-                ToolResultPayload::simple(
+                    data,
+                ),
+                None => ToolResultPayload::simple(
                     false,
                     ToolOutcomeStatus::Unavailable,
                     "System telemetry is unavailable.",
-                )
+                ),
             };
             DirectToolOutcome::Result(result)
         }
@@ -1109,7 +1028,7 @@ mod tests {
             .open("joint", Instant::now() + Duration::from_secs(2))
             .unwrap()
             .unwrap();
-        let token = opened["session"].as_str().unwrap().to_owned();
+        let token = opened.session;
         let grant_outcome = provider
             .jog(
                 101,

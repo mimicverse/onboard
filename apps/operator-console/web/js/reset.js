@@ -58,9 +58,11 @@ export function initResetPanel() {
       "Cannot read the original reset request. Restore access to this tab’s record and reload to check its receipt.";
   }
 
-  const library = element("skill-select");
+  const library =
+    element("skill-panel")?.dataset.motionConfigured !== "false" ? element("skill-select") : null;
   const render = () => {
-    resetPanel.hidden = !library && !pending && !supported && !message.textContent;
+    resetPanel.hidden =
+      (!binding && !pending) || (!library && !pending && !supported && !message.textContent);
     const available =
       binding && (skillOwnsReset ? canResetOwner && (supported || !selectedResetTarget()) : supported);
     button.disabled =
@@ -80,7 +82,7 @@ export function initResetPanel() {
         : "Restore the simulation’s starting pose";
   };
 
-  services.hasResetPanel = () => true;
+  services.hasResetPanel = () => Boolean(binding || pending);
   services.isIdleResetBusy = () => idleResetBusy;
   services.resetBlocksStart = () =>
     unreadableResetRecord || idleResetBusy || Boolean(pending && pending.binding === binding);
@@ -220,5 +222,6 @@ export function initResetPanel() {
     if (pending) await runReset();
   }
 
+  render();
   if (binding) void discoverReset();
 }

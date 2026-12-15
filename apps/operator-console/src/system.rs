@@ -12,9 +12,15 @@ use std::{
     time::Instant,
 };
 
+use onboard_realtime_wire::{PowerReading, ThermalZoneReading, ToolResultData};
 use serde_json::{Value, json};
 
 use crate::control::EmergencyStop;
+
+pub(crate) struct SystemSelfTest {
+    pub(crate) ok: bool,
+    pub(crate) detail: String,
+}
 
 pub(crate) struct SystemMonitor {
     socket: Option<PathBuf>,
@@ -36,18 +42,110 @@ impl SystemMonitor {
     }
 
     pub(crate) fn sample(&self, deadline: Instant) -> Value {
-        let mut snap = if let Some(ref sock) = self.socket
-            && let Ok(val) = onboard_operator_client::system::sample(sock, deadline)
-            && val.get("ok").and_then(Value::as_bool) == Some(true)
-        {
-            val
-        } else {
-            self.local_fallback()
-        };
+        let board_monitor_configured = self.socket.is_some();
+        let (mut snap, source, board_monitor_available, board_monitor_error) =
+            match self.socket.as_deref() {
+                Some(sock) => match onboard_operator_client::system::sample(sock, deadline) {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        (val, "board-monitor", Some(true), None)
+                    }
+                    other => {
+                        let err = match other {
+                            Ok(val) => val
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("board-monitor returned non-ok response")
+                                .to_owned(),
+                            Err(err) => err.to_string(),
+                        };
+                        (
+                            self.local_fallback(),
+                            "host-fallback",
+                            Some(false),
+                            Some(err),
+                        )
+                    }
+                },
+                None => (self.local_fallback(), "host-fallback", None, None),
+            };
+        let degraded = board_monitor_configured && board_monitor_available == Some(false);
         if let Some(obj) = snap.as_object_mut() {
+            obj.insert("source".into(), json!(source));
+            obj.insert(
+                "board_monitor_configured".into(),
+                json!(board_monitor_configured),
+            );
+            obj.insert(
+                "board_monitor_available".into(),
+                json!(board_monitor_available),
+            );
+            obj.insert("degraded".into(), json!(degraded));
+            obj.insert("board_monitor_error".into(), json!(board_monitor_error));
             obj.insert("emergency_stop".into(), self.emergency_stop.status_json());
         }
         snap
+    }
+
+    pub(crate) fn self_test(&self, deadline: Instant) -> SystemSelfTest {
+        let system = self.sample(deadline);
+        let degraded = system.get("degraded").and_then(Value::as_bool) == Some(true);
+        let ok = system.get("ok").and_then(Value::as_bool) == Some(true) && !degraded;
+        let cpu = system["cpu_usage_percent"].as_f64().unwrap_or(0.0);
+        let detail = if degraded {
+            format!(
+                "Board monitor unavailable (host fallback: {}); CPU {:.1}%",
+                system["board_monitor_error"]
+                    .as_str()
+                    .unwrap_or("IPC error"),
+                cpu
+            )
+        } else {
+            format!(
+                "CPU {:.1}% ({})",
+                cpu,
+                system["source"].as_str().unwrap_or("host-fallback")
+            )
+        };
+        SystemSelfTest { ok, detail }
+    }
+
+    pub(crate) fn voice_status(&self, deadline: Instant) -> Option<ToolResultData> {
+        let sample = self.sample(deadline);
+        if sample.get("ok").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let thermal_zones = sample
+            .get("thermal_zones")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|zone| {
+                        Some(ThermalZoneReading {
+                            name: zone.get("name")?.as_str()?.to_owned(),
+                            temperature_c: zone.get("temperature_c")?.as_f64()?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let power = sample
+            .get("power")
+            .and_then(Value::as_object)
+            .map(|obj| PowerReading {
+                voltage_v: obj.get("voltage_v").and_then(Value::as_f64),
+                current_a: obj.get("current_a").and_then(Value::as_f64),
+                power_w: obj.get("power_w").and_then(Value::as_f64),
+                soc_percent: obj.get("soc_percent").and_then(Value::as_f64),
+            });
+        Some(ToolResultData::SystemStatus {
+            cpu_usage_percent: sample.get("cpu_usage_percent").and_then(Value::as_f64),
+            memory_total_bytes: sample.get("memory_total_bytes").and_then(Value::as_u64),
+            memory_available_bytes: sample.get("memory_available_bytes").and_then(Value::as_u64),
+            disk_available_bytes: sample.get("disk_available_bytes").and_then(Value::as_u64),
+            uptime_secs: sample.get("uptime_secs").and_then(Value::as_u64),
+            thermal_zones,
+            power,
+        })
     }
 
     fn local_fallback(&self) -> Value {
@@ -283,4 +381,35 @@ fn read_wireless() -> Value {
         }
     }
     Value::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn system_monitor_distinguishes_host_fallback_from_degraded_board_monitor() {
+        let host_only = SystemMonitor::new(None, EmergencyStop::default());
+        let snap = host_only.sample(Instant::now() + Duration::from_secs(1));
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["source"], "host-fallback");
+        assert_eq!(snap["board_monitor_configured"], false);
+        assert!(snap["board_monitor_available"].is_null());
+        assert_eq!(snap["degraded"], false);
+
+        let missing_board = SystemMonitor::new(
+            Some(PathBuf::from(
+                "/nonexistent/onboard-board-monitor-test.sock",
+            )),
+            EmergencyStop::default(),
+        );
+        let degraded = missing_board.sample(Instant::now() + Duration::from_secs(1));
+        assert_eq!(degraded["ok"], true);
+        assert_eq!(degraded["source"], "host-fallback");
+        assert_eq!(degraded["board_monitor_configured"], true);
+        assert_eq!(degraded["board_monitor_available"], false);
+        assert_eq!(degraded["degraded"], true);
+        assert!(degraded["board_monitor_error"].as_str().is_some());
+    }
 }

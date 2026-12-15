@@ -10,31 +10,98 @@ import {
   consoleFetch,
   consoleInstance,
   element,
+  isConsoleChanged,
 } from "../api.js";
 import {
+  cancellationRetryRow,
+  cancellationText,
   getCurrentLookup,
   getHandbackSelection,
   getRuntimeFailure,
   getRuntimeIdentity,
   readHandback,
+  recoveryStatusText,
+  recoveryText,
   reportRuntimeUnavailable,
+  returnedToInitialPose,
   setTaskInputValue,
   showChoices,
+  showEarlierCancellationReceipts,
   showTask,
   skillServiceAvailable,
+  transferText,
 } from "../runtime.js";
 import {
+  HANDBACK_REQUIRED,
   SKILL_STORAGE,
+  closedCancellation,
+  isAcceptedCancellation,
+  ordinaryHandbackConfirmed,
+  originalCancelExecution,
   pendingVoiceCancellation,
   runEnded,
   settledOriginal,
+  taskServiceBusy,
   withdrawalRequested,
 } from "./state.js";
 
-export function createSkillLifecycle(store, callbacks) {
-  const { retry, handback, checkHandback, retryRelease, stageStatus } = store.dom;
+export function createSkillLifecycle(store, deps) {
+  const { retry, handback, checkHandback, retryRelease, stageStatus, previousCancellations } =
+    store.dom;
 
   const MAX_PREVIOUS_CANCELLATIONS = 16;
+
+  function showPreviousCancellations() {
+    if (!previousCancellations) return;
+    previousCancellations.replaceChildren(
+      ...(store.original?.previousCancellations ?? []).map((saved) => {
+        const { taskId, revision, execution, cancel, cancelRetry } = saved;
+        const row = document.createElement("li");
+        row.textContent = `Previous session · Task ${taskId} · Execution ${execution}`;
+        for (const [receipt, label] of [
+          [cancel, "Explicit cancellation"],
+          [cancelRetry, "Cancellation retry"],
+        ]) {
+          if (!receipt) continue;
+          const outcome = document.createElement("div");
+          outcome.textContent = cancellationText(receipt, label);
+          const check = document.createElement("button");
+          check.type = "button";
+          check.className = "secondary";
+          check.textContent = `Check cancellation ${receipt.number}`;
+          check.addEventListener("click", async () => {
+            check.disabled = true;
+            try {
+              const found = await store.lookupOriginal(saved.original);
+              if (
+                found.status !== 200 ||
+                found.value.task_id !== taskId ||
+                found.value.revision !== revision ||
+                !found.value.executions?.includes(execution)
+              ) {
+                throw Error();
+              }
+              const path = [taskId, "cancel-release", execution, receipt.number]
+                .map(encodeURIComponent)
+                .join("/");
+              const result = await call(`/api/task-handbacks/${path}`, {
+                signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+              });
+              if (result.status !== 200 || result.value?.number !== receipt.number) throw Error();
+              outcome.textContent = cancellationText(result.value, label);
+            } catch {
+              outcome.textContent = `${cancellationText(receipt, label)} · Current readback unavailable.`;
+            } finally {
+              check.disabled = false;
+            }
+          });
+          row.append(outcome, check);
+        }
+        return row;
+      }),
+    );
+    previousCancellations.hidden = !previousCancellations.childElementCount;
+  }
 
   function storeOriginal(value) {
     const history = store.original?.previousCancellations;
@@ -44,8 +111,8 @@ export function createSkillLifecycle(store, callbacks) {
       // Ignore storage quota or privacy-mode errors without breaking live skill state.
     }
     store.original = value;
-    if (value.previousCancellations !== history) callbacks.showPreviousCancellations();
-    callbacks.showStageHistory();
+    if (value.previousCancellations !== history) showPreviousCancellations();
+    deps.showStageHistory?.();
   }
 
   function retain(value) {
@@ -72,8 +139,8 @@ export function createSkillLifecycle(store, callbacks) {
     store.zeroConfirmationRequired = false;
     store.support = undefined;
     store.deviceFeedback = undefined;
-    callbacks.setFocusTarget(undefined);
-    callbacks.updateUI();
+    deps.setFocusTarget?.(undefined);
+    deps.updateUI();
   }
 
   const MAX_PULSE_FAILURES = 25;
@@ -103,7 +170,7 @@ export function createSkillLifecycle(store, callbacks) {
         owned.failures += 1;
         if (rejected || owned.failures >= MAX_PULSE_FAILURES) {
           dropLease();
-          callbacks.display(
+          deps.display(
             "Connection lost. Check the original request and confirm device release in Run details.",
           );
           return;
@@ -119,7 +186,7 @@ export function createSkillLifecycle(store, callbacks) {
   function leaveMotion() {
     const next = store.switching?.next?.original ?? store.original?.successor?.next?.original;
     const activeHardwareRun =
-      store.dom?.simulation === false &&
+      (store.dom?.uprightHold ?? store.dom?.simulation === false) &&
       Boolean(store.lease) &&
       (store.original?.action === "submit" || Boolean(store.switching));
     store.switching = undefined;
@@ -189,7 +256,7 @@ export function createSkillLifecycle(store, callbacks) {
       stageStatus.textContent = "Current device support is unconfirmed.";
     }
     stageStatus.hidden = false;
-    callbacks.updateUI();
+    deps.updateUI();
     if (!readOk || (!store.support && !action)) {
       return { ok: false, status: "unknown", message: stageStatus.textContent };
     }
@@ -229,7 +296,7 @@ export function createSkillLifecycle(store, callbacks) {
       if (selected.state !== "Active") {
         if (!readPendingCancel() && !waitingForNewWorld()) return;
         if (!store.busy && !store.withdrawing && store.checked) {
-          await callbacks.showMotionHandback(selected, true);
+          await onShowMotionHandback(selected, true);
         } else {
           scheduleRefresh();
         }
@@ -241,7 +308,7 @@ export function createSkillLifecycle(store, callbacks) {
         taskIsCurrent() &&
         store.checked &&
         !store.busy &&
-        !callbacks.isSendingSpeed() &&
+        !deps.isSendingSpeed() &&
         !store.withdrawing;
       if (canReadTask() && skillServiceAvailable() && !store.taskRefreshRequest) {
         const failure = getRuntimeFailure();
@@ -268,12 +335,12 @@ export function createSkillLifecycle(store, callbacks) {
         }
       }
       if (store.task === selected) {
-        if (!store.busy && !callbacks.isSendingSpeed() && store.original?.manual) {
+        if (!store.busy && !deps.isSendingSpeed() && store.original?.manual) {
           store.support = undefined;
           store.deviceFeedback = undefined;
           stageStatus.textContent = "Device support is unconfirmed.";
         }
-        callbacks.updateUI();
+        deps.updateUI();
         scheduleRefresh();
       }
     }, ACTIVE_TASK_REFRESH_MS);
@@ -318,7 +385,7 @@ export function createSkillLifecycle(store, callbacks) {
       previous.revision !== value.revision ||
       (runEnded(value.state) && !store.original?.pending && !settledOriginal(store.original))
     ) {
-      void callbacks.showMotionHandback(value);
+      void onShowMotionHandback(value);
     }
     store.checked = true;
     if (
@@ -328,7 +395,7 @@ export function createSkillLifecycle(store, callbacks) {
       showTask(value, kind);
     }
     if (selectRecord && !getCurrentLookup()) setTaskInputValue(value.task_id);
-    callbacks.updateUI();
+    deps.updateUI();
     scheduleRefresh();
   }
 
@@ -340,7 +407,7 @@ export function createSkillLifecycle(store, callbacks) {
     handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
     showChoices(element("motion-choices"));
     store.checked = true;
-    callbacks.display(text, detail);
+    deps.display(text, detail);
   }
 
   function settleClosedOriginal({ status: code, value }, { withdrawal = false } = {}) {
@@ -352,9 +419,9 @@ export function createSkillLifecycle(store, callbacks) {
         : store.checked
           ? ""
           : "The original request expired. Its run outcome is unconfirmed.";
-      callbacks.display(notice, value.detail);
+      deps.display(notice, value.detail);
       if (store.checked && runEnded(store.task.state)) {
-        void callbacks.showMotionHandback(store.task);
+        void onShowMotionHandback(store.task);
       }
       return {
         ok: false,
@@ -396,14 +463,14 @@ export function createSkillLifecycle(store, callbacks) {
     if (store.original !== currentSaved) return;
     retry.hidden = Boolean(store.previousWorldRun()) || store.isAcceptedCancellationPending();
     if (store.previousWorldRun()) {
-      callbacks.display("", detail);
+      deps.display("", detail);
       return;
     }
     if (retry.hidden) {
-      callbacks.display("Cancellation in progress.");
+      deps.display("Cancellation in progress.");
       return;
     }
-    callbacks.display(
+    deps.display(
       pendingVoiceCancellation(currentSaved)
         ? "Voice cancellation is unconfirmed. Check the original request in Run details."
         : withdrawalRequested(currentSaved)
@@ -421,6 +488,416 @@ export function createSkillLifecycle(store, callbacks) {
     setSkillTask(record, "submission", selectRecord);
   }
 
+  async function recoverRelease(task, saved, { recover_execution, after_cancel_release }) {
+    const current = () =>
+      !isConsoleChanged() &&
+      store.original?.original === saved.original &&
+      store.task?.task_id === task.task_id &&
+      store.task.revision === task.revision;
+    await store.motionHandbackRequest?.request;
+    if (!current() || retryRelease.hidden) return;
+    const headers = after_cancel_release
+      ? { "X-After-Cancel-Release": after_cancel_release }
+      : undefined;
+    const result = await store
+      .postOriginalId(`/api/motion/recover-handback/${recover_execution}`, saved.original, headers)
+      .catch(() => undefined);
+    if (!current()) return;
+    const readback = await showMotionHandback(store.task);
+    const recovered =
+      saved.manual && saved.action === "cancel"
+        ? settledOriginal(store.original)
+        : readback?.value?.settled === true;
+    if (current() && result?.status !== 200 && !recovered) {
+      deps.showRunDetail(
+        result?.value.detail ?? "Recovery reply unavailable. Check device release.",
+      );
+    }
+  }
+
+  function showMotionHandback(task, refreshing = false, fresh = false, retryReadUntil = 0) {
+    if (!runEnded(task.state) || !store.isLinkedRun(task)) {
+      handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
+      store.setHandbackState("", false);
+      return;
+    }
+    const matches = (other) =>
+      other?.task_id === task.task_id &&
+      other.revision === task.revision &&
+      other.state === task.state;
+    const saved = store.original;
+    const failure = getRuntimeFailure();
+    if (
+      !fresh &&
+      matches(store.motionHandbackRequest?.task) &&
+      store.motionHandbackRequest.saved === saved
+    ) {
+      return store.motionHandbackRequest.request;
+    }
+    const stillCurrent = () =>
+      matches(store.task) &&
+      store.isLinkedRun(store.task) &&
+      store.original?.original === saved?.original &&
+      store.original?.action === saved?.action &&
+      store.motionHandbackRequest?.request === request;
+
+    const explicitCancel = saved?.manual && saved.action === "cancel";
+    const cancellationPending = explicitCancel && saved.pending;
+    if (store.previousWorldRun()) {
+      store.previousWorld.canStart = false;
+      deps.updateUI();
+    }
+    handback.hidden = checkHandback.hidden = false;
+    retryRelease.hidden = true;
+    if (!refreshing && !store.handbackState) {
+      handback.textContent = cancellationPending
+        ? "Checking cancellation…"
+        : "Checking device release…";
+    }
+
+    const request = (async () => {
+      let readFailure;
+      try {
+        let result = await readHandback(task.task_id, fresh, retryReadUntil);
+        while (taskServiceBusy(result) && performance.now() + 200 < retryReadUntil) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          if (!stillCurrent() || document.hidden || isConsoleChanged()) return;
+          if (performance.now() >= retryReadUntil) break;
+          result = await readHandback(task.task_id, true, retryReadUntil);
+        }
+        if (!stillCurrent()) return;
+        if (result.status !== 200) readFailure = result.value?.detail;
+        if (
+          result.status !== 200 ||
+          result.value?.task_id !== task.task_id ||
+          result.value.revision !== task.revision
+        ) {
+          throw Error();
+        }
+        const { settled, executions } = result.value;
+        const originalExecution = originalCancelExecution(task, executions);
+        if (saved?.manual && !store.matchesManualHandback(task, result.value, originalExecution)) {
+          throw Error();
+        }
+        const needsOriginal = settled && saved?.original && !saved.pending && !settledOriginal(saved);
+        const observedCancel = originalExecution?.cancel;
+        const knownCancel = store.task.cancel;
+        const wrongNumber =
+          knownCancel?.number && observedCancel?.number && knownCancel.number !== observedCancel.number;
+        const cancellation = wrongNumber ? undefined : observedCancel;
+        const cancelRetry = wrongNumber ? undefined : originalExecution?.cancel_retry;
+        const displayedCancellation = cancellation ?? knownCancel;
+
+        if (store.original === saved && explicitCancel) {
+          if (
+            result.value.revision === task.revision &&
+            typeof result.value.previous_world?.can_start === "boolean" &&
+            closedCancellation(cancellation) &&
+            (!cancelRetry ||
+              (closedCancellation(cancelRetry) &&
+                BigInt(cancelRetry.number) > BigInt(cancellation.number)))
+          ) {
+            store.previousWorld = {
+              original: saved.original,
+              taskId: task.task_id,
+              revision: task.revision,
+              execution: originalExecution.execution_id,
+              cancel: cancellation,
+              cancelRetry,
+              canStart: result.value.previous_world.can_start,
+              runtimeFailure: failure,
+            };
+          } else if (store.previousWorldRun()) {
+            store.previousWorld.canStart = false;
+          }
+        }
+
+        const historical = store.previousWorldRun();
+        if (explicitCancel && displayedCancellation?.number) {
+          store.task.cancel = displayedCancellation;
+          if (isAcceptedCancellation(displayedCancellation)) retry.hidden = true;
+          else if (
+            isAcceptedCancellation(knownCancel) &&
+            ["pending", "unconfirmed"].includes(displayedCancellation.state)
+          ) {
+            retry.hidden = false;
+          }
+        }
+
+        const cancellationConfirmed =
+          cancellation?.state === "confirmed" || cancelRetry?.state === "confirmed";
+        const cancellationDeclined =
+          explicitCancel &&
+          !historical &&
+          !wrongNumber &&
+          result.value.revision === task.revision &&
+          cancellation?.denied === true &&
+          !cancelRetry;
+        const releasedAfterDenial =
+          cancellationDeclined && settled && ordinaryHandbackConfirmed(originalExecution);
+        const latestCancellation = cancelRetry ?? displayedCancellation;
+        const awaitingRegistration =
+          !cancelRetry &&
+          cancellation?.state === "unconfirmed" &&
+          originalExecution?.handback_recovery_status === "ready";
+
+        if (
+          cancellationPending &&
+          !historical &&
+          store.original === saved &&
+          latestCancellation?.number &&
+          (latestCancellation.state === "pending" || awaitingRegistration)
+        ) {
+          if (
+            store.pendingCancelRefresh?.saved !== saved ||
+            !matches(store.pendingCancelRefresh.task) ||
+            store.pendingCancelRefresh.number !== latestCancellation.number ||
+            (store.pendingCancelRefresh.registrationUntil !== undefined) !== awaitingRegistration
+          ) {
+            store.pendingCancelRefresh = {
+              task,
+              saved,
+              number: latestCancellation.number,
+              registrationUntil: awaitingRegistration
+                ? performance.now() + BROWSER_READ_TIMEOUT_MS
+                : undefined,
+            };
+          }
+        } else if (store.pendingCancelRefresh?.saved === saved) {
+          store.pendingCancelRefresh = undefined;
+        }
+
+        const needsRecovery =
+          !settled || (cancellationPending && !cancellationConfirmed && !releasedAfterDenial);
+        const deviceExecutions = saved?.manual
+          ? originalExecution
+            ? [originalExecution]
+            : []
+          : executions;
+        const confirmed =
+          cancellationConfirmed ||
+          (!explicitCancel && deviceExecutions.some(ordinaryHandbackConfirmed));
+        const denied = executions.find((item) => item.status === "Acquisition denied");
+        const transfer = originalExecution?.transfer;
+
+        if (transfer) {
+          handback.textContent = transferText(transfer);
+        } else if (releasedAfterDenial) {
+          handback.textContent = "Device release confirmed. The requested reset was declined.";
+        } else if (settled && confirmed) {
+          handback.textContent = explicitCancel
+            ? "Cancellation confirmed. Device release confirmed."
+            : "Device release confirmed.";
+        } else if (cancellationPending) {
+          handback.textContent = store.isAcceptedCancellationPending()
+            ? "Cancellation in progress."
+            : "Cancellation is unconfirmed.";
+        } else {
+          handback.textContent = settled
+            ? denied
+              ? "The device denied the skill’s start."
+              : "No device operation recorded."
+            : "Device release is unconfirmed.";
+          if (denied?.evidence) handback.append(document.createElement("br"), denied.evidence);
+        }
+
+        const followup = executions.find((item) => item.recovery);
+        if (followup) handback.append(document.createElement("br"), recoveryText(followup.recovery));
+        if (displayedCancellation?.number) {
+          handback.append(document.createElement("br"), cancellationText(displayedCancellation));
+        }
+        if (cancelRetry) {
+          const latest = cancellationRetryRow(cancelRetry);
+          handback.append(latest);
+          showEarlierCancellationReceipts(task.task_id, originalExecution, latest);
+        }
+
+        if (settled === true && cancellationConfirmed && store.original === saved && cancellationPending) {
+          retain({ ...saved, pending: false, settled: true });
+          store.message = "";
+          retry.hidden = true;
+        }
+        if (releasedAfterDenial && store.original === saved && cancellationPending) {
+          retain({ ...saved, pending: false, settled: true, cancelDeclined: true });
+          store.message = "";
+        }
+
+        const recoveryExecutions = cancellationPending
+          ? [wrongNumber ? undefined : originalExecution].filter(Boolean)
+          : executions;
+        const eligible = recoveryExecutions.find(
+          (item) =>
+            item.handback_recovery_status === "ready" &&
+            typeof item.recover_execution === "string" &&
+            (!cancellationPending ||
+              typeof item.after_cancel_release === "string" ||
+              (cancellationDeclined && item.recover_after_denied_cancel === true)),
+        );
+        if (needsRecovery && !eligible) {
+          const readiness = recoveryExecutions.map(recoveryStatusText).find(Boolean);
+          if (readiness) handback.append(document.createElement("br"), readiness);
+        }
+        retryRelease.hidden = Boolean(historical) || !needsRecovery || !eligible || !saved?.original;
+        retryRelease.onclick = retryRelease.hidden
+          ? null
+          : () => {
+              if (
+                !store.busy &&
+                !store.withdrawing &&
+                !isConsoleChanged() &&
+                store.original === saved &&
+                matches(store.task)
+              ) {
+                void deps.run(() => recoverRelease(task, saved, eligible));
+              }
+            };
+
+        const nextState =
+          settled && (!cancellationPending || cancellationConfirmed || releasedAfterDenial)
+            ? transfer
+              ? "transferred"
+              : confirmed || releasedAfterDenial
+                ? "confirmed"
+                : denied
+                  ? "denied"
+                  : "settled"
+            : "unconfirmed";
+        if (nextState !== "unconfirmed") {
+          store.deviceFeedback = denied ?? originalExecution;
+          if (store.message === HANDBACK_REQUIRED) store.message = "";
+        }
+        const returned = Boolean(
+          settled && explicitCancel && [cancellation, cancelRetry].some(returnedToInitialPose),
+        );
+        store.setHandbackState(nextState, returned);
+        checkHandback.hidden = !needsRecovery;
+        deps.updateUI();
+
+        if (
+          needsOriginal &&
+          store.original === saved &&
+          (!retryReadUntil || performance.now() < retryReadUntil)
+        ) {
+          const verified = await store.lookupOriginal(saved.original).catch(() => undefined);
+          if (!stillCurrent()) return;
+          const recordedBeforeExpiry =
+            verified?.status === 422 &&
+            verified.value.disposition === "Expired" &&
+            store.isLinkedRun(task);
+          if (
+            store.original === saved &&
+            ((verified?.status === 200 && matches(verified.value)) || recordedBeforeExpiry)
+          ) {
+            retain({ ...saved, settled: true });
+          }
+        }
+        checkHandback.hidden = !needsRecovery && (!needsOriginal || settledOriginal(store.original));
+        return result;
+      } catch {
+        if (stillCurrent()) {
+          if (store.previousWorldRun()) store.previousWorld.canStart = false;
+          store.setHandbackState("", false);
+          handback.textContent = "Device release could not be checked.";
+          if (typeof readFailure === "string" && readFailure) {
+            handback.append(document.createElement("br"), readFailure);
+          }
+          if (store.task.cancel?.number) {
+            handback.append(document.createElement("br"), cancellationText(store.task.cancel));
+          }
+          retryRelease.hidden = true;
+        }
+      } finally {
+        if (stillCurrent()) {
+          deps.updateUI();
+          scheduleRefresh();
+        }
+      }
+    })().finally(() => {
+      if (store.motionHandbackRequest?.request === request) {
+        store.motionHandbackRequest = undefined;
+      }
+    });
+    store.motionHandbackRequest = { task, saved, request };
+    return request;
+  }
+
+  const onShowMotionHandback = deps.showMotionHandback ?? showMotionHandback;
+
+  async function requireTaskHandback(starting = false) {
+    const task = store.task;
+    if (!task) return;
+    if (!store.isLinkedRun(task)) {
+      throw Error("Check the original request on this target before continuing.");
+    }
+    const result = await (runEnded(task.state)
+      ? onShowMotionHandback(task, false, starting)
+      : readHandback(task.task_id, starting));
+    if (store.previousWorldRun()) {
+      if (
+        !store.isLinkedRun(task) ||
+        result?.value?.previous_world?.can_start !== true ||
+        !store.canStartAfterCancellation()
+      ) {
+        throw Error("The new simulation cannot start a skill yet.");
+      }
+      return;
+    }
+    if (
+      !store.isLinkedRun(task) ||
+      result?.status !== 200 ||
+      result.value.task_id !== task.task_id ||
+      result.value.revision !== task.revision ||
+      !result.value.settled
+    ) {
+      throw Error(HANDBACK_REQUIRED);
+    }
+    if (originalCancelExecution(task, result.value.executions)?.transfer) {
+      throw Error("Control transferred to the next skill. Check the receiving task.");
+    }
+  }
+
+  async function restorePreviousCancellation(saved) {
+    const history = saved.previousCancellations ?? [];
+    const previous = history.at(-1);
+    if (!previous || store.original !== saved || isConsoleChanged()) return;
+    if (store.lease) dropLease();
+    store.checked = false;
+    storeOriginal({
+      original: previous.original,
+      action: "cancel",
+      manual: true,
+      pending: true,
+      previousCancellations: history.slice(0, -1),
+    });
+    await deps.findOriginal();
+  }
+
+  async function recheckPreviousWorld(saved) {
+    const previous = saved.previousCancellations?.at(-1);
+    if (!previous) return false;
+    const result = await readHandback(previous.taskId, true).catch(() => undefined);
+    if (store.original !== saved || isConsoleChanged()) return false;
+    const value = result?.value;
+    const execution = value?.executions?.find(
+      (item) => item.execution_id === previous.execution && item.grant_owner === previous.execution,
+    );
+    return (
+      result?.status === 200 &&
+      value.task_id === previous.taskId &&
+      value.revision === previous.revision &&
+      value.previous_world?.can_start === true &&
+      closedCancellation(execution?.cancel) &&
+      execution.cancel.number === previous.cancel.number &&
+      execution.cancel_retry?.number === previous.cancelRetry?.number
+    );
+  }
+
+  if (typeof checkHandback?.addEventListener === "function") {
+    checkHandback.addEventListener("click", () => {
+      if (store.task) void onShowMotionHandback(store.task);
+    });
+  }
+
   return {
     storeOriginal,
     retain,
@@ -434,5 +911,10 @@ export function createSkillLifecycle(store, callbacks) {
     settleClosedOriginal,
     showUncertain,
     settleTask,
+    showPreviousCancellations,
+    showMotionHandback: onShowMotionHandback,
+    requireTaskHandback,
+    restorePreviousCancellation,
+    recheckPreviousWorld,
   };
 }
