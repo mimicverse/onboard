@@ -6,35 +6,25 @@ SPDX-License-Identifier: GPL-3.0-only
 import {
   BROWSER_READ_TIMEOUT_MS,
   call,
-  consumeNdjsonStream,
   element,
   isConsoleChanged,
   parseServerMonotonicHeader,
   setText,
 } from "./api.js";
 import { formatGimbalFault } from "./observations.js";
+import { buildTouchHeatmapCells, touchHeatLevel } from "./media.js";
+import {
+  anchoredExpiryMs,
+  createObservationStream,
+  resolveClientDeadlineMs,
+} from "./stream.js";
 import { initSystemMonitor } from "./system.js";
+
+export { resolveClientDeadlineMs };
 
 const STREAM_IDLE_WATCHDOG_MS = 5000;
 const STREAM_BACKOFF_MIN_MS = 250;
 const STREAM_BACKOFF_MAX_MS = 3000;
-
-export function resolveClientDeadlineMs({
-  validUntilMs,
-  clockOffset,
-  receivedAt,
-  maxHorizonMs = STREAM_IDLE_WATCHDOG_MS,
-}) {
-  // Strictly require an absolute server monotonic deadline anchored to a causal client clock
-  // offset; never fall back to granting a full relative TTL when protocol clock fields are absent.
-  if (Number.isFinite(validUntilMs) && Number.isFinite(clockOffset)) {
-    const absDeadline = clockOffset + validUntilMs;
-    return Number.isFinite(receivedAt)
-      ? Math.min(absDeadline, receivedAt + maxHorizonMs)
-      : absDeadline;
-  }
-  return null;
-}
 
 export function projectTorqueSafety(obs) {
   const safety = obs?.torque_safety;
@@ -172,15 +162,7 @@ export function initSetupWizard() {
     const grid = document.createElement("div");
     grid.className = "touch-matrix";
     grid.setAttribute("aria-label", `${title} electrodes`);
-    const cells = new Map();
-    for (let idx = 0; idx < count; idx++) {
-      const cell = document.createElement("div");
-      cell.className = "touch-cell";
-      cell.dataset.electrode = String(idx);
-      cell.textContent = `E${idx}`;
-      grid.append(cell);
-      cells.set(idx, cell);
-    }
+    const cells = buildTouchHeatmapCells(grid, count);
     wrapper.append(heading, grid);
     touchContainer.append(wrapper);
     entry = { wrapper, heading, cells, confirmed: new Set() };
@@ -191,7 +173,10 @@ export function initSetupWizard() {
   resetBtn.addEventListener("click", () => {
     for (const panel of touchPanels.values()) {
       panel.confirmed.clear();
-      for (const cell of panel.cells.values()) setState(cell, "");
+      for (const cell of panel.cells.values()) {
+        setState(cell, "");
+        cell.dataset.heat = "0";
+      }
     }
   });
 
@@ -287,6 +272,8 @@ export function initSetupWizard() {
     const prev = activeFrame;
     activeFrame = null;
     clearImuDisplay();
+    setState(gimbalStatus, "stale");
+    setText(gimbalStatus, "Unavailable");
     if (connState !== undefined) setState(conn, connState);
     if (connText !== undefined) setText(conn, connText);
     setState(bodyStatus, "stale");
@@ -422,8 +409,24 @@ export function initSetupWizard() {
     return nextAxisExpiry;
   }
 
+  function revokeForConsoleRestart() {
+    revokeConfirmation(
+      "Console restarted",
+      "Console instance changed; reload before trusting torque-off status.",
+      {
+        connState: "unavailable",
+        connText: "Reload required",
+        clearRows: "Console restarted — reload page.",
+      },
+    );
+  }
+
   function renderObservation(obs, receivedAt, { dispatchEstop = true, clockOffset = null } = {}) {
-    if (stopped || document.hidden || isConsoleChanged()) return;
+    if (isConsoleChanged()) {
+      revokeForConsoleRestart();
+      return;
+    }
+    if (stopped || document.hidden) return;
     clearEvidenceTimer();
     const now = performance.now();
     const frameReceivedAt = Number.isFinite(receivedAt) ? receivedAt : now;
@@ -472,15 +475,27 @@ export function initSetupWizard() {
 
     const gimbalSource = obs?.gimbal_observation ?? obs;
     const gimbal = gimbalSource?.gimbal;
+    const gimbalServerMs = gimbalSource?.server_monotonic_ms ?? obs?.server_monotonic_ms;
+    const gimbalValidForMs = gimbalSource?.gimbal_receive_valid_for_ms;
+    const gimbalExpiresAt =
+      gimbalValidForMs !== undefined && gimbalValidForMs !== null
+        ? anchoredExpiryMs(gimbalValidForMs, gimbalServerMs, clockOffset, frameReceivedAt)
+        : null;
+    const gimbalExpired =
+      gimbalExpiresAt !== null && (!Number.isFinite(gimbalExpiresAt) || gimbalExpiresAt <= now);
     const gimbalLive = Boolean(
-      gimbalSource?.connected && gimbalSource?.gimbal_recently_received && gimbal,
+      gimbalSource?.connected && gimbalSource?.gimbal_recently_received && gimbal && !gimbalExpired,
     );
     if (gimbalLive) {
+      if (gimbalExpiresAt !== null && gimbalExpiresAt < nextExpiry) {
+        nextExpiry = gimbalExpiresAt;
+      }
       const fault = gimbal.fault ?? 0;
+      const isThreeAxis = Boolean(gimbal.body_joints_supported || gimbal.body_joints);
       setState(gimbalStatus, fault === 0 ? "available" : "unavailable");
       setText(
         gimbalStatus,
-        fault === 0 ? `State ${gimbal.state ?? 0}` : `Fault ${formatGimbalFault(fault)}`,
+        fault === 0 ? `State ${gimbal.state ?? 0}` : `Fault ${formatGimbalFault(fault, isThreeAxis)}`,
       );
     } else if (gimbal && gimbalSource?.connected) {
       setState(gimbalStatus, "stale");
@@ -578,7 +593,15 @@ export function initSetupWizard() {
     .filter(Boolean);
 
   let audioTimer;
+  const audioConfigured =
+    document.querySelector('meta[name="audio-configured"]')?.content !== "false";
+
   async function pollAudio() {
+    if (!audioConfigured) {
+      setState(audioStatus, "stale");
+      setText(audioStatus, "Not configured");
+      return;
+    }
     if (stopped || document.hidden || isConsoleChanged()) return;
     audioTimer = undefined;
     try {
@@ -614,6 +637,7 @@ export function initSetupWizard() {
             if (!existing) return;
             for (const [idx, cell] of existing.cells.entries()) {
               setState(cell, existing.confirmed.has(idx) ? "confirmed" : "");
+              cell.dataset.heat = "0";
               setText(cell, `E${idx}`);
             }
           };
@@ -637,9 +661,11 @@ export function initSetupWizard() {
               if (!cell) continue;
               const pressed = mask != null && (BigInt(mask) & (1n << BigInt(idx))) !== 0n;
               if (pressed) panel.confirmed.add(idx);
-              const deltaText =
-                Array.isArray(deltas) && Number.isFinite(deltas[idx]) ? ` Δ${deltas[idx]}` : "";
+              const delta =
+                Array.isArray(deltas) && Number.isFinite(deltas[idx]) ? deltas[idx] : null;
+              const deltaText = delta == null ? "" : ` Δ${delta}`;
               setText(cell, `E${idx}${deltaText}`);
+              cell.dataset.heat = String(touchHeatLevel(delta, pressed));
               setState(cell, pressed ? "active" : panel.confirmed.has(idx) ? "confirmed" : "");
             }
           } catch {
@@ -654,7 +680,6 @@ export function initSetupWizard() {
     }
   }
 
-  let obsStreamController;
   async function pollObservationSnapshotOnce(connectionId) {
     const requestedAt = performance.now();
     try {
@@ -673,98 +698,59 @@ export function initSetupWizard() {
     return false;
   }
 
-  async function runObservationStream() {
-    let backoffMs = STREAM_BACKOFF_MIN_MS;
-    while (!stopped && !isConsoleChanged()) {
-      if (document.hidden) {
-        await new Promise((resolve) => {
-          document.addEventListener("visibilitychange", resolve, { once: true });
-        });
-        continue;
-      }
-      const controller = new AbortController();
-      obsStreamController = controller;
-      const connectionId = ++activeConnectionId;
-      try {
-        const outcome = await consumeNdjsonStream("/api/control/observations/stream", {
-          controller,
-          timeoutMs: STREAM_IDLE_WATCHDOG_MS,
-          onFrame: (frame, receivedAt, timing) => {
-            backoffMs = STREAM_BACKOFF_MIN_MS;
-            scheduleRender(frame, receivedAt, connectionId, timing?.clockOffset ?? null);
-          },
-        });
-        if (outcome === "unavailable") {
-          revokeConfirmation(
-            "Unknown",
-            "Observation stream is unavailable; torque-off state cannot be confirmed.",
-            {
-              connState: "stale",
-              connText: "Unavailable",
-              clearRows: "Observations are not configured.",
-            },
-          );
-          return;
-        }
-        if (outcome === "saturated") {
-          const ok = await pollObservationSnapshotOnce(connectionId);
-          if (!ok && !stopped && !document.hidden) {
-            revokeConfirmation(
-              "Disconnected",
-              "Observation snapshot failed; previous torque-off confirmation was revoked.",
-              { connState: "unavailable", connText: "Disconnected" },
-            );
-          }
-          backoffMs = STREAM_BACKOFF_MIN_MS;
-          await new Promise((resolve) => setTimeout(resolve, 250));
-          continue;
-        }
-        // Normal EOF or abrupt end MUST immediately revoke any active green confirmation.
-        if (!stopped && !document.hidden) {
-          revokeConfirmation(
-            "Stale telemetry",
-            "Observation stream ended; awaiting fresh torque-off verification.",
-            { connState: "stale", connText: "Reconnecting" },
-          );
-        }
-        if (!stopped && !document.hidden && !isConsoleChanged()) {
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
-          backoffMs = Math.min(STREAM_BACKOFF_MAX_MS, backoffMs * 2);
-        }
-      } catch {
-        if (!document.hidden && !stopped) {
-          revokeConfirmation(
-            "Disconnected",
-            "Observation stream lost; previous torque-off confirmation was revoked.",
-            {
-              connState: "unavailable",
-              connText: "Disconnected",
-              clearRows: "Disconnected",
-            },
-          );
-        }
-        if (!stopped && !isConsoleChanged()) {
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
-          backoffMs = Math.min(STREAM_BACKOFF_MAX_MS, backoffMs * 2);
-        }
-      } finally {
-        if (obsStreamController === controller) {
-          obsStreamController = undefined;
-        }
-      }
-    }
-    if (isConsoleChanged() && !stopped) {
+  const obsStream = createObservationStream({
+    timeoutMs: STREAM_IDLE_WATCHDOG_MS,
+    backoffMinMs: STREAM_BACKOFF_MIN_MS,
+    backoffMaxMs: STREAM_BACKOFF_MAX_MS,
+    onFrame: (frame, receivedAt, timing, connectionId) => {
+      activeConnectionId = connectionId;
+      scheduleRender(frame, receivedAt, connectionId, timing?.clockOffset ?? null);
+    },
+    onUnavailable: () => {
       revokeConfirmation(
-        "Console restarted",
-        "Console instance changed; reload before trusting torque-off status.",
+        "Unknown",
+        "Observation stream is unavailable; torque-off state cannot be confirmed.",
         {
-          connState: "unavailable",
-          connText: "Reload required",
-          clearRows: "Console restarted — reload page.",
+          connState: "stale",
+          connText: "Unavailable",
+          clearRows: "Observations are not configured.",
         },
       );
-    }
-  }
+    },
+    onSaturated: async (connectionId) => {
+      activeConnectionId = connectionId;
+      const ok = await pollObservationSnapshotOnce(connectionId);
+      if (!ok && !stopped && !document.hidden) {
+        revokeConfirmation(
+          "Disconnected",
+          "Observation snapshot failed; previous torque-off confirmation was revoked.",
+          { connState: "unavailable", connText: "Disconnected" },
+        );
+      }
+      return 250;
+    },
+    onEof: () => {
+      revokeConfirmation(
+        "Stale telemetry",
+        "Observation stream ended; awaiting fresh torque-off verification.",
+        { connState: "stale", connText: "Reconnecting" },
+      );
+    },
+    onError: () => {
+      revokeConfirmation(
+        "Disconnected",
+        "Observation stream lost; previous torque-off confirmation was revoked.",
+        {
+          connState: "unavailable",
+          connText: "Disconnected",
+          clearRows: "Disconnected",
+        },
+      );
+    },
+    onConsoleChanged: () => {
+      revokeForConsoleRestart();
+    },
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
@@ -777,9 +763,9 @@ export function initSetupWizard() {
         "Tab hidden; torque-off confirmation will re-verify when visible.",
         { connState: "stale", connText: "Paused" },
       );
-      if (obsStreamController) obsStreamController.abort();
+      obsStream.suspend();
     } else if (!stopped && !isConsoleChanged()) {
-      if (audioTimer === undefined) void pollAudio();
+      if (audioConfigured && audioTimer === undefined) void pollAudio();
       if (touchOrigins.length && touchTimer === undefined) void pollTouchSensors();
     }
   });
@@ -791,14 +777,18 @@ export function initSetupWizard() {
       connState: "stale",
       connText: "Disconnected",
     });
-    if (obsStreamController) obsStreamController.abort();
+    obsStream.stop();
   });
 
+  if (!audioConfigured) {
+    setState(audioStatus, "stale");
+    setText(audioStatus, "Not configured");
+  }
   if (!document.hidden) {
-    void pollAudio();
+    if (audioConfigured) void pollAudio();
     if (touchOrigins.length) void pollTouchSensors();
   }
-  void runObservationStream();
+  obsStream.start();
 }
 
 if (typeof document !== "undefined") {

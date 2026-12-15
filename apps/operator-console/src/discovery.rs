@@ -40,11 +40,13 @@ struct Packet {
     kind: String,
     label: String,
     origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
 }
 
 pub struct Discovery {
+    self_instance: String,
     self_origin: String,
-    allow_robot: bool,
     behind_proxy: bool,
     port: u16,
     cache: Mutex<Option<(Instant, Option<IpAddr>, Value)>>,
@@ -52,53 +54,60 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn start(
+        instance_id: &str,
         kind: &str,
         label: &str,
         origin: &str,
-        allow_robot: bool,
         behind_proxy: bool,
+        advertise: bool,
     ) -> Self {
         Self::start_on_port(
+            instance_id,
             kind,
             label,
             origin,
-            allow_robot,
             behind_proxy,
+            advertise,
             DISCOVERY_PORT,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_on_port(
+        instance_id: &str,
         kind: &str,
         label: &str,
         origin: &str,
-        allow_robot: bool,
         behind_proxy: bool,
+        advertise: bool,
         port: u16,
     ) -> Self {
-        let payload = serde_json::to_vec(&Packet {
-            v: 1,
-            kind: kind.to_owned(),
-            label: label.to_owned(),
-            origin: origin.to_owned(),
-        })
-        .unwrap_or_default();
-        match bind_responder(port) {
-            Ok(socket) => {
-                if let Err(error) = thread::Builder::new()
-                    .name("console-discovery".into())
-                    .spawn(move || serve_responder(socket, &payload))
-                {
-                    eprintln!("Discovery responder thread failed on port {port}: {error}");
+        if advertise {
+            let payload = serde_json::to_vec(&Packet {
+                v: 1,
+                kind: kind.to_owned(),
+                label: label.to_owned(),
+                origin: origin.to_owned(),
+                instance_id: (!instance_id.is_empty()).then(|| instance_id.to_owned()),
+            })
+            .unwrap_or_default();
+            match bind_responder(port) {
+                Ok(socket) => {
+                    if let Err(error) = thread::Builder::new()
+                        .name("console-discovery".into())
+                        .spawn(move || serve_responder(socket, &payload))
+                    {
+                        eprintln!("Discovery responder thread failed on port {port}: {error}");
+                    }
                 }
-            }
-            Err(error) => {
-                eprintln!("Discovery responder disabled on port {port}: {error}");
+                Err(error) => {
+                    eprintln!("Discovery responder disabled on port {port}: {error}");
+                }
             }
         }
         Self {
+            self_instance: instance_id.to_owned(),
             self_origin: origin.to_owned(),
-            allow_robot,
             behind_proxy,
             port,
             cache: Mutex::new(None),
@@ -127,8 +136,8 @@ impl Discovery {
             self.port,
             effective_peer,
             !self.behind_proxy,
+            &self.self_instance,
             &self.self_origin,
-            self.allow_robot,
             deadline,
         );
         let value = json!({
@@ -214,8 +223,8 @@ fn scan_targets(
     port: u16,
     peer_ip: Option<IpAddr>,
     allow_loopback_sim: bool,
+    self_instance: &str,
     self_origin: &str,
-    allow_robot: bool,
     deadline: Instant,
 ) -> Vec<(TargetInfo, bool)> {
     let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) else {
@@ -256,7 +265,7 @@ fn scan_targets(
 
     let window_end = Instant::now() + SCAN_WINDOW;
     let end = window_end.min(deadline);
-    let mut found: BTreeMap<String, TargetInfo> = BTreeMap::new();
+    let mut found: BTreeMap<String, (TargetInfo, bool)> = BTreeMap::new();
     let mut buf = [0u8; 1024];
 
     while found.len() < MAX_TARGETS {
@@ -278,15 +287,25 @@ fn scan_targets(
         {
             continue;
         }
-        let Some(origin) = normalize_origin(&packet.origin, sender.ip(), &packet.kind) else {
-            continue;
-        };
+        let is_self_instance = packet
+            .instance_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| !self_instance.is_empty() && id == self_instance);
+        let origin =
+            if let Some(normalized) = normalize_origin(&packet.origin, sender.ip(), &packet.kind) {
+                normalized
+            } else if is_self_instance
+                && sender.ip().is_loopback()
+                && packet.origin == self_origin
+                && is_trusted_self_https_origin(&packet.origin)
+            {
+                self_origin.to_owned()
+            } else {
+                continue;
+            };
         match packet.kind.as_str() {
-            "robot" => {
-                if !allow_robot {
-                    continue;
-                }
-            }
+            "robot" => {}
             "simulation" => {
                 if !is_loopback_origin(&origin)
                     || !simulation_belongs_to_peer(sender.ip(), peer_ip, allow_loopback_sim)
@@ -296,20 +315,24 @@ fn scan_targets(
             }
             _ => continue,
         }
-        found.entry(origin.clone()).or_insert(TargetInfo {
-            kind: packet.kind,
-            label: packet.label,
-            origin,
+        let is_current = match packet.instance_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) if !self_instance.is_empty() => id == self_instance,
+            _ => origin == self_origin,
+        };
+        let entry = found.entry(origin.clone()).or_insert_with(|| {
+            (
+                TargetInfo {
+                    kind: packet.kind,
+                    label: packet.label,
+                    origin,
+                },
+                is_current,
+            )
         });
+        entry.1 |= is_current;
     }
 
-    let mut list: Vec<(TargetInfo, bool)> = found
-        .into_values()
-        .map(|target| {
-            let current = target.origin == self_origin;
-            (target, current)
-        })
-        .collect();
+    let mut list: Vec<(TargetInfo, bool)> = found.into_values().collect();
     list.sort_by(|(a, a_cur), (b, b_cur)| {
         a_cur
             .cmp(b_cur)
@@ -333,7 +356,30 @@ fn simulation_belongs_to_peer(
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://[::1]:")
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    authority
+        .and_then(|a| crate::server::split_authority(a, 80))
+        .is_some_and(|(host, _)| host == "127.0.0.1" || host == "[::1]")
+}
+
+fn format_origin(scheme: &str, host: &str, port: u16) -> String {
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if port == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn is_trusted_self_https_origin(raw: &str) -> bool {
+    let Some(authority) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    authority.len() <= 128
+        && crate::server::split_authority(authority, 443)
+            .is_some_and(|(host, _)| crate::server::is_canonical_dns_host(host))
 }
 
 fn normalize_origin(raw: &str, sender: IpAddr, kind: &str) -> Option<String> {
@@ -341,28 +387,40 @@ fn normalize_origin(raw: &str, sender: IpAddr, kind: &str) -> Option<String> {
         .strip_prefix("http://")
         .map(|rest| ("http", rest))
         .or_else(|| raw.strip_prefix("https://").map(|rest| ("https", rest)))?;
-    if authority.is_empty()
-        || authority.len() > 128
-        || authority
-            .bytes()
-            .any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
-    {
+    if authority.len() > 128 {
         return None;
     }
-    let addr: SocketAddr = authority.parse().ok()?;
-    if addr.port() == 0 {
-        return None;
-    }
-    let resolved_ip = if addr.ip().is_unspecified() {
-        sender
-    } else if kind == "robot" && addr.ip() != sender {
-        // Prevent untrusted LAN packets from advertising arbitrary third-party IPs.
-        return None;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = crate::server::split_authority(authority, default_port)?;
+    let parsed_ip = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6)
     } else {
-        addr.ip()
+        host.parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| ip.to_string() == host)
+            .map(IpAddr::V4)
     };
-    let resolved = SocketAddr::new(resolved_ip, addr.port());
-    Some(format!("{scheme}://{resolved}"))
+    if let Some(ip) = parsed_ip {
+        let resolved_ip = if ip.is_unspecified() {
+            sender
+        } else if kind == "robot" && ip != sender {
+            // Prevent untrusted LAN packets from advertising arbitrary third-party IPs.
+            return None;
+        } else {
+            ip
+        };
+        let host_text = match resolved_ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        return Some(format_origin(scheme, &host_text, port));
+    }
+    // Untrusted LAN discovery packets may only advertise local mDNS `.local` hostnames
+    // matching the frontend target allowlist — never arbitrary external public DNS names.
+    if scheme == "https" && kind == "robot" && crate::server::is_local_mdns_host(host) {
+        return Some(format_origin(scheme, host, port));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -376,29 +434,41 @@ mod tests {
         drop(probe);
 
         let _sim = Discovery::start_on_port(
+            "inst-sim",
             "simulation",
             "MuJoCo simulation",
             "http://127.0.0.1:54877",
-            true,
             false,
+            true,
             test_port,
         );
         let _robot = Discovery::start_on_port(
+            "inst-robot",
             "robot",
             "Robot runtime",
             "http://0.0.0.0:8088",
+            false,
             true,
+            test_port,
+        );
+        let _blank = Discovery::start_on_port(
+            "inst-blank",
+            "robot",
+            "Blank switcher",
+            "http://127.0.0.1:9999",
+            false,
             false,
             test_port,
         );
         thread::sleep(Duration::from_millis(30));
 
+        // Even when bound to 0.0.0.0:8088, matching by instance_id marks the robot as current.
         let local_scan = scan_targets(
             test_port,
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             true,
-            "http://127.0.0.1:8088",
-            true,
+            "inst-robot",
+            "http://0.0.0.0:8088",
             Instant::now() + Duration::from_secs(1),
         );
         assert!(
@@ -411,7 +481,13 @@ mod tests {
             local_scan
                 .iter()
                 .any(|(t, cur)| t.kind == "robot" && t.origin == "http://127.0.0.1:8088" && *cur),
-            "expected robot in {local_scan:?}"
+            "expected robot marked current via instance_id in {local_scan:?}"
+        );
+        assert!(
+            !local_scan
+                .iter()
+                .any(|(t, _)| t.origin == "http://127.0.0.1:9999"),
+            "non-advertising blank console must not answer discovery probes: {local_scan:?}"
         );
 
         // A browser on a different LAN host must NOT see loopback simulations from another machine.
@@ -419,8 +495,8 @@ mod tests {
             test_port,
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
             true,
-            "http://127.0.0.1:8088",
-            true,
+            "inst-robot",
+            "http://0.0.0.0:8088",
             Instant::now() + Duration::from_secs(1),
         );
         assert!(
@@ -430,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_wildcard_origin_to_sender_ip_and_rejects_spoofed_robot_ip() {
+    fn normalizes_wildcard_origin_local_mdns_and_rejects_external_dns_and_spoofed_ip() {
         assert_eq!(
             normalize_origin(
                 "http://0.0.0.0:8088",
@@ -438,6 +514,39 @@ mod tests {
                 "robot",
             ),
             Some("http://192.0.2.10:8088".into())
+        );
+        assert_eq!(
+            normalize_origin(
+                "https://robot-unit.local",
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                "robot",
+            ),
+            Some("https://robot-unit.local".into())
+        );
+        assert_eq!(
+            normalize_origin(
+                "https://robot-unit.local:8443",
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                "robot",
+            ),
+            Some("https://robot-unit.local:8443".into())
+        );
+        // Untrusted UDP packets MUST NOT advertise external public DNS HTTPS origins.
+        assert_eq!(
+            normalize_origin(
+                "https://m32.example.com",
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                "robot",
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_origin(
+                "https://m32.example.com:8443",
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                "robot",
+            ),
+            None
         );
         assert_eq!(
             normalize_origin(

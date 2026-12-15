@@ -262,6 +262,7 @@ export function initSystemMonitor() {
       if (power && Number.isFinite(power.soc_percent)) {
         parts.push(`BAT ${Math.round(power.soc_percent)}%`);
       }
+      if (sample.degraded) parts.push("Board monitor degraded");
       pill.textContent = parts.join(" · ");
       pill.hidden = false;
     }
@@ -272,6 +273,11 @@ export function initSystemMonitor() {
         `CPU ${cpu.toFixed(1)}% · RAM ${formatBytesGiB(memTotal - memAvail)} / ${formatBytesGiB(memTotal)} · Disk free ${formatBytesGiB(sample.disk_available_bytes)}`,
         `Net RX ${formatNetKbps(sample.net_rx_bytes_per_sec)} kbps · TX ${formatNetKbps(sample.net_tx_bytes_per_sec)} kbps`,
       ];
+      if (sample.degraded) {
+        lines.unshift(
+          `Degraded: board-monitor unavailable (${sample.board_monitor_error ?? "IPC error"}); showing host fallback`,
+        );
+      }
       if (temp !== null) lines.push(`Peak thermal ${temp.toFixed(1)} °C`);
       if (sample.wireless && Number.isFinite(sample.wireless.rssi_dbm)) {
         lines.push(`Wi-Fi ${sample.wireless.interface}: ${sample.wireless.rssi_dbm} dBm`);

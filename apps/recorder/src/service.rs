@@ -31,7 +31,7 @@ use crate::{
     archive::{parent_dir, sync_directory},
     capture::{self, EventKind},
     inspection::{self, ArchiveEntry},
-    playback, stop,
+    playback,
 };
 
 type Response = recording::Response<Box<RawValue>>;
@@ -124,7 +124,7 @@ pub fn serve(config: Config<'_>) -> Result<()> {
         "Invalid Recorder waypoint byte budget"
     );
     let operator = ControlClient::new(config.timeout)?;
-    let shutdown = stop::signal()?;
+    let shutdown = crate::stop_signal()?;
     let listener = UnixListener::bind(config.endpoint).context("Bind Recorder control socket")?;
     listener.set_nonblocking(true)?;
     let (archive_reads, reads) = mpsc::sync_channel::<ArchiveRead>(1);

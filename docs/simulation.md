@@ -67,6 +67,27 @@ Voice credential isolation requires dedicated multi-UID service accounts (`relay
 
 Create the file on your machine using the fields in [Realtime voice](#realtime-voice). Keep your provider credential in the separate credential directory. Restart the launcher after changing your settings, then select **Assistant → Voice**.
 
+**3-step Voice Quickstart (local simulation):**
+
+1. Store your provider API key in a relay-only directory (`0700` dir, `0600` file owned by `relay_uid`):
+   ```sh
+   sudo install -d -m 0700 -o "$RELAY_UID" -g "$RELAY_UID" /var/lib/onboard-voice-creds
+   printf '%s' "$REALTIME_API_KEY" | sudo install -m 0600 -o "$RELAY_UID" -g "$RELAY_UID" /dev/stdin /var/lib/onboard-voice-creds/realtime-api-token
+   ```
+2. Write a minimal `voice.json` with top-level `relay_uid`, `credential_directory`, and `settings` (`endpoint`, `model`, `voice`) (see [Realtime voice](#realtime-voice)):
+   ```json
+   {
+     "relay_uid": 1001,
+     "credential_directory": "/var/lib/onboard-voice-creds",
+     "settings": {
+       "endpoint": "wss://...",
+       "model": "...",
+       "voice": "..."
+     }
+   }
+   ```
+3. Launch with `--voice-config /path/to/voice.json`, open `http://127.0.0.1:<port>` (or `http://localhost:<port>`), and select **Assistant → Voice**.
+
 ## Project geometry from standalone model archives
 
 For Linux simulation export, use the URDF and MJCF archives from the same
@@ -124,8 +145,6 @@ To match an existing runtime, use the per-program source commits and binary dige
 | `--single-joint-only` | Explicitly start in single-motor mode without Skill Runtime (requires `operator_joint` in the profile). |
 | `--models-dir DIR` | Override one or more ONNX policy models, manifests, and optional entry poses/references directly for dev/acceptance testing without rebuilding `library.pb` (mutually exclusive with `--sealed`). See [Adding or replacing a skill](adding-skills.md). |
 | `--sealed` | Enforce strict release-seal verification against top-level `SHA256SUMS` and `check-motion-evidence` (mutually exclusive with `--models-dir`). |
-| `--prepare-motion-request` | Print the motion qualification signing request JSON without starting services. |
-| `--capture-readbacks DIR` | Used with `--prepare-motion-request` to retain Control readback diagnostics under `DIR`. |
 
 ## Simulation Profile
 
@@ -139,7 +158,7 @@ The launcher reads a JSON profile with `schema_version: 1`. Build it from the re
 | `executables` | Absolute or Profile-relative paths for `control` and `console`. Provide `skill` when enabling skills. The bundled relay is resolved from the package manifest. For a source launch, install the relay alongside the Console executable. Use an absolute path for `s2_node` when configured. |
 | `browser` | Optional. Supply an argument array starting with the browser's absolute executable path. The launcher expands `{profile}` to a separate browser directory and appends the loopback URL. |
 | `console` | Loopback `port`, HTTP `workers`, and `io_timeout_ms`. Pass `--port <1-65535>` to `simulation/launch.py` to override the loopback port at startup without editing a checksum-locked profile. A Web Console configured for motion needs at least three HTTP workers for regular requests, withdrawal, and device readback. |
-| `console.media` | Optional. Give each Console media option and its arguments as one string array. Use `--camera-preview` for the main image, `--tactile-preview` for each tactile image, `--tactile-state` for pressure and contact, and `--tactile-electrode` for electrode labels. Use absolute socket paths accessible to the Console. From the extracted runtime directory, run `bin/onboard-console --help` for argument order and units. |
+| `console.media` | Optional JSON object of external Console sensor settings (`camera`, `tactile_previews`, `tactile_states`, `vision_tactile`) matching `onboard-console`'s `console-config-v1` `media` schema. Use absolute socket paths accessible to the Console. |
 | `camera_provider` | Optional. Set `config` to a locked camera configuration under `payload/` and assign a dedicated service `uid`. Point `executables.camera_provider` to the matching `onboard-simulation-camera`. The launcher supplies the main image stream. Use `console.media` for other streams. |
 | `services` | Supply `control_uid`, `console_uid`, and the shared `service_gid` for strict multi-UID supervision, Realtime or S2. An S2 Profile also requires `skill_uid`, `s2_uid`, and a separate `s2_bridge_gid`. Set a distinct non-root `browser_uid` when starting a desktop browser with separate service identities. Run with `sudo` (effective UID 0) for multi-UID isolation; running as a regular non-root desktop user without Voice or S2 runs all local simulation services in single-user mode under your UID. |
 | `payload` | Source `directory` (`"payload"` in packaged releases; do not duplicate a `sha256` map here — top-level `SHA256SUMS` is the single integrity manifest for `--sealed` runs). Contains the locked scene manifest, initial poses, optional head actuator file, and configured policy models, manifests, and transition references under `payload/`. |
@@ -246,7 +265,7 @@ their payload pins. Keep the entry IDs, artifacts, bindings, Task methods,
 motion selections and actual device materials.
 
 ```bash
-python3.12 -B simulation/launch.py --profile "$SIMULATION_PROFILE" --prepare-motion-request
+python3.12 -B -m build.prepare_motion_request --profile "$SIMULATION_PROFILE"
 ```
 
 The command stages the inputs in a temporary directory and runs Control's

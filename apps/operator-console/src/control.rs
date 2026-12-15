@@ -19,13 +19,18 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use onboard_operator_client::{ControlClient, PreparedRequest, Session};
 use onboard_robot_control_sdk::{
-    BootTime, JointWaypoint, Operation, OperationKind, Outcome, ReleaseTarget, Request,
+    BootTime, GimbalControl, JointLimit, JointWaypoint, Operation, OperationKind, Outcome,
+    ReleaseTarget, Request,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 pub use jog::Operation as JogOperation;
 pub use onboard_robot_control_sdk::{GimbalCommand, GimbalJointTarget, TeachingMode};
+
+pub type ConfiguredBodyProbe =
+    Arc<dyn Fn(Instant) -> Option<(String, BTreeSet<String>)> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Scope {
@@ -33,6 +38,53 @@ pub struct Scope {
     pub socket: std::path::PathBuf,
     pub binding: String,
     pub mode: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GimbalControlSummary {
+    pub resource: String,
+    pub yaw_deg: [f32; 2],
+    pub pitch_deg: [f32; 2],
+    pub roll_deg: Option<[f32; 2]>,
+}
+
+impl From<&GimbalControl> for GimbalControlSummary {
+    fn from(control: &GimbalControl) -> Self {
+        Self {
+            resource: control.resource.clone(),
+            yaw_deg: control.yaw_deg,
+            pitch_deg: control.pitch_deg,
+            roll_deg: control.roll_deg,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JointModeInfo {
+    pub binding: String,
+    pub mode: String,
+    pub model_sha256: Option<String>,
+    pub joint_limits: Vec<JointLimit>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GimbalModeInfo {
+    pub binding: String,
+    pub mode: String,
+    pub gimbal_control: GimbalControlSummary,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OpenedSession {
+    pub session: String,
+    pub scope: String,
+    pub heartbeat_ms: u64,
+    pub joint_limits: Option<Vec<JointLimit>>,
+    pub gimbal_control: Option<GimbalControlSummary>,
+    pub teaching: Option<TeachingMode>,
+    pub binding: String,
+    pub mode: String,
+    pub model_sha256: Option<String>,
 }
 
 /// Outcome of a tokenless emergency stop on the active Robot Control session.
@@ -747,22 +799,41 @@ impl OriginalAcquire {
         self.params.number
     }
 
-    fn settle(&self, outcome: &Outcome) -> bool {
+    /// Settle using an outcome returned specifically by `Request::Acquire` or
+    /// `Request::QueryAcquire { number: self.number() }`.
+    fn settle_from_acquire(&self, outcome: &Outcome) -> bool {
         match outcome {
             Outcome::Closed {
                 grant,
                 device_generation: Some(generation),
                 handed_back: true,
                 ..
-            } => {
-                self.grant.is_none_or(|id| id == *grant)
-                    && self
-                        .device_generation
-                        .is_none_or(|expected| expected == *generation)
-            }
+            } => match (self.grant, self.device_generation) {
+                (None, None) => true,
+                (Some(expected_grant), Some(expected_generation)) => {
+                    expected_grant == *grant && expected_generation == *generation
+                }
+                _ => false,
+            },
             Outcome::Denied(_) => self.grant.is_none(),
             _ => false,
         }
+    }
+
+    /// Settle using an outcome returned by `Request::Release` or `Query(Release)`.
+    /// Requires the pending acquire's grant and device_generation to already be pinned
+    /// and strictly equal, so a historical release for a different grant can NEVER settle
+    /// an unconfirmed acquire whose grant/generation is not yet known.
+    fn settle_from_release(&self, outcome: &Outcome) -> bool {
+        matches!(
+            outcome,
+            Outcome::Closed {
+                grant,
+                device_generation: Some(generation),
+                handed_back: true,
+                ..
+            } if self.grant == Some(*grant) && self.device_generation == Some(*generation)
+        )
     }
 
     fn observe(reference: &mut Option<Self>, number: u64, outcome: &Outcome) {
@@ -770,18 +841,39 @@ impl OriginalAcquire {
             .as_mut()
             .filter(|original| original.number() == number)
         {
-            if original.settle(outcome) {
+            if original.settle_from_acquire(outcome) {
                 *reference = None;
-            } else if original.grant.is_none()
-                && let Outcome::Granted {
-                    grant,
-                    device_generation,
-                    ..
-                } = outcome
-            {
-                original.grant = Some(*grant);
-                original.device_generation = Some(*device_generation);
+            } else if original.grant.is_none() {
+                match outcome {
+                    Outcome::Granted {
+                        grant,
+                        device_generation,
+                        ..
+                    } => {
+                        original.grant = Some(*grant);
+                        original.device_generation = Some(*device_generation);
+                    }
+                    Outcome::Closed {
+                        grant,
+                        device_generation: Some(device_generation),
+                        handed_back: false,
+                        ..
+                    } => {
+                        original.grant = Some(*grant);
+                        original.device_generation = Some(*device_generation);
+                    }
+                    _ => {}
+                }
             }
+        }
+    }
+
+    fn observe_release(reference: &mut Option<Self>, outcome: &Outcome) {
+        if reference
+            .as_ref()
+            .is_some_and(|orig| orig.settle_from_release(outcome))
+        {
+            *reference = None;
         }
     }
 
@@ -796,18 +888,22 @@ impl OriginalAcquire {
     }
 
     fn reconcile(&self, session: Session, deadline: Instant) -> Result<Outcome> {
+        self.reconcile_on(session, deadline)
+            .map(|(_, outcome)| outcome)
+    }
+
+    fn reconcile_on(&self, session: Session, deadline: Instant) -> Result<(Session, Outcome)> {
         let query = Request::QueryAcquire {
             number: self.number(),
         };
         let (session, outcome) = session.exchange(&query, deadline)?;
         if !self.expired_at(&outcome) {
-            return Ok(outcome);
+            return Ok((session, outcome));
         }
         // A pre-registration absence can race another connection. Reuse the exact
         // request only once the provider can no longer admit its original cutoff.
         let (session, _) = session.exchange(&self.params.to_request(), deadline)?;
-        let (_, outcome) = session.exchange(&query, deadline)?;
-        Ok(outcome)
+        session.exchange(&query, deadline)
     }
 }
 
@@ -1013,7 +1109,7 @@ impl Control {
         )
     }
 
-    pub fn joint_mode(&self, deadline: Instant) -> Result<Option<Value>> {
+    pub fn joint_mode(&self, deadline: Instant) -> Result<Option<JointModeInfo>> {
         let Some(scope) = self.scope(Some("joint")) else {
             return Ok(None);
         };
@@ -1030,12 +1126,98 @@ impl Control {
         else {
             unreachable!("Confirmed control mode");
         };
-        Ok(Some(json!({
-            "binding": binding,
-            "mode": mode,
-            "model_sha256": model_sha256,
-            "joint_limits": joint_control.map(|control| control.limits).unwrap_or_default(),
-        })))
+        Ok(Some(JointModeInfo {
+            binding,
+            mode,
+            model_sha256,
+            joint_limits: joint_control
+                .map(|control| control.limits)
+                .unwrap_or_default(),
+        }))
+    }
+
+    pub fn gimbal_mode(&self, deadline: Instant) -> Result<Option<GimbalModeInfo>> {
+        let Some(scope) = self.scope(Some("gimbal")) else {
+            return Ok(None);
+        };
+        let Some((_, _, confirmed)) = self.query_mode(scope, deadline)? else {
+            return Ok(None);
+        };
+        let Outcome::Mode {
+            binding,
+            mode,
+            gimbal_control,
+            ..
+        } = confirmed
+        else {
+            unreachable!("Confirmed control mode");
+        };
+        let Some(control) = gimbal_control else {
+            return Ok(None);
+        };
+        Ok(Some(GimbalModeInfo {
+            binding,
+            mode,
+            gimbal_control: GimbalControlSummary::from(&control),
+        }))
+    }
+
+    pub fn motor_catalog(&self, deadline: Instant) -> Result<Value> {
+        let scopes: Vec<&str> = self.scope_names().collect();
+        let has_joint = self.scope(Some("joint")).is_some();
+        let has_gimbal = self.scope(Some("gimbal")).is_some();
+        let mut scope_states = serde_json::Map::new();
+        let joint_deadline = split_deadline(
+            deadline,
+            has_joint && has_gimbal,
+            Duration::from_millis(200),
+        );
+        let mut record_scope = |name: &str, result: Result<Option<Value>>| -> Option<Value> {
+            match result {
+                Ok(Some(mode)) => {
+                    scope_states.insert(name.into(), json!("ready"));
+                    Some(mode)
+                }
+                Ok(None) => {
+                    scope_states.insert(name.into(), json!("unsupported"));
+                    None
+                }
+                Err(error) => {
+                    eprintln!("Read Robot Control {name} mode for catalog: {error:#}");
+                    scope_states.insert(name.into(), json!("unavailable"));
+                    None
+                }
+            }
+        };
+        let joint_mode = has_joint
+            .then(|| {
+                let res = self.joint_mode(joint_deadline).map(|opt| {
+                    opt.map(|info| serde_json::to_value(info).expect("joint mode json"))
+                });
+                record_scope("joint", res)
+            })
+            .flatten();
+        let gimbal_mode = has_gimbal
+            .then(|| {
+                (Instant::now() < deadline)
+                    .then(|| {
+                        let res = self.gimbal_mode(deadline).map(|opt| {
+                            opt.map(|info| serde_json::to_value(info).expect("gimbal mode json"))
+                        });
+                        record_scope("gimbal", res)
+                    })
+                    .flatten()
+            })
+            .flatten();
+        if has_gimbal && !scope_states.contains_key("gimbal") {
+            scope_states.insert("gimbal".into(), json!("unavailable"));
+        }
+        Ok(json!({
+            "scopes": scopes,
+            "joint_mode": joint_mode,
+            "gimbal_mode": gimbal_mode,
+            "scope_states": scope_states,
+        }))
     }
 
     pub fn session_scope(&self, name: Option<&str>) -> Option<&str> {
@@ -1085,22 +1267,11 @@ impl Control {
         scope: &Scope,
         deadline: Instant,
     ) -> Result<Option<(Session, Request, Outcome)>> {
-        ensure!(
-            Instant::now() < deadline,
-            "Robot Control request deadline elapsed"
-        );
-        let mode = Request::QueryMode {
-            binding: scope.binding.clone(),
-            mode: scope.mode.clone(),
-        };
-        Ok(
-            confirm(self.operator.session(&scope.socket)?, &mode, deadline)?
-                .map(|(session, confirmed)| (session, mode, confirmed)),
-        )
+        query_mode_for_scope(&self.operator, scope, deadline)
     }
 
     #[cfg(test)]
-    pub fn open(&self, name: &str, deadline: Instant) -> Result<Option<Value>> {
+    pub fn open(&self, name: &str, deadline: Instant) -> Result<Option<OpenedSession>> {
         let epoch = self.emergency_stop.open_epoch()?;
         self.open_in_epoch(name, epoch, deadline)
     }
@@ -1110,7 +1281,7 @@ impl Control {
         name: &str,
         expected_open_epoch: u64,
         deadline: Instant,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<OpenedSession>> {
         let initial_epoch = self.emergency_stop.open_epoch()?;
         if expected_open_epoch != initial_epoch {
             return Err(EmergencyStopLatched.into());
@@ -1139,15 +1310,8 @@ impl Control {
         else {
             unreachable!("Confirmed control mode");
         };
-        let limits = joint_control.as_ref().map(|control| &control.limits);
-        let gimbal = gimbal_control.as_ref().map(|control| {
-            json!({
-                "resource": control.resource,
-                "yaw_deg": control.yaw_deg,
-                "pitch_deg": control.pitch_deg,
-                "roll_deg": control.roll_deg,
-            })
-        });
+        let limits = joint_control.as_ref().map(|control| control.limits.clone());
+        let gimbal = gimbal_control.as_ref().map(GimbalControlSummary::from);
         let teaching = match name {
             "teaching" => Some(TeachingMode::Capture),
             "playback" => Some(TeachingMode::Playback),
@@ -1162,9 +1326,17 @@ impl Control {
             );
         }
         let heartbeat_ms = u64::try_from((idle_timeout.as_millis() / 3).max(1))?;
-        let response = json!({ "session": token, "scope": name, "heartbeat_ms": heartbeat_ms,
-            "joint_limits": limits, "gimbal_control": gimbal, "teaching": teaching,
-            "binding": confirmed_binding, "mode": confirmed_mode, "model_sha256": model_sha256 });
+        let response = OpenedSession {
+            session: token.clone(),
+            scope: name.to_owned(),
+            heartbeat_ms,
+            joint_limits: limits,
+            gimbal_control: gimbal,
+            teaching,
+            binding: confirmed_binding.clone(),
+            mode: confirmed_mode.clone(),
+            model_sha256: model_sha256.clone(),
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
         let reference = Arc::clone(&original);
         let lifecycle = Arc::downgrade(&self.active);
@@ -1233,43 +1405,59 @@ impl Control {
         true
     }
 
-    /// Query the confirmed body binding and configured joint names from the provider's
-    /// `joint` (or `teaching`) mode.
-    pub fn query_configured_body(&self, deadline: Instant) -> Option<(String, BTreeSet<String>)> {
-        for scope_name in ["joint", "teaching"] {
-            let Some(scope) = self.scopes.get(scope_name) else {
-                continue;
-            };
-            let Ok(Some((
-                _,
-                _,
-                Outcome::Mode {
-                    binding,
-                    joint_control,
-                    teaching_control,
-                    ..
-                },
-            ))) = self.query_mode(scope, deadline)
-            else {
-                continue;
-            };
-            if binding.is_empty() {
-                continue;
-            }
-            if let Some(jc) = joint_control {
-                let joints: BTreeSet<String> = jc.limits.into_iter().map(|l| l.joint).collect();
-                if !joints.is_empty() {
-                    return Some((binding, joints));
-                }
-            }
-            if let Some(tc) = teaching_control {
-                let joints: BTreeSet<String> = tc.resources.into_iter().collect();
-                if !joints.is_empty() {
-                    return Some((binding, joints));
-                }
-            }
+    /// Return a lightweight Send+Sync probe closure that queries `joint`/`teaching` mode
+    /// without borrowing `Control` (used by shared `observation::Sources`).
+    pub fn configured_body_probe(&self) -> Option<ConfiguredBodyProbe> {
+        let scopes: Vec<Scope> = ["joint", "teaching"]
+            .into_iter()
+            .filter_map(|name| self.scopes.get(name).cloned())
+            .collect();
+        if scopes.is_empty() {
+            return None;
         }
-        None
+        let operator = self.operator.clone();
+        Some(Arc::new(move |deadline| {
+            query_configured_body_with(&operator, &scopes, deadline)
+        }))
+    }
+
+    /// Query live single-motor joint limits and gimbal range limits for Voice tool schemas.
+    pub fn voice_hardware_limits(
+        &self,
+        deadline: Instant,
+    ) -> (
+        Option<onboard_realtime_wire::GimbalLimits>,
+        Vec<onboard_realtime_wire::MotorJointCapability>,
+    ) {
+        let joint_deadline = split_deadline(
+            deadline,
+            self.scopes.contains_key("joint") && self.scopes.contains_key("gimbal"),
+            Duration::from_millis(150),
+        );
+        let motor_joints = self
+            .joint_mode(joint_deadline)
+            .ok()
+            .flatten()
+            .map(|info| {
+                info.joint_limits
+                    .into_iter()
+                    .map(|limit| onboard_realtime_wire::MotorJointCapability {
+                        joint: limit.joint,
+                        min_rad: limit.min_rad,
+                        max_rad: limit.max_rad,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let gimbal_limits = (Instant::now() < deadline)
+            .then(|| self.gimbal_mode(deadline).ok().flatten())
+            .flatten()
+            .map(|info| onboard_realtime_wire::GimbalLimits {
+                yaw_deg: info.gimbal_control.yaw_deg,
+                pitch_deg: info.gimbal_control.pitch_deg,
+                roll_deg: info.gimbal_control.roll_deg,
+            });
+        (gimbal_limits, motor_joints)
     }
 
     #[cfg(test)]
@@ -1427,18 +1615,57 @@ impl Control {
             }
             let probe_end = deadline.min(now + Duration::from_millis(250));
             if let Ok(session) = self.operator.session(&socket)
-                && let Ok(outcome) = orig.reconcile(session, probe_end)
+                && let Ok((session, outcome)) = orig.reconcile_on(session, probe_end)
             {
                 saw_provider_reply = true;
-                let Some(mut guard) = lock_until(&original, deadline) else {
-                    return ControlStopReport {
-                        scope: Some(scope_name),
-                        state: "requested_pending",
-                    };
+                let release_grant = match &outcome {
+                    Outcome::Granted { grant, .. } => Some(*grant),
+                    Outcome::Closed {
+                        grant,
+                        handed_back: false,
+                        ..
+                    } => Some(*grant),
+                    _ => None,
                 };
-                OriginalAcquire::observe(&mut guard, orig.number(), &outcome);
-                if guard.is_none() {
-                    continue;
+                {
+                    let Some(mut guard) = lock_until(&original, deadline) else {
+                        return ControlStopReport {
+                            scope: Some(scope_name),
+                            state: "requested_pending",
+                        };
+                    };
+                    OriginalAcquire::observe(&mut guard, orig.number(), &outcome);
+                    if guard.is_none() {
+                        continue;
+                    }
+                }
+                if let Some(grant) = release_grant
+                    && Instant::now() < probe_end
+                {
+                    let release_request = Request::Release {
+                        number: next_recovery_number(),
+                        target: ReleaseTarget::Grant(grant),
+                    };
+                    if let Ok((_, release_outcome)) = session.exchange(&release_request, probe_end)
+                        && matches!(
+                            release_outcome,
+                            Outcome::Closed {
+                                handed_back: true,
+                                ..
+                            }
+                        )
+                    {
+                        let Some(mut guard) = lock_until(&original, deadline) else {
+                            return ControlStopReport {
+                                scope: Some(scope_name),
+                                state: "requested_pending",
+                            };
+                        };
+                        OriginalAcquire::observe_release(&mut guard, &release_outcome);
+                        if guard.is_none() {
+                            continue;
+                        }
+                    }
                 }
             }
             let sleep_for = deadline
@@ -1640,16 +1867,31 @@ fn serve(mut session: Session, receiver: Receiver<TimedCall>, config: ServeConfi
                     break;
                 }
                 let acquires = operation.acquires();
-                if acquires
-                    && original
+                if acquires {
+                    let pending = original
+                        .lock()
+                        .expect("Control acquire reference")
+                        .as_ref()
+                        .cloned();
+                    if let Some(pending) = pending {
+                        if let Ok((next, outcome)) = pending.reconcile_on(session, deadline) {
+                            session = next;
+                            let mut reference = original.lock().expect("Control acquire reference");
+                            OriginalAcquire::observe(&mut reference, pending.number(), &outcome);
+                        } else {
+                            break;
+                        }
+                    }
+                    if original
                         .lock()
                         .expect("Control acquire reference")
                         .is_some()
-                {
-                    let _ = reply.send(Err(anyhow!(
-                        "The previous control grant has not confirmed handback"
-                    )));
-                    continue;
+                    {
+                        let _ = reply.send(Err(anyhow!(
+                            "The previous control grant has not confirmed handback"
+                        )));
+                        continue;
+                    }
                 }
                 if !acquires {
                     let Ok((next, active)) = confirm_jog(session, &mut jog, &original, deadline)
@@ -1786,9 +2028,7 @@ fn observe_release(
 ) {
     if jog.release(outcome) {
         let mut guard = original.lock().expect("Control acquire reference");
-        if guard.as_ref().is_some_and(|orig| orig.settle(outcome)) {
-            *guard = None;
-        }
+        OriginalAcquire::observe_release(&mut guard, outcome);
     }
 }
 
@@ -1809,6 +2049,15 @@ fn send<T>(
     }
 }
 
+fn split_deadline(deadline: Instant, has_both: bool, min_first: Duration) -> Instant {
+    if !has_both {
+        return deadline;
+    }
+    let now = Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    now + (remaining / 2).max(min_first).min(remaining)
+}
+
 pub(crate) fn lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
     loop {
         match mutex.try_lock() {
@@ -1823,6 +2072,61 @@ pub(crate) fn lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<Mutex
             }
         }
     }
+}
+
+fn query_mode_for_scope(
+    operator: &ControlClient,
+    scope: &Scope,
+    deadline: Instant,
+) -> Result<Option<(Session, Request, Outcome)>> {
+    ensure!(
+        Instant::now() < deadline,
+        "Robot Control request deadline elapsed"
+    );
+    let mode = Request::QueryMode {
+        binding: scope.binding.clone(),
+        mode: scope.mode.clone(),
+    };
+    Ok(confirm(operator.session(&scope.socket)?, &mode, deadline)?
+        .map(|(session, confirmed)| (session, mode, confirmed)))
+}
+
+fn query_configured_body_with(
+    operator: &ControlClient,
+    scopes: &[Scope],
+    deadline: Instant,
+) -> Option<(String, BTreeSet<String>)> {
+    for scope in scopes {
+        let Ok(Some((
+            _,
+            _,
+            Outcome::Mode {
+                binding,
+                joint_control,
+                teaching_control,
+                ..
+            },
+        ))) = query_mode_for_scope(operator, scope, deadline)
+        else {
+            continue;
+        };
+        if binding.is_empty() {
+            continue;
+        }
+        if let Some(jc) = joint_control {
+            let joints: BTreeSet<String> = jc.limits.into_iter().map(|l| l.joint).collect();
+            if !joints.is_empty() {
+                return Some((binding, joints));
+            }
+        }
+        if let Some(tc) = teaching_control {
+            let joints: BTreeSet<String> = tc.resources.into_iter().collect();
+            if !joints.is_empty() {
+                return Some((binding, joints));
+            }
+        }
+    }
+    None
 }
 
 fn confirm(
@@ -1843,6 +2147,18 @@ fn confirm(
         "Robot Control did not confirm the configured binding and mode"
     );
     Ok(Some((session, outcome)))
+}
+
+fn next_recovery_number() -> u64 {
+    let mut bytes = [0_u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let candidate = u64::from_ne_bytes(bytes) >> 1;
+        if candidate > 0 {
+            return candidate;
+        }
+    }
+    static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -2058,7 +2374,7 @@ mod tests {
             .open("joint", Instant::now() + Duration::from_secs(2))
             .unwrap()
             .unwrap();
-        let token = opened["session"].as_str().unwrap().to_owned();
+        let token = opened.session;
         assert!(control.owns(Some(&token), "joint"));
 
         // Send Acquire on Connection A in a background thread (server holds reply in phase 0).
@@ -2321,5 +2637,215 @@ mod tests {
         estop.untrack_finite_by_task_id(1);
         assert!(!estop.is_tracking_finite_submission(&make_id(0)));
         assert!(estop.track_finite_submission(open_epoch, id65).unwrap());
+    }
+
+    fn closed_outcome(grant: u64, device_generation: Option<u64>, handed_back: bool) -> Outcome {
+        Outcome::Closed {
+            grant,
+            device_generation,
+            handed_back,
+            world_reset_verified: false,
+            evidence: String::new(),
+        }
+    }
+
+    #[test]
+    fn force_close_all_explicitly_releases_unconfirmed_closed_grant() {
+        use onboard_robot_control_sdk::{ReleaseTarget, Request, read_request, write_outcome};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "console-control-estop-release-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let saw_explicit_release = Arc::new(AtomicBool::new(false));
+        let saw_release_srv = Arc::clone(&saw_explicit_release);
+        let server = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { break };
+                while let Ok(request) = read_request(&mut stream) {
+                    match request {
+                        Request::QueryMode { binding, mode } => {
+                            let resp = Outcome::Mode {
+                                binding,
+                                mode,
+                                model_sha256: None,
+                                joint_control: Some(onboard_robot_control_sdk::JointControl {
+                                    limits: vec![onboard_robot_control_sdk::JointLimit {
+                                        joint: "axis".into(),
+                                        min_rad: -1.0,
+                                        max_rad: 1.0,
+                                    }],
+                                    grant_until: Some(stamp("board", 10_000)),
+                                }),
+                                gimbal_control: None,
+                                walk_control: None,
+                                teaching_control: None,
+                            };
+                            write_outcome(&mut stream, &resp).unwrap();
+                        }
+                        Request::Acquire { number: 7, .. } => {
+                            write_outcome(
+                                &mut stream,
+                                &Outcome::Granted {
+                                    grant: 42,
+                                    device_generation: 3,
+                                    binding: "board".into(),
+                                    mode: "jog".into(),
+                                    resources: vec!["axis".into()],
+                                    until: stamp("board", 10_000),
+                                },
+                            )
+                            .unwrap();
+                        }
+                        Request::QueryAcquire { number: 7 } => {
+                            write_outcome(&mut stream, &closed_outcome(42, Some(3), false))
+                                .unwrap();
+                        }
+                        Request::Release {
+                            number,
+                            target: ReleaseTarget::Grant(42),
+                        } => {
+                            assert!(number > 0);
+                            saw_release_srv.store(true, Ordering::SeqCst);
+                            write_outcome(&mut stream, &closed_outcome(42, Some(3), true)).unwrap();
+                            return;
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+            }
+        });
+
+        let control = Control::new(
+            ControlClient::new(Duration::from_secs(2)).unwrap(),
+            vec![Scope {
+                name: "joint".into(),
+                socket: sock_path,
+                binding: "board".into(),
+                mode: "jog".into(),
+            }],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = control.open("joint", deadline).unwrap().unwrap();
+        let _ = control
+            .jog(7, JogOperation::Acquire("axis".into()), deadline)
+            .unwrap();
+        assert_eq!(
+            control.force_close_all(deadline).state,
+            "confirmed_released"
+        );
+        assert!(saw_explicit_release.load(Ordering::SeqCst));
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gimbal_mode_returns_three_axis_ranges_and_none_when_unconfigured() {
+        use onboard_robot_control_sdk::{GimbalControl, Request, read_request, write_outcome};
+        use std::os::unix::net::UnixListener;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let unconfigured = Control::new(
+            ControlClient::new(Duration::from_secs(2)).unwrap(),
+            vec![],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(unconfigured.gimbal_mode(deadline).unwrap().is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "onboard-console-gimbal-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("gimbal.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let Request::QueryMode { binding, mode } = read_request(&mut stream).unwrap() else {
+                panic!("expected QueryMode");
+            };
+            write_outcome(
+                &mut stream,
+                &Outcome::Mode {
+                    binding,
+                    mode,
+                    model_sha256: None,
+                    joint_control: None,
+                    gimbal_control: Some(GimbalControl {
+                        resource: "head-gimbal".into(),
+                        yaw_deg: [-30.0, 30.0],
+                        pitch_deg: [-12.0, 12.0],
+                        roll_deg: Some([-15.0, 15.0]),
+                        grant_until: None,
+                    }),
+                    walk_control: None,
+                    teaching_control: None,
+                },
+            )
+            .unwrap();
+        });
+
+        let control = Control::new(
+            ControlClient::new(Duration::from_secs(2)).unwrap(),
+            vec![Scope {
+                name: "gimbal".into(),
+                socket: sock_path,
+                binding: "robot-gimbal".into(),
+                mode: "gimbal".into(),
+            }],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let catalog = control.motor_catalog(deadline).unwrap();
+        assert_eq!(catalog["scopes"], json!(["gimbal"]));
+        assert!(catalog["joint_mode"].is_null());
+        assert_eq!(catalog["gimbal_mode"]["binding"], "robot-gimbal");
+        assert_eq!(
+            catalog["gimbal_mode"]["gimbal_control"]["roll_deg"],
+            json!([-15.0, 15.0])
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn historical_release_cannot_settle_unconfirmed_acquire_with_unknown_identity() {
+        let mut pending = Some(OriginalAcquire {
+            params: AcquireParams {
+                number: 99,
+                binding: "board".into(),
+                mode: "jog".into(),
+                resources: vec!["axis".into()],
+                until: stamp("board", 50_000),
+            },
+            grant: None,
+            device_generation: None,
+        });
+        let historical_a = closed_outcome(10, Some(1), true);
+        OriginalAcquire::observe_release(&mut pending, &historical_a);
+        assert!(pending.is_some());
+
+        OriginalAcquire::observe(&mut pending, 99, &closed_outcome(42, Some(3), false));
+        assert_eq!(pending.as_ref().unwrap().grant, Some(42));
+        assert_eq!(pending.as_ref().unwrap().device_generation, Some(3));
+
+        OriginalAcquire::observe_release(&mut pending, &historical_a);
+        assert!(pending.is_some());
+        OriginalAcquire::observe_release(&mut pending, &closed_outcome(42, Some(4), true));
+        assert!(pending.is_some());
+        OriginalAcquire::observe_release(&mut pending, &closed_outcome(42, Some(3), true));
+        assert!(pending.is_none());
     }
 }

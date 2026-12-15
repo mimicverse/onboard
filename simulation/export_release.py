@@ -42,7 +42,7 @@ from simulation.profiles import (
     RELAY_MEMBER,
     SCENE_MEMBER,
     camera_provider_settings,
-    console_media_arguments,
+    console_media_config,
     desktop_browser,
     head_asset,
     merge_profile_overlay,
@@ -83,6 +83,7 @@ BINARIES = {
     "skill": "onboard-skill-execution-runtime",
     "realtime_relay": Path(RELAY_MEMBER).name,
     "camera_provider": CAMERA_EXECUTABLE,
+    "task": "onboard-task",
 }
 
 
@@ -147,12 +148,14 @@ def stage_binaries(root, profile, expected, *, identity=None, executable_paths=(
     require_deployment_voice(profile)
     if camera_provider_settings(profile) is None:
         del active["camera_provider"]
+    if "task" not in profile["executables"] and "task" not in expected:
+        del active["task"]
     if expected.keys() != active.keys():
         raise ValueError("Simulation materials must identify exactly the configured Linux executables")
     executables = profile["executables"]
     overrides = {}
     for role, path in executable_paths:
-        if role not in active or (role != "realtime_relay" and role not in executables):
+        if role not in active or (role not in ("realtime_relay", "task") and role not in executables):
             raise ValueError(f"Cannot set the build path of an unconfigured simulation executable: {role}")
         if role in overrides:
             raise ValueError(f"Duplicate simulation executable build path: {role}")
@@ -447,9 +450,8 @@ def export(args):
     require_deployment_voice(profile)
     simulation_identities(profile, None, launch_browser="browser" in profile)
     if camera_provider_settings(profile) is not None:
-        media = profile["console"].get("media", [])
-        console_media_arguments(media)
-        if any(group[0] == "--camera-preview" for group in media):
+        media = console_media_config(profile["console"].get("media"))
+        if "camera" in media:
             raise ValueError("The simulation camera and an external camera cannot both supply the main image")
     host_paths = (value for name, value in profile["executables"].items() if name not in BINARIES)
     if any(not Path(path).is_absolute() for path in host_paths):

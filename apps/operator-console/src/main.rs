@@ -23,7 +23,6 @@ mod voice_tools;
 use std::{
     collections::BTreeMap,
     env,
-    ffi::OsString,
     io::Write,
     net::TcpListener as StdTcpListener,
     sync::{Arc, Mutex},
@@ -32,46 +31,88 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use args::Invocation;
 use control::{Control, EmergencyStop};
 use observation::{Observations, Sources};
 use onboard_operator_client::{ControlClient, tactile::Kind};
 use onboard_realtime_wire::{HardwareCapabilities, SkillDescription};
 use onboard_task_query::ORIGINAL_ID_LIMIT;
 use routes::{ControlHttp, RecorderHttp, RenderedPages, RouteContext, TaskHttp};
-use server::{ResponseAction, ServerConfig, json_reply, problem};
-
-#[derive(Clone, Copy)]
-enum Invocation {
-    Serve,
-    Qualification,
-    Motion,
-    Activation,
-}
+use server::{OriginPolicy, ResponseAction, ServerConfig, json_reply, problem};
 
 struct SameOriginSurface {
-    media_origin: String,
     tactile_touch_origins: String,
     tactile_panels: String,
-    recorder_origin: String,
+    has_recorder: bool,
+}
+
+struct TargetDescriptor {
+    is_simulation: bool,
+    kind: &'static str,
+    label: &'static str,
+    upright_hold_on_idle: bool,
+}
+
+impl TargetDescriptor {
+    fn from_configuration(configuration: &args::Configuration) -> Self {
+        let is_simulation = configuration.control.target_kind == args::TargetKind::Simulation;
+        let kind = if is_simulation { "simulation" } else { "robot" };
+        let label = if is_simulation {
+            "MuJoCo simulation"
+        } else {
+            "Robot runtime"
+        };
+        let upright_hold_on_idle = configuration
+            .control
+            .motion_idle_policy
+            .map(|policy| policy == args::MotionIdlePolicy::UprightHold)
+            .unwrap_or(!is_simulation);
+        Self {
+            is_simulation,
+            kind,
+            label,
+            upright_hold_on_idle,
+        }
+    }
+}
+
+pub(crate) fn expected_body_from_model(
+    model: &model::Model,
+    has_dedicated_gimbal: bool,
+) -> Option<(String, std::collections::BTreeSet<String>)> {
+    let binding = model.binding();
+    let mut joints = model.feedback_joints();
+    if has_dedicated_gimbal {
+        if !model.gimbal_joints().is_empty() {
+            let gimbal_joints = model.gimbal_joints();
+            joints.retain(|joint| !gimbal_joints.contains(joint));
+        } else {
+            joints.retain(|joint| {
+                !matches!(
+                    joint.as_str(),
+                    "head_yaw_joint" | "head_pitch_joint" | "head_roll_joint"
+                )
+            });
+        }
+    }
+    (!binding.is_empty() && !joints.is_empty()).then(|| (binding.to_owned(), joints))
 }
 
 struct PageContext<'a> {
     instance: &'a str,
+    target: &'a TargetDescriptor,
     surface: &'a SameOriginSurface,
     camera_source: Option<(&'a str, &'a str)>,
-    camera_label: Option<&'a str>,
-    local_camera_preview: bool,
-    backend_label: Option<&'a str>,
-    robot_target_enabled: bool,
     model_panel: bool,
     world_pose_feed: bool,
     sensor_sources_configured: bool,
     task: &'a TaskHttp,
     control: Option<&'a Control>,
-    simulation_reset: bool,
     observations: &'a Sources,
+    has_local_target: bool,
     has_relay: bool,
     has_audio: bool,
+    has_board_monitor: bool,
     has_teaching_scope: bool,
 }
 
@@ -81,6 +122,25 @@ struct AppState {
     relay: Option<Arc<realtime::RelayClient>>,
     hardware: HardwareCapabilities,
     timeout: Duration,
+}
+
+impl AppState {
+    fn live_hardware_capabilities(&self) -> HardwareCapabilities {
+        let mut hardware = self.hardware.clone();
+        let probe_budget = self.timeout.min(Duration::from_millis(200));
+        hardware.camera = self
+            .routes
+            .media
+            .camera_supports_jpeg_snapshot(Instant::now() + probe_budget);
+        if let Some(provider) = self.routes.control.provider.as_ref() {
+            let catalog_budget = self.timeout.min(Duration::from_millis(500));
+            let (gimbal_limits, motor_joints) =
+                provider.voice_hardware_limits(Instant::now() + catalog_budget);
+            hardware.gimbal_limits = gimbal_limits;
+            hardware.motor_joints = motor_joints;
+        }
+        hardware
+    }
 }
 
 fn main() -> Result<()> {
@@ -96,9 +156,10 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let (invocation, arguments) = parse_invocation(&args);
-    let configuration = args::parse(arguments)?;
-    let (motion, voice_skills) = load_motion_and_voice(&configuration, invocation)?;
+    let (invocation, config_path) = args::parse_cli(&args)?;
+    let configuration = args::load(config_path)?;
+    let target = TargetDescriptor::from_configuration(&configuration);
+    let (motion, voice_skills) = load_motion_and_voice(&configuration, &target, invocation)?;
     let motion = motion.map(Arc::new);
     let managed_motion = motion
         .as_deref()
@@ -108,7 +169,7 @@ fn main() -> Result<()> {
             || managed_motion
             || (motion.is_none() && configuration.task.motion_actions.is_some())
             || !configuration.control.scopes.is_empty(),
-        "--control-idle-ms requires a configured Control scope or continuous locomotion"
+        "control.idle_timeout_ms requires a configured Control scope or continuous locomotion"
     );
 
     let notifier = observation::Notifier::default();
@@ -116,30 +177,41 @@ fn main() -> Result<()> {
     let withdrawal = Arc::new(Mutex::new(()));
     let owner = create_motion_owner(
         &configuration,
+        &target,
         managed_motion,
         motion.as_ref().map(Arc::clone),
         Arc::clone(&withdrawal),
         emergency_stop.clone(),
     )?;
+    let model = if matches!(invocation, Invocation::Motion) {
+        None
+    } else {
+        configuration
+            .media
+            .model
+            .as_deref()
+            .map(|path| {
+                model::Model::open(path, configuration.media.robot_pose_socket.as_deref())
+                    .map(Arc::new)
+            })
+            .transpose()?
+    };
     if handle_early_check(invocation, &configuration, motion.as_deref())? {
         return Ok(());
     }
-
-    let model = configuration
-        .media
-        .model
-        .map(|path| model::Model::open(path, configuration.media.robot_pose_socket).map(Arc::new))
-        .transpose()?;
     if matches!(invocation, Invocation::Qualification) {
-        print_qualification(configuration.realtime.as_ref());
+        print_qualification(
+            &configuration.config_sha256,
+            configuration.realtime.as_ref(),
+        );
         return Ok(());
     }
 
     serve_console(
         configuration,
+        target,
         motion,
         voice_skills,
-        managed_motion,
         withdrawal,
         owner,
         model,
@@ -148,21 +220,9 @@ fn main() -> Result<()> {
     )
 }
 
-fn parse_invocation(args: &[OsString]) -> (Invocation, &[OsString]) {
-    match args {
-        [flag, projection, rest @ ..] if flag == "check-config" && projection == "--motion" => {
-            (Invocation::Motion, rest)
-        }
-        [flag, projection, rest @ ..] if flag == "check-config" && projection == "--activation" => {
-            (Invocation::Activation, rest)
-        }
-        [flag, rest @ ..] if flag == "check-config" => (Invocation::Qualification, rest),
-        arguments => (Invocation::Serve, arguments),
-    }
-}
-
 fn load_motion_and_voice(
-    configuration: &args::Configuration<'_>,
+    configuration: &args::Configuration,
+    target: &TargetDescriptor,
     invocation: Invocation,
 ) -> Result<(
     Option<task_actions::MotionActions>,
@@ -171,7 +231,8 @@ fn load_motion_and_voice(
     let motion = match configuration
         .task
         .motion_actions
-        .map(|path| task_actions::MotionActions::open(path, configuration.control.simulation_reset))
+        .as_deref()
+        .map(|path| task_actions::MotionActions::open(path, target.is_simulation))
         .transpose()
     {
         Ok(motion) => motion,
@@ -189,7 +250,9 @@ fn load_motion_and_voice(
     {
         motion
             .as_ref()
-            .map(|actions| actions.voice_skills(configuration.task.assistant_descriptions))
+            .map(|actions| {
+                actions.voice_skills(configuration.task.assistant_descriptions.as_deref())
+            })
             .transpose()
     } else {
         Ok(None)
@@ -206,7 +269,8 @@ fn load_motion_and_voice(
 }
 
 fn create_motion_owner(
-    configuration: &args::Configuration<'_>,
+    configuration: &args::Configuration,
+    target: &TargetDescriptor,
     managed_motion: bool,
     motion: Option<Arc<task_actions::MotionActions>>,
     withdrawal: Arc<Mutex<()>>,
@@ -218,17 +282,18 @@ fn create_motion_owner(
     let idle = configuration
         .control
         .idle_timeout
-        .context("Set --control-idle-ms for continuous locomotion")?;
+        .context("Set control.idle_timeout_ms for continuous locomotion")?;
     let endpoint = configuration
         .task
         .endpoint
+        .as_deref()
         .context("Motion requires a Task socket")?;
     let mut owner =
         motion_session::Owner::new(endpoint, configuration.http.timeout, idle, withdrawal)
             .with_emergency_stop(emergency_stop);
-    // On physical hardware (without --simulation-reset), keep standing/walking robots upright
+    // On physical hardware (`upright_hold_on_idle`), keep standing/walking robots upright
     // at zero velocity when browser heartbeats pause instead of dropping torque.
-    if !configuration.control.simulation_reset
+    if target.upright_hold_on_idle
         && let Some(actions) = motion
     {
         owner = owner.with_upright_hold(Arc::new(move |client, original, skill| {
@@ -240,7 +305,7 @@ fn create_motion_owner(
 
 fn handle_early_check(
     invocation: Invocation,
-    configuration: &args::Configuration<'_>,
+    configuration: &args::Configuration,
     motion: Option<&task_actions::MotionActions>,
 ) -> Result<bool> {
     match invocation {
@@ -253,10 +318,12 @@ fn handle_early_check(
             let socket_path = configuration
                 .task
                 .activation_readiness
+                .as_deref()
                 .context("Console activation readiness is not configured")?;
             println!(
                 "{}",
                 serde_json::json!({
+                    "config_sha256": configuration.config_sha256,
                     "socket_path": socket_path,
                     "task_socket": configuration.task.endpoint,
                     "motion": motion.map(task_actions::MotionActions::projection),
@@ -268,8 +335,10 @@ fn handle_early_check(
     }
 }
 
-fn print_qualification(realtime: Option<&realtime::Config<'_>>) {
-    let mut report = serde_json::json!({});
+fn print_qualification(config_sha256: &str, realtime: Option<&realtime::Config>) {
+    let mut report = serde_json::json!({
+        "config_sha256": config_sha256,
+    });
     if let Some(config) = realtime {
         report["realtime_relay"] = serde_json::json!({
             "socket_path": config.relay,
@@ -282,10 +351,10 @@ fn print_qualification(realtime: Option<&realtime::Config<'_>>) {
 
 #[allow(clippy::too_many_arguments)]
 fn serve_console(
-    configuration: args::Configuration<'_>,
+    configuration: args::Configuration,
+    target: TargetDescriptor,
     motion: Option<Arc<task_actions::MotionActions>>,
     voice_skills: BTreeMap<String, SkillDescription>,
-    managed_motion: bool,
     withdrawal: Arc<Mutex<()>>,
     owner: Option<motion_session::Owner>,
     model: Option<Arc<model::Model>>,
@@ -293,6 +362,7 @@ fn serve_console(
     emergency_stop: EmergencyStop,
 ) -> Result<()> {
     let args::Configuration {
+        config_sha256: _,
         http,
         control: control_cfg,
         observation,
@@ -308,7 +378,7 @@ fn serve_console(
     let camera_source = media
         .camera
         .as_ref()
-        .map(|input| (input.stream, input.sensor));
+        .map(|input| (input.stream.clone(), input.sensor.clone()));
 
     let relay = realtime_turns
         .as_ref()
@@ -370,18 +440,18 @@ fn serve_console(
         emergency_stop.clone(),
         notifier,
     )?);
-    if let Some(expected) = control
-        .as_ref()
-        .and_then(|ctrl| ctrl.query_configured_body(Instant::now() + http.timeout))
-    {
-        observations.set_expected_body(expected);
-    } else if let Some(m) = model.as_deref() {
-        let binding = m.binding();
-        let joints = m.feedback_joints();
-        if !binding.is_empty() && !joints.is_empty() {
-            observations.set_expected_body((binding.to_owned(), joints));
-        }
-    }
+    let has_dedicated_gimbal = observations.gimbal.is_some()
+        || control
+            .as_ref()
+            .is_some_and(|ctrl| ctrl.scope(Some("gimbal")).is_some());
+    let fallback_expected = model
+        .as_deref()
+        .and_then(|m| expected_body_from_model(m, has_dedicated_gimbal));
+    observations.configure_expected_body(
+        fallback_expected,
+        control.as_ref().and_then(Control::configured_body_probe),
+    );
+    observations.refresh_expected_body_if_needed(Instant::now() + http.timeout);
     let sensor_sources_configured = world_pose_feed
         || observations.configured()
         || camera_source.is_some()
@@ -392,28 +462,26 @@ fn serve_console(
     let std_listener = StdTcpListener::bind(http.listen)
         .with_context(|| format!("Bind console HTTP address {}", http.listen))?;
     std_listener.set_nonblocking(true)?;
-    let authority = server::authority(std_listener.local_addr()?);
+    let local_addr = std_listener.local_addr()?;
+    let authority = server::authority(local_addr);
     let origin = http
         .public_origin
+        .as_deref()
         .map_or_else(|| format!("http://{authority}"), str::to_owned);
+    let origin_policy = OriginPolicy::new(local_addr, http.public_origin.clone());
     let instance = generate_instance_id()?;
 
     let playback = control.as_ref().and_then(Control::playback_dispatch);
-    let (surface, media_hub, tactile_hub) = start_media_and_tactile(
-        &origin,
-        &mut media,
-        model.clone(),
-        recorder.is_some(),
-        http.timeout,
-    )?;
+    let (surface, media_hub, tactile_hub) =
+        start_media_and_tactile(&mut media, model.clone(), recorder.is_some(), http.timeout)?;
 
-    let csp = "default-src 'none'; connect-src 'self' ws: wss:; img-src 'self' blob:; media-src 'self' blob:; script-src 'self'; worker-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_owned();
+    let csp = "default-src 'none'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; script-src 'self'; worker-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_owned();
 
     let task = Arc::new(TaskHttp {
-        endpoint: task_cfg.endpoint.map(ToOwned::to_owned),
+        endpoint: task_cfg.endpoint,
         simulation_model: model
             .as_ref()
-            .filter(|_| world_pose_feed && managed_motion)
+            .filter(|m| target.is_simulation && m.has_pose_socket())
             .map(Arc::clone),
         request: Mutex::new(()),
         withdrawal,
@@ -423,47 +491,40 @@ fn serve_console(
         voice_commands,
     });
 
-    let robot_target_enabled = !media.disable_robot_target
-        && (model_panel || sensor_sources_configured || control.is_some());
+    let has_local_target = model_panel
+        || sensor_sources_configured
+        || control.is_some()
+        || task.endpoint.is_some()
+        || relay.is_some()
+        || audio_socket.is_some()
+        || target.is_simulation
+        || surface.has_recorder;
     let page_context = PageContext {
         instance: &instance,
+        target: &target,
         surface: &surface,
-        camera_source,
-        camera_label: media.camera_label,
-        local_camera_preview: media.local_camera_preview,
-        backend_label: media.backend_label,
-        robot_target_enabled,
+        camera_source: camera_source
+            .as_ref()
+            .map(|(stream, sensor)| (stream.as_str(), sensor.as_str())),
         model_panel,
         world_pose_feed,
         sensor_sources_configured,
         task: &task,
         control: control.as_ref(),
-        simulation_reset: control_cfg.simulation_reset,
         observations: &observations,
+        has_local_target,
         has_relay: relay.is_some(),
         has_audio: audio_socket.is_some(),
+        has_board_monitor: board_monitor_socket.is_some(),
         has_teaching_scope: teaching_lookup.is_some(),
     };
-    let discovery_kind = if control_cfg.simulation_reset
-        || (http.listen.ip().is_loopback() && http.public_origin.is_none())
-    {
-        "simulation"
-    } else {
-        "robot"
-    };
-    let discovery_label = media
-        .backend_label
-        .unwrap_or(if discovery_kind == "simulation" {
-            "MuJoCo simulation"
-        } else {
-            "Robot runtime"
-        });
     let discovery = discovery::Discovery::start(
-        discovery_kind,
-        discovery_label,
+        &instance,
+        target.kind,
+        target.label,
         &origin,
-        robot_target_enabled,
         http.public_origin.is_some(),
+        has_local_target,
     );
     let page = render_page(&page_context);
     let setup_page = render_setup_page(&page_context);
@@ -476,10 +537,12 @@ fn serve_console(
         gimbal: control
             .as_ref()
             .is_some_and(|c| c.scope(Some("gimbal")).is_some()),
-        camera: media_hub.has_camera(),
-        camera_input: media_hub.has_camera() || page_context.local_camera_preview,
+        camera: media_hub.camera_format() == Some(onboard_operator_client::camera::Format::Mjpeg),
+        camera_input: media_hub.has_camera() || target.is_simulation,
         tactile: tactile_hub.has_sensors(),
         system_status: true,
+        gimbal_limits: None,
+        motor_joints: Vec::new(),
     };
 
     let recorder_http = recorder.map(|socket| RecorderHttp {
@@ -490,6 +553,7 @@ fn serve_console(
 
     let readiness = task_cfg
         .activation_readiness
+        .as_deref()
         .map(activation::bind)
         .transpose()?;
     if let Some(readiness) = readiness {
@@ -505,7 +569,7 @@ fn serve_console(
         routes: RouteContext {
             task,
             control: ControlHttp {
-                simulation_reset: control_cfg.simulation_reset,
+                simulation_reset: target.is_simulation,
                 provider: control,
                 request: Mutex::new(()),
             },
@@ -516,7 +580,7 @@ fn serve_console(
             media: media_hub,
             tactile: tactile_hub,
             recorder: recorder_http,
-            origin: origin.clone(),
+            origin_policy: origin_policy.clone(),
             pages: RenderedPages {
                 index: page,
                 setup: setup_page,
@@ -529,8 +593,7 @@ fn serve_console(
     });
 
     let server_config = Arc::new(ServerConfig {
-        authority,
-        console_origin: origin.clone(),
+        origin_policy,
         instance,
         timeout: http.timeout,
         max_body: ORIGINAL_ID_LIMIT,
@@ -586,6 +649,10 @@ async fn dispatch_request(
             ));
         };
         let voice_lease = Arc::new(Mutex::new(None::<voice_tools::VoiceLease>));
+        let hw_state = Arc::clone(&state);
+        let hardware = tokio::task::spawn_blocking(move || hw_state.live_hardware_capabilities())
+            .await
+            .unwrap_or_else(|_| state.hardware.clone());
         let tool_state = Arc::clone(&state);
         let tool_lease = Arc::clone(&voice_lease);
         let close_state = Arc::clone(&state);
@@ -597,7 +664,7 @@ async fn dispatch_request(
             commands: state.routes.task.voice_commands.clone(),
             owner: state.routes.task.owner.clone(),
             emergency_stop: state.routes.emergency_stop.clone(),
-            hardware: state.hardware.clone(),
+            hardware,
             tool_executor: Arc::new(move |motion, gate, expected_open_epoch| {
                 voice_tools::execute_ws_tool(
                     &tool_state,
@@ -660,7 +727,7 @@ async fn dispatch_request(
 
 fn open_voice_commands(
     has_relay: bool,
-    history: Option<realtime::RequestHistory<'_>>,
+    history: Option<realtime::RequestHistory>,
     voice_skills: BTreeMap<String, SkillDescription>,
     motion: Option<&task_actions::MotionActions>,
 ) -> Option<realtime::SkillCommands> {
@@ -682,7 +749,7 @@ fn open_voice_commands(
 
 fn start_observations(
     operator: &ControlClient,
-    config: args::ObservationConfig<'_>,
+    config: args::ObservationConfig,
     body_binding: Option<String>,
     timeout: Duration,
     world_pose: Option<Arc<model::Model>>,
@@ -695,7 +762,7 @@ fn start_observations(
             .map(|(socket, max_age)| {
                 Observations::start(
                     operator.clone(),
-                    socket.into(),
+                    socket,
                     timeout,
                     max_age,
                     body_binding,
@@ -708,7 +775,7 @@ fn start_observations(
             .map(|(socket, binding)| {
                 Observations::start(
                     operator.clone(),
-                    socket.into(),
+                    socket,
                     timeout,
                     None,
                     Some(binding),
@@ -716,9 +783,11 @@ fn start_observations(
                 )
             })
             .transpose()?,
-        world_pose,
+        world_pose: world_pose
+            .map(|model| observation::WorldPoseFeed::start(model, Arc::clone(&notifier)))
+            .transpose()?,
         emergency_stop: Some(emergency_stop),
-        expected_body: Mutex::new(None),
+        expected_body: Mutex::default(),
         notifier,
     })
 }
@@ -731,8 +800,7 @@ fn generate_instance_id() -> Result<Arc<str>> {
 }
 
 fn start_media_and_tactile(
-    origin: &str,
-    media: &mut args::MediaConfig<'_>,
+    media: &mut args::MediaConfig,
     model: Option<Arc<model::Model>>,
     has_recorder: bool,
     timeout: Duration,
@@ -742,12 +810,6 @@ fn start_media_and_tactile(
     Arc<tactile::TactileHub>,
 )> {
     let main_camera = media.camera.take().map(|input| input.config);
-    let has_media = main_camera.is_some() || model.is_some();
-    let media_origin = if has_media {
-        origin.to_owned()
-    } else {
-        String::new()
-    };
 
     let mut tactile_cameras = BTreeMap::new();
     let mut tactile_panels = String::new();
@@ -758,14 +820,14 @@ fn start_media_and_tactile(
         let Some(input) = media.tactile_previews.remove(side) else {
             continue;
         };
-        let preview_base = format!("{origin}/tactile/{side}");
+        let preview_base = format!("/tactile/{side}");
         tactile_cameras.insert(side.to_owned(), input.config);
         tactile_panels.push_str(&camera_panel_html(
             &format!("tactile-{side}"),
             title,
             &preview_base,
-            input.stream,
-            input.sensor,
+            &input.stream,
+            &input.sensor,
         ));
     }
 
@@ -775,12 +837,12 @@ fn start_media_and_tactile(
     let mut contact_rows = String::new();
     for (stream, config) in std::mem::take(&mut media.tactile_states) {
         let kind = config.kind();
-        let electrodes = media.touch_displays.remove(stream).unwrap_or_default();
+        let electrodes = media.touch_displays.remove(&stream).unwrap_or_default();
         let dom_id = onboard_operator_client::hex_lower(stream.as_bytes());
-        let endpoint_base = format!("{origin}/tactile-state/{dom_id}");
+        let endpoint_base = format!("/tactile-state/{dom_id}");
         tactile_state_inputs.push((
             dom_id.clone(),
-            stream.to_owned(),
+            stream.clone(),
             config,
             electrodes.keys().copied().collect(),
         ));
@@ -804,7 +866,7 @@ fn start_media_and_tactile(
 
     let vision_tactile = std::mem::take(&mut media.vision_tactile);
     for side in vision_tactile.keys() {
-        tactile_panels.push_str(&tactile::vision_panel(side, origin));
+        tactile_panels.push_str(&tactile::vision_panel(side));
     }
     let media_hub = Arc::new(media::MediaHub::start(
         main_camera,
@@ -819,27 +881,26 @@ fn start_media_and_tactile(
     )?);
 
     let surface = SameOriginSurface {
-        media_origin,
         tactile_touch_origins: tactile_touch_origins.join(" "),
         tactile_panels,
-        recorder_origin: if has_recorder {
-            origin.to_owned()
-        } else {
-            String::new()
-        },
+        has_recorder,
     };
     Ok((surface, media_hub, tactile_hub))
 }
 
 fn render_page(ctx: &PageContext<'_>) -> String {
     let camera_preview = if ctx.camera_source.is_some() {
-        let title = escape_html(ctx.camera_label.unwrap_or("Robot camera"));
+        let title = if ctx.target.is_simulation {
+            "Simulation camera"
+        } else {
+            "Robot camera"
+        };
         assistant_camera_html(
             "camera",
-            &title,
+            title,
             r#"<canvas id="camera-canvas" aria-labelledby="camera-preview-title" hidden></canvas><video id="camera-video" aria-labelledby="camera-preview-title" muted autoplay playsinline hidden></video>"#,
         )
-    } else if ctx.local_camera_preview {
+    } else if ctx.target.is_simulation {
         assistant_camera_html(
             "laptop-camera",
             "Laptop camera",
@@ -849,58 +910,28 @@ fn render_page(ctx: &PageContext<'_>) -> String {
         String::new()
     };
     let camera_row = match ctx.camera_source {
-        Some((stream, sensor)) => {
-            main_camera_row(&ctx.surface.media_origin, &format!("{stream} · {sensor}"))
-        }
-        None if ctx.local_camera_preview => unconfigured_sensor("Main camera"),
+        Some((stream, sensor)) => main_camera_row(&format!("{stream} · {sensor}")),
+        None if ctx.target.is_simulation => unconfigured_sensor("Main camera"),
         None => String::new(),
     };
     let assistant = render_assistant(ctx.has_relay, &camera_preview, ctx.has_audio);
     let body_rows = render_body_rows(ctx.world_pose_feed, ctx.observations.body.is_some());
-    let robot_target_enabled = ctx.robot_target_enabled;
-    let backend = escape_html(ctx.backend_label.unwrap_or(if robot_target_enabled {
-        "Robot runtime"
-    } else {
-        "Target"
-    }));
-    let controls = render_controls(ctx.control);
-    let reset_panel = if ctx.simulation_reset && ctx.task.motion.is_none() {
-        ctx.control
-            .and_then(|c| c.scope(Some("joint")))
-            .map(|scope| {
-                format!(
-                    r#"<div class="action-row" id="simulation-reset-panel" data-binding="{}" hidden><button class="secondary" id="simulation-reset" type="button" disabled>Reset to start pose</button><span id="simulation-reset-status" role="status"></span></div>"#,
-                    escape_html(&scope.binding)
-                )
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let backend = escape_html(ctx.target.label);
+    let controls = render_controls(ctx.control.is_some());
+    let has_writable_joint = ctx
+        .control
+        .is_some_and(|ctrl| ctrl.scope(Some("joint")).is_some());
+    let body_read_only = ctx.observations.body.is_some() && !has_writable_joint;
     let reset_binding = ctx
         .control
         .and_then(|c| c.scope(Some("joint")))
-        .filter(|_| ctx.simulation_reset)
+        .filter(|_| ctx.target.is_simulation)
         .map(|scope| escape_html(&scope.binding))
         .unwrap_or_default();
-    let has_any_surface = ctx.model_panel
-        || ctx.sensor_sources_configured
-        || ctx.control.is_some()
-        || ctx.task.endpoint.is_some()
-        || ctx.has_relay
-        || !ctx.surface.recorder_origin.is_empty();
+    let has_any_surface = ctx.has_local_target;
 
     include_str!("../web/index.html")
         .replace("<!-- backend -->", &backend)
-        .replace("<!-- simulation-reset -->", &reset_panel)
-        .replace(
-            "{{robot-target-hidden}}",
-            if robot_target_enabled { "" } else { "hidden" },
-        )
-        .replace(
-            "{{robot-target-disabled}}",
-            if robot_target_enabled { "" } else { "disabled" },
-        )
         .replace(
             "<!-- task-configured -->",
             bool_attr(ctx.task.endpoint.is_some()),
@@ -928,7 +959,13 @@ fn render_page(ctx: &PageContext<'_>) -> String {
         )
         .replace(
             "<!-- operations-configured -->",
-            bool_attr(ctx.task.motion.is_some() || ctx.control.is_some() || !assistant.is_empty()),
+            bool_attr(
+                has_any_surface
+                    && (ctx.task.motion.is_some()
+                        || ctx.control.is_some()
+                        || ctx.observations.body.is_some()
+                        || !assistant.is_empty()),
+            ),
         )
         .replace(
             "<!-- robot-pose -->",
@@ -940,20 +977,31 @@ fn render_page(ctx: &PageContext<'_>) -> String {
         )
         .replace(
             "<!-- skill -->",
-            if ctx.task.motion.is_some() {
+            if ctx.task.endpoint.is_some()
+                || ctx.task.motion.is_some()
+                || ctx.control.is_some()
+                || ctx.observations.body.is_some()
+            {
                 include_str!("../web/skill.html")
             } else {
                 ""
             },
         )
+        .replace(
+            "<!-- skill-configured -->",
+            bool_attr(ctx.task.motion.is_some()),
+        )
+        .replace("<!-- skill-body-read-only -->", bool_attr(body_read_only))
         .replace("<!-- reset-binding -->", &reset_binding)
         .replace(
             "<!-- skill-simulation -->",
-            bool_attr(ctx.task.simulation_model.is_some()),
+            bool_attr(ctx.target.is_simulation),
+        )
+        .replace(
+            "<!-- skill-upright-hold -->",
+            bool_attr(ctx.target.upright_hold_on_idle),
         )
         .replace("<!-- assistant -->", &assistant)
-        .replace("<!-- media-origin -->", &ctx.surface.media_origin)
-        .replace("<!-- recorder-origin -->", &ctx.surface.recorder_origin)
         .replace("<!-- control -->", &controls)
         .replace(
             "<!-- sensors-configured -->",
@@ -984,11 +1032,26 @@ fn render_page(ctx: &PageContext<'_>) -> String {
             "<!-- gimbal-configured -->",
             bool_attr(ctx.observations.gimbal.is_some()),
         )
+        .replace(
+            "<!-- gimbal-binding -->",
+            &escape_html(
+                ctx.observations
+                    .gimbal
+                    .as_ref()
+                    .and_then(Observations::binding)
+                    .or_else(|| {
+                        ctx.control
+                            .and_then(|ctrl| ctrl.scope(Some("gimbal")))
+                            .map(|scope| scope.binding.as_str())
+                    })
+                    .unwrap_or(""),
+            ),
+        )
         .replace("<!-- camera -->", &camera_row)
         .replace("<!-- tactile -->", &ctx.surface.tactile_panels)
         .replace(
             "<!-- recorder -->",
-            if !ctx.surface.recorder_origin.is_empty() {
+            if ctx.surface.has_recorder {
                 include_str!("../web/recorder.html").replace(
                     "<!-- recorder-title -->",
                     if ctx.has_teaching_scope {
@@ -1004,20 +1067,16 @@ fn render_page(ctx: &PageContext<'_>) -> String {
         )
         .replace(
             "<!-- system-telemetry-title -->",
-            if ctx.simulation_reset {
-                "Host system telemetry"
-            } else {
+            if ctx.has_board_monitor {
                 "Board health &amp; power telemetry"
+            } else {
+                "Host system telemetry"
             },
         )
 }
 
 fn render_setup_page(ctx: &PageContext<'_>) -> String {
-    let backend = escape_html(ctx.backend_label.unwrap_or(if ctx.robot_target_enabled {
-        "Robot runtime"
-    } else {
-        "Target"
-    }));
+    let backend = escape_html(ctx.target.label);
     include_str!("../web/setup.html")
         .replace("<!-- console-instance -->", ctx.instance)
         .replace("<!-- backend -->", &backend)
@@ -1025,6 +1084,7 @@ fn render_setup_page(ctx: &PageContext<'_>) -> String {
             "<!-- tactile-origins -->",
             &ctx.surface.tactile_touch_origins,
         )
+        .replace("<!-- audio-configured -->", bool_attr(ctx.has_audio))
 }
 
 fn render_assistant(has_relay: bool, camera_preview: &str, has_audio: bool) -> String {
@@ -1078,16 +1138,11 @@ fn render_body_rows(world_pose_feed: bool, has_body_observation: bool) -> String
     }
 }
 
-fn render_controls(control: Option<&Control>) -> String {
-    let Some(control) = control else {
+fn render_controls(has_control_or_body: bool) -> String {
+    if !has_control_or_body {
         return String::new();
-    };
-    let head = if control.scope_names().any(|name| name == "gimbal") {
-        include_str!("../web/head-axes.html")
-    } else {
-        ""
-    };
-    include_str!("../web/control.html").replace("<!-- head-axes -->", head)
+    }
+    include_str!("../web/control.html").to_owned()
 }
 
 fn bool_attr(value: bool) -> &'static str {
@@ -1112,16 +1167,15 @@ fn assistant_camera_html(id: &str, title: &str, display: &str) -> String {
         .replace("<!-- camera-display -->", display)
 }
 
-fn main_camera_row(origin: &str, source: &str) -> String {
+fn main_camera_row(source: &str) -> String {
     format!(
-        r#"<tr id="sensor-camera" data-preview-origin="{}" data-preview-panel="main-camera">
+        r#"<tr id="sensor-camera" data-preview-origin="" data-preview-panel="main-camera">
   <th scope="row">Main camera</th>
   <td>
     <div id="camera-source-status">Preview off</div>
     <div class="source-detail">{}</div>
   </td>
 </tr>"#,
-        escape_html(origin),
         escape_html(source),
     )
 }

@@ -7,8 +7,6 @@ SPDX-License-Identifier: GPL-3.0-only
 <head>
   <meta charset="utf-8">
   <meta name="console-instance" content="<!-- console-instance -->">
-  <meta name="media-origin" content="<!-- media-origin -->">
-  <meta name="recorder-origin" content="<!-- recorder-origin -->">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Onboard Web Console</title>
   <link rel="stylesheet" href="/console.css">
@@ -42,20 +40,22 @@ SPDX-License-Identifier: GPL-3.0-only
             </div>
             <fieldset class="target-options">
               <legend>Manual target</legend>
-              <label {{robot-target-hidden}}><input type="radio" name="target" value="robot" {{robot-target-disabled}}> Real robot</label>
+              <label><input type="radio" name="target" value="robot"> Real robot</label>
               <label><input type="radio" name="target" value="simulation"> Local MuJoCo</label>
             </fieldset>
             <div id="target-robot" hidden>
               <label for="target-input">Robot address</label>
-              <input id="target-input" type="text" inputmode="url" placeholder="192.0.2.10:8088" autocomplete="off" spellcheck="false" aria-describedby="robot-target-help" disabled>
-              <p id="robot-target-help">Enter a robot IP, IP:port (uses http unless :443), or http(s)://IP[:port].</p>
+              <input id="target-input" type="text" inputmode="url" placeholder="192.0.2.10 or m32.local" autocomplete="off" spellcheck="false" aria-describedby="robot-target-help" disabled>
+              <p id="robot-target-help">Enter a robot IP, localhost, .local host (defaults to http://…:8088), IP:port, or http(s):// address.</p>
             </div>
             <div id="target-simulation" hidden>
               <label for="target-port">Local Console port</label>
               <input id="target-port" type="number" inputmode="numeric" min="1" max="65535" step="1" aria-describedby="simulation-target-help" disabled>
               <p id="simulation-target-help">Enter any local MuJoCo Console port, or select a discovered target above. <a href="https://github.com/mimicverse/onboard/releases/latest" target="_blank" rel="noreferrer">Onboard releases</a></p>
             </div>
-            <button id="target-switch" type="submit" disabled>Switch target</button>
+            <div class="target-actions">
+              <button id="target-switch" type="submit" disabled>Switch target</button>
+            </div>
             <p id="target-message" role="status"></p>
           </form>
         </details>
@@ -68,7 +68,6 @@ SPDX-License-Identifier: GPL-3.0-only
     <div class="operator-workspace">
       <!-- viewport -->
       <div class="operation-panels" data-configured="<!-- operations-configured -->">
-        <!-- simulation-reset -->
         <!-- skill -->
         <section id="motion-choices" class="panel" aria-labelledby="motion-choices-title" hidden>
           <h2 id="motion-choices-title">Pending choices</h2>

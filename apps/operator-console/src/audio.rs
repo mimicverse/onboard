@@ -91,6 +91,10 @@ impl MachineAudio {
         }
     }
 
+    pub(crate) fn is_configured(&self) -> bool {
+        self.socket.is_some()
+    }
+
     pub(crate) fn snapshot(&self, deadline: Instant) -> Value {
         let provider = self
             .socket

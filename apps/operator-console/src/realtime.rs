@@ -34,14 +34,14 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
 
 use crate::motion_session::Owner;
 
-pub(super) struct Config<'a> {
-    pub relay: &'a Path,
+pub(super) struct Config {
+    pub relay: PathBuf,
     pub relay_uid: u32,
-    pub history: Option<RequestHistory<'a>>,
+    pub history: Option<RequestHistory>,
 }
 
-pub(super) struct RequestHistory<'a> {
-    pub directory: &'a Path,
+pub(super) struct RequestHistory {
+    pub directory: PathBuf,
     pub capacity: NonZeroUsize,
     pub retention: Duration,
 }
@@ -52,9 +52,9 @@ pub(super) struct RelayClient {
 }
 
 impl RelayClient {
-    pub fn new(config: &Config<'_>) -> Self {
+    pub fn new(config: &Config) -> Self {
         Self {
-            relay: config.relay.into(),
+            relay: config.relay.clone(),
             relay_uid: config.relay_uid,
         }
     }
@@ -200,18 +200,18 @@ impl Clock {
 
 impl SkillCommands {
     pub fn open(
-        config: RequestHistory<'_>,
+        config: RequestHistory,
         skills: BTreeMap<String, SkillDescription>,
         catalog_sha256: &str,
     ) -> Result<Self> {
-        let metadata = fs::symlink_metadata(config.directory)?;
+        let metadata = fs::symlink_metadata(&config.directory)?;
         // SAFETY: geteuid has no arguments or writable memory.
         let uid = unsafe { libc::geteuid() };
         ensure!(
             metadata.is_dir() && metadata.mode() & 0o077 == 0 && metadata.uid() == uid,
             "Realtime request directory must be private and owned by the Console"
         );
-        let directory_lock = File::open(config.directory)?;
+        let directory_lock = File::open(&config.directory)?;
         loop {
             // SAFETY: flock borrows the live directory descriptor without taking its ownership.
             if unsafe { libc::flock(directory_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
@@ -224,7 +224,7 @@ impl SkillCommands {
                 return Err(error).context("Acquire Realtime request directory");
             }
         }
-        for entry in fs::read_dir(config.directory)? {
+        for entry in fs::read_dir(&config.directory)? {
             let entry = entry?;
             if let Some(number) = entry
                 .file_name()
@@ -250,7 +250,7 @@ impl SkillCommands {
                 })
                 .collect::<Result<_>>()?,
             catalog_sha256: catalog_sha256.into(),
-            directory: config.directory.into(),
+            directory: config.directory,
             directory_lock,
             capacity: config.capacity,
             retention: config.retention,
@@ -336,7 +336,7 @@ impl SkillCommands {
     }
 
     /// Mint a one-session ticket bound to a `SelectedMotion` received directly over the
-    /// UID-authenticated `ONBRTS01` Unix socket from `onboard-realtime-relay`, pinned to
+    /// UID-authenticated `ONBRTS02` Unix socket from `onboard-realtime-relay`, pinned to
     /// the E-Stop open epoch active when the command was dispatched.
     pub(super) fn register_stream_selection(
         &self,
@@ -1486,7 +1486,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("private dir mode");
         let commands = SkillCommands::open(
             RequestHistory {
-                directory: &dir,
+                directory: dir.clone(),
                 capacity: NonZeroUsize::new(4).unwrap(),
                 retention: Duration::from_secs(60),
             },
@@ -1675,7 +1675,7 @@ mod tests {
         let relay_sock = dir.join("relay.sock");
         let relay_listener = UnixListener::bind(&relay_sock).unwrap();
 
-        // Spawn a real ONBRTS01 mock Relay over Unix socket.
+        // Spawn a real ONBRTS02 mock Relay over Unix socket.
         let relay_task = tokio::spawn(async move {
             let (mut conn, _) = relay_listener.accept().await.unwrap();
             let mut ver = [0u8; 8];
@@ -2434,7 +2434,7 @@ mod tests {
         let commands = Arc::new(
             SkillCommands::open(
                 RequestHistory {
-                    directory: &req_dir,
+                    directory: req_dir.clone(),
                     capacity: NonZeroUsize::new(8).unwrap(),
                     retention: Duration::from_secs(60),
                 },
@@ -2641,7 +2641,10 @@ mod tests {
                 .unwrap(),
             ),
             recorder: None,
-            origin: origin.clone(),
+            origin_policy: crate::server::OriginPolicy::new(
+                "127.0.0.1:18050".parse().unwrap(),
+                None,
+            ),
             pages: crate::routes::RenderedPages {
                 index: String::new(),
                 setup: String::new(),

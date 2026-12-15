@@ -6,6 +6,7 @@ SPDX-License-Identifier: GPL-3.0-only
 import {
   BROWSER_READ_TIMEOUT_MS,
   call,
+  consoleFetch,
   consoleInstance,
   element,
   formatMeasurement,
@@ -16,6 +17,45 @@ import {
 import { services } from "./bus.js";
 
 const TACTILE_REFRESH_MS = 500;
+
+// Physical 3x4 capacitive electrode arrangement (chest & back touch pads).
+export const TOUCH_PAD_3X4_LAYOUT = Object.freeze([
+  Object.freeze([10, 11, 0, 1]),
+  Object.freeze([9, 8, 3, 2]),
+  Object.freeze([7, 6, 5, 4]),
+]);
+
+export function touchElectrodeOrder(count) {
+  if (count === 12) return TOUCH_PAD_3X4_LAYOUT.flat();
+  return Array.from({ length: Math.max(0, count) }, (_, idx) => idx);
+}
+
+export function touchHeatLevel(delta, pressed = false) {
+  let level = 0;
+  if (Number.isFinite(delta) && delta > 0) {
+    if (delta >= 40) level = 5;
+    else if (delta >= 24) level = 4;
+    else if (delta >= 12) level = 3;
+    else if (delta >= 6) level = 2;
+    else if (delta >= 3) level = 1;
+  }
+  return pressed ? Math.max(4, level) : level;
+}
+
+export function buildTouchHeatmapCells(container, count) {
+  const cells = new Map();
+  container.replaceChildren();
+  for (const idx of touchElectrodeOrder(count)) {
+    const cell = document.createElement("div");
+    cell.className = "touch-cell";
+    cell.dataset.electrode = String(idx);
+    cell.dataset.heat = "0";
+    cell.textContent = `E${idx}`;
+    container.append(cell);
+    cells.set(idx, cell);
+  }
+  return cells;
+}
 
 function syncTextList(list, rows) {
   while (list.children.length > rows.length) {
@@ -144,11 +184,15 @@ function initRemoteCameras(cameraStoppers) {
     let fmp4Controller;
     let fmp4ObjectUrl;
     let healthTimer;
+    let healthAbort;
+    let healthGen = 0;
+    let previewActive = false;
+    let activeFmp4Format;
     const pendingSamples = new Set();
     const cameraToggle = panel.querySelector("button");
     const status = panel.querySelector('[role="status"]');
     const sample = source.querySelector('[id$="-sample"]');
-    const origin = source.dataset.previewOrigin;
+    const origin = source.dataset.previewOrigin || "";
     const videoEl = mirroredStatus ? element("camera-video") : null;
 
     function detachFmp4Element() {
@@ -173,29 +217,72 @@ function initRemoteCameras(cameraStoppers) {
     }
 
     function stopHealthPoll() {
+      ++healthGen;
       if (healthTimer !== undefined) {
         clearTimeout(healthTimer);
         healthTimer = undefined;
       }
+      if (healthAbort) {
+        healthAbort.abort();
+        healthAbort = undefined;
+      }
     }
 
-    async function pollCameraHealth() {
+    function startHealthPoll() {
       if (!mirroredStatus || (!worker && !fmp4Controller) || document.hidden || isConsoleChanged()) {
+        stopHealthPoll();
         return;
       }
+      stopHealthPoll();
+      const gen = healthGen;
+      void pollCameraHealth(gen);
+    }
+
+    async function pollCameraHealth(gen) {
+      if (
+        gen !== healthGen ||
+        !mirroredStatus ||
+        (!worker && !fmp4Controller) ||
+        document.hidden ||
+        isConsoleChanged()
+      ) {
+        return;
+      }
+      const controller = new AbortController();
+      healthAbort = controller;
       try {
         const { status: code, value } = await call(`${origin}/api/media/camera/health`, {
-          signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+          ]),
         });
+        if (gen !== healthGen || controller.signal.aborted) return;
         if (code === 200 && value?.connected && sample) {
           sample.hidden = false;
           sample.textContent = `${value.codec ?? ""} · ${value.width}×${value.height} · ${value.fps} fps · ${value.bitrate_kbps} kbps · drops ${value.dropped_total}`;
+        } else if (sample) {
+          sample.hidden = true;
+          sample.textContent = "";
         }
       } catch {
-        // Health telemetry is best-effort.
+        // Health telemetry is best-effort; clear stale metrics when unreachable.
+        if (gen === healthGen && !controller.signal.aborted && sample) {
+          sample.hidden = true;
+          sample.textContent = "";
+        }
       } finally {
-        if ((worker || fmp4Controller) && !document.hidden && !isConsoleChanged()) {
-          healthTimer = setTimeout(pollCameraHealth, 2000);
+        if (healthAbort === controller) healthAbort = undefined;
+        if (
+          gen === healthGen &&
+          (worker || fmp4Controller) &&
+          !document.hidden &&
+          !isConsoleChanged()
+        ) {
+          healthTimer = setTimeout(() => {
+            healthTimer = undefined;
+            void pollCameraHealth(gen);
+          }, 2000);
         }
       }
     }
@@ -213,8 +300,8 @@ function initRemoteCameras(cameraStoppers) {
         shouldStop: () => fmp4Controller !== controller || document.hidden || isConsoleChanged(),
         format,
         fetchStream: (signal) =>
-          fetch(
-            `${origin}/api/media/camera/video.mp4?instance=${encodeURIComponent(consoleInstance)}`,
+          consoleFetch(
+            `/api/media/camera/video.mp4?instance=${encodeURIComponent(consoleInstance)}`,
             { signal },
           ),
         isTypeSupported: (mime) => MediaSource.isTypeSupported(mime),
@@ -314,7 +401,15 @@ function initRemoteCameras(cameraStoppers) {
       }
     }
 
+    let previewEpoch = 0;
+    let probeController;
+
     function stopPreview(text = mirroredStatus ? "" : "Stopped", state = "checking") {
+      ++previewEpoch;
+      previewActive = false;
+      activeFmp4Format = undefined;
+      probeController?.abort();
+      probeController = undefined;
       for (const finish of [...pendingSamples]) finish(undefined);
       stopHealthPoll();
       stopFmp4();
@@ -355,25 +450,53 @@ function initRemoteCameras(cameraStoppers) {
       };
     }
 
-    cameraToggle.addEventListener("click", () => {
+    cameraToggle.addEventListener("click", async () => {
       if (isConsoleChanged()) {
         stopPreview("Reload this tab to view the camera.", "unavailable");
         return;
       }
-      if (worker || fmp4Controller) {
+      if (previewActive || worker || fmp4Controller) {
         stopPreview();
         return;
       }
+      const epoch = ++previewEpoch;
+      previewActive = true;
+      showState("Connecting", "checking");
+      showEnabled(true);
+      if (videoEl) {
+        const activeProbe = new AbortController();
+        probeController = activeProbe;
+        try {
+          const { status: code, value } = await call(`${origin}/api/media/camera/health`, {
+            signal: activeProbe.signal,
+            timeoutMs: Math.min(BROWSER_READ_TIMEOUT_MS, 2500),
+          });
+          if (!previewActive || epoch !== previewEpoch) return;
+          if (code === 200 && (value?.codec === "H264" || value?.codec === "H265")) {
+            activeFmp4Format = value.codec;
+            void startFmp4Stream(value.codec);
+            startHealthPoll();
+            return;
+          }
+        } catch {
+          if (!previewActive || epoch !== previewEpoch) return;
+        } finally {
+          if (probeController === activeProbe) probeController = undefined;
+        }
+      }
+      if (!previewActive || epoch !== previewEpoch) return;
       const canvas = panel.querySelector("canvas");
       try {
         worker = new Worker("/camera-worker.js", { type: "module" });
         const current = worker;
         worker.onerror = () => {
-          if (worker === current) stopPreview("Camera display is unavailable.", "unavailable");
+          if (worker === current && epoch === previewEpoch) {
+            stopPreview("Camera display is unavailable.", "unavailable");
+          }
         };
         const surface = canvas.transferControlToOffscreen();
         worker.onmessage = ({ data }) => {
-          if (worker !== current) return;
+          if (worker !== current || epoch !== previewEpoch) return;
           if (data.consoleChanged) {
             stopPreview("Reload this tab to view the camera.", "unavailable");
             showConsoleRestart();
@@ -385,8 +508,9 @@ function initRemoteCameras(cameraStoppers) {
             const next = canvas.cloneNode(false);
             next.hidden = true;
             canvas.replaceWith(next);
+            activeFmp4Format = data.format;
             void startFmp4Stream(data.format);
-            void pollCameraHealth();
+            startHealthPoll();
             return;
           }
           canvas.hidden = data.sequence == null;
@@ -402,16 +526,28 @@ function initRemoteCameras(cameraStoppers) {
           }
         };
         worker.postMessage({ canvas: surface, consoleInstance, mediaOrigin: origin }, [surface]);
-        showState("Connecting", "checking");
-        showEnabled(true);
-        if (mirroredStatus) void pollCameraHealth();
+        startHealthPoll();
       } catch {
         stopPreview("Camera display is unavailable.", "unavailable");
       }
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (worker) worker.postMessage({ paused: document.hidden });
+      if (worker) {
+        worker.postMessage({ paused: document.hidden });
+        if (document.hidden) stopHealthPoll();
+        else startHealthPoll();
+        return;
+      }
+      if (!previewActive || !activeFmp4Format) return;
+      if (document.hidden) {
+        stopHealthPoll();
+        stopFmp4();
+        showState("Paused (tab hidden)", "checking");
+      } else if (!isConsoleChanged()) {
+        void startFmp4Stream(activeFmp4Format);
+        startHealthPoll();
+      }
     });
   }
 }
@@ -517,9 +653,10 @@ function initTactilePanels() {
     const status = panel.querySelector('[role="status"]');
     const source = panel.querySelector(".tactile-source");
     const reading = panel.querySelector(".tactile-reading");
+    const heatmap = panel.querySelector(".touch-heatmap");
     const samples = panel.querySelector("ul");
     const sampleDetails = panel.querySelector(".sensor-sample");
-    const address = panel.dataset.tactileOrigin;
+    const address = panel.dataset.tactileOrigin || "";
     const displayPoints = new Map(
       Object.entries(JSON.parse(panel.dataset.tactilePoints)).map(([index, point]) => [
         Number(index),
@@ -527,6 +664,15 @@ function initTactilePanels() {
       ]),
     );
     const mask = (value) => `0x${value.toString(16).padStart(4, "0")}`;
+    let heatmapCells = new Map();
+    let heatmapCount = 0;
+
+    function ensureHeatmap(count, streamTitle) {
+      if (!heatmap || count <= 0 || heatmapCount === count) return;
+      heatmap.setAttribute("aria-label", `${streamTitle || "Touch"} electrode heatmap`);
+      heatmapCells = buildTouchHeatmapCells(heatmap, count);
+      heatmapCount = count;
+    }
 
     let refreshTimer;
     let refreshInFlight = false;
@@ -543,6 +689,7 @@ function initTactilePanels() {
         const { source: identity, sample } = value;
         let rows;
         if (identity.kind === "pressure") {
+          if (heatmap) heatmap.hidden = true;
           const revision = identity.configuration.calibration_revision;
           const voltage = formatMeasurement(sample.mv, " mV");
           const force =
@@ -566,6 +713,26 @@ function initTactilePanels() {
           const electrodes = displayPoints.size
             ? displayPoints
             : new Map(keyCodes.map((_, index) => [index, `Electrode ${index}`]));
+          if (heatmap && keyCodes.length > 0) {
+            ensureHeatmap(keyCodes.length, identity.stream);
+            const deltas = strength.state === "present" ? strength.delta : undefined;
+            for (const [idx, cell] of heatmapCells.entries()) {
+              const pressed =
+                sample.pressed_mask != null &&
+                (BigInt(sample.pressed_mask) & (1n << BigInt(idx))) !== 0n;
+              const delta = Array.isArray(deltas) && Number.isFinite(deltas[idx]) ? deltas[idx] : null;
+              const heat = touchHeatLevel(delta, pressed);
+              const label = displayPoints.get(idx) ?? `E${idx}`;
+              setText(cell, delta == null ? `E${idx}` : `E${idx} Δ${delta}`);
+              cell.dataset.heat = String(heat);
+              cell.dataset.state = pressed ? "active" : "";
+              cell.title =
+                delta == null
+                  ? `${label} (E${idx})`
+                  : `${label} (E${idx}) · Δ${delta}${pressed ? " · pressed" : ""}`;
+            }
+            heatmap.hidden = false;
+          }
           rows = [
             stateText,
             sample.lost_events ? "Contact events lost" : "Contact events available",
@@ -617,18 +784,12 @@ function initTactilePanels() {
             sample.strength.out_of_range_mask);
         status.dataset.state = degraded ? "stale" : "available";
         setText(status, degraded ? "Partial reading" : "Current");
-        if (identity.kind === "touch") {
-          window.dispatchEvent(
-            new CustomEvent("onboard-tactile", {
-              detail: { stream: identity.stream, pressedMask: sample.pressed_mask ?? 0 },
-            }),
-          );
-        }
       } catch {
         status.dataset.state = "stale";
         setText(status, "Unavailable");
         source.hidden = true;
         reading.hidden = true;
+        if (heatmap) heatmap.hidden = true;
         sampleDetails.hidden = true;
         samples.replaceChildren();
       } finally {
@@ -660,7 +821,6 @@ function initTactilePanels() {
 function initVisionTactilePanels() {
   for (const row of document.querySelectorAll("[data-vision-tactile-side]")) {
     const side = row.dataset.visionTactileSide;
-    const origin = row.dataset.visionTactileOrigin || "";
     const status = row.querySelector(".tactile-reading");
     const confirmBtn = row.querySelector(".vision-tactile-confirm");
     const resetBtn = row.querySelector(".vision-tactile-reset");
@@ -683,7 +843,7 @@ function initVisionTactilePanels() {
       if (stopped || document.hidden || isConsoleChanged() || inFlight) return;
       inFlight = true;
       try {
-        const { status: code, value } = await call(`${origin}/api/tactile/vision/${encodeURIComponent(side)}`, {
+        const { status: code, value } = await call(`/api/tactile/vision/${encodeURIComponent(side)}`, {
           signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
         });
         if (code === 200) render(value);
@@ -706,7 +866,7 @@ function initVisionTactilePanels() {
       if (resetBtn) resetBtn.disabled = true;
       try {
         const { status: code, value } = await call(
-          `${origin}/api/tactile/vision/${encodeURIComponent(side)}/${action}`,
+          `/api/tactile/vision/${encodeURIComponent(side)}/${action}`,
           {
             method: "POST",
             signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),

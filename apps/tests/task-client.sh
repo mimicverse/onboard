@@ -53,15 +53,23 @@ build_binary() (
 )
 
 build_binary console console-dependencies.txt
-console_check=("$output/onboard-console" check-config 127.0.0.1:0 1000 --http-workers 3)
 printf '<robot name="fixture"/>\n' > "$work/robot.urdf"
 touch "$work/robot.stl"
 cat > "$work/preview.json" <<'JSON'
 {"urdf":"robot.urdf","meshes":["robot.stl"],"binding":"fixture","joints":{}}
 JSON
-"${console_check[@]}" > "$output/preview-unconfigured.json"
-"${console_check[@]}" --robot-preview "$work/preview.json" > "$output/preview-configured.json"
-if "${console_check[@]}" --robot-preview "$work/robot.urdf" > "$output/preview-rejected.json" 2> "$output/preview-rejected.stderr"; then
+cat > "$work/console-unconfigured.json" <<'JSON'
+{"version":1,"listen":"127.0.0.1:0","io_timeout_ms":1000,"http_workers":3}
+JSON
+cat > "$work/console-preview.json" <<JSON
+{"version":1,"listen":"127.0.0.1:0","io_timeout_ms":1000,"http_workers":3,"media":{"robot_preview":"$work/preview.json"}}
+JSON
+cat > "$work/console-bad-preview.json" <<JSON
+{"version":1,"listen":"127.0.0.1:0","io_timeout_ms":1000,"http_workers":3,"media":{"robot_preview":"$work/robot.urdf"}}
+JSON
+"$output/onboard-console" check-config --config "$work/console-unconfigured.json" > "$output/preview-unconfigured.json"
+"$output/onboard-console" check-config --config "$work/console-preview.json" > "$output/preview-configured.json"
+if "$output/onboard-console" check-config --config "$work/console-bad-preview.json" > "$output/preview-rejected.json" 2> "$output/preview-rejected.stderr"; then
     echo 'Console qualification accepted a URDF as its preview manifest' >&2
     exit 1
 fi
@@ -84,8 +92,20 @@ cat > "$work/task-only-motion.json" <<'JSON'
   }
 ]
 JSON
-"$output/onboard-console" check-config --motion 127.0.0.1:0 "$work/task.sock" 1000 \
-    --http-workers 3 --control-idle-ms 3000 --motion-actions "$work/task-only-motion.json" \
+cat > "$work/console-motion.json" <<JSON
+{
+  "version": 1,
+  "listen": "127.0.0.1:0",
+  "io_timeout_ms": 1000,
+  "http_workers": 3,
+  "control": { "idle_timeout_ms": 3000 },
+  "task": {
+    "socket": "$work/task.sock",
+    "motion_actions": "$work/task-only-motion.json"
+  }
+}
+JSON
+"$output/onboard-console" check-config --motion --config "$work/console-motion.json" \
     > "$output/task-only-motion.json"
 expected_console_deps=$(printf '%s\n' \
     onboard-console \

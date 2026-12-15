@@ -9,9 +9,9 @@ import {
   consoleFetch,
   element,
   formatMeasurement,
-  mediaOrigin,
 } from "./api.js";
 import { services } from "./bus.js";
+import { HEAD_JOINT_NAMES as HEAD_JOINTS } from "./control/store.js";
 
 export function initRobot() {
   const canvas = element("robot-canvas");
@@ -20,7 +20,7 @@ export function initRobot() {
   const turn = element("robot-turn");
   const poseDetails = element("robot-pose-details");
   const sampleDetail = element("robot-sample");
-  const root = `${mediaOrigin}/api/media/robot/`;
+  const root = `${location.origin}/api/media/robot/`;
   const EPSILON = 1e-8;
 
   function viewStatus(state, label) {
@@ -524,11 +524,25 @@ export function initRobot() {
       pickNames.slice(1).map((name, index) => [map.get(name).name, index + 1]),
     );
     const jointSelect = element("jog-joint");
-    const selectedMotor = () => {
+    const motorMatchesModel = (name) => {
+      if (!name || !map.has(name) || !services.hasSelectableMotor(name)) return false;
       const jointMode = services.getJointMode();
-      return jointMode?.binding === robot.manifest.binding && jointMode.joint_limits?.length
-        ? jointSelect?.value
-        : undefined;
+      if (jointMode?.binding === robot.manifest.binding && jointMode.joint_limits?.some((l) => l.joint === name)) {
+        return true;
+      }
+      const gimbalMode = services.getGimbalMode();
+      if (
+        HEAD_JOINTS.has(name) &&
+        gimbalMode?.binding &&
+        gimbalMode.gimbal_control?.roll_deg
+      ) {
+        return true;
+      }
+      return services.getObservedBinding() === robot.manifest.binding;
+    };
+    const selectedMotor = () => {
+      const current = jointSelect?.value;
+      return current && motorMatchesModel(current) ? current : undefined;
     };
     let selected = selectedMotor();
     const defaultYaw = -0.60;
@@ -713,7 +727,6 @@ export function initRobot() {
 
     function selectAt(event) {
       if (contextLost || gl.isContextLost()) return;
-      const jointMode = services.getJointMode();
       if (!selectedMotor() || jointSelect.disabled) return;
       const rect = canvas.getBoundingClientRect();
       const width = gl.drawingBufferWidth;
@@ -737,11 +750,7 @@ export function initRobot() {
         draw();
       }
       const name = pickNames[pixel[0] | (pixel[1] << 8) | (pixel[2] << 16)];
-      if (
-        name &&
-        name !== selected &&
-        jointMode?.joint_limits?.some((limit) => limit.joint === name)
-      ) {
+      if (name && name !== selected && motorMatchesModel(name)) {
         jointSelect.value = name;
         jointSelect.dispatchEvent(new Event("change"));
       }
@@ -848,14 +857,26 @@ export function initRobot() {
         value?.feedback_fresh === true ||
         (value?.feedback_fresh == null && value?.feedback_recently_received);
       const next = new Map();
+      let bodyJointsProjected = 0;
       if (paired && recent) {
         for (const [, name, reading] of value.feedback?.samples ?? []) {
+          const before = next.size;
           project(next, name, reading.Measured?.position_rad);
+          if (next.size > before) bodyJointsProjected++;
         }
       }
       const gimbalSource = value?.gimbal_observation ?? value;
+      const expectedGimbalBinding =
+        services.getGimbalMode()?.binding ||
+        element("observation-gimbal")?.dataset.gimbalBinding ||
+        (value?.gimbal_observation ? gimbalSource?.started?.binding : undefined);
+      const gimbalBindingMatches = expectedGimbalBinding
+        ? gimbalSource?.started?.binding === expectedGimbalBinding
+        : !value?.gimbal_observation && paired;
       const gimbal =
-        gimbalSource?.gimbal_recently_received && !gimbalSource?.gimbal?.fault
+        gimbalBindingMatches &&
+        gimbalSource?.gimbal_recently_received &&
+        !gimbalSource?.gimbal?.fault
           ? gimbalSource.gimbal
           : undefined;
       const projectGimbal = (name, deg) => {
@@ -865,18 +886,13 @@ export function initRobot() {
           project(next, name, (deg * Math.PI) / 180);
         }
       };
-      if (gimbal?.body_joints) {
-        // Unified body-relative coordinate frame across all 3 head axes when bound to body.
-        const bj = gimbal.body_joints;
-        projectGimbal("head_yaw_joint", bj.yaw_deg ?? bj.yaw_target_deg ?? gimbal.estimate?.yaw_deg);
-        projectGimbal(
-          "head_pitch_joint",
-          bj.pitch_deg ?? bj.pitch_target_deg ?? gimbal.estimate?.pitch_deg,
-        );
-        projectGimbal("head_roll_joint", bj.roll_deg);
-      } else if (gimbal?.estimate) {
+      // Project ONLY actual measured gimbal angles — never fall back to commanded target setpoints.
+      if (gimbal?.estimate) {
         projectGimbal("head_yaw_joint", gimbal.estimate.yaw_deg);
         projectGimbal("head_pitch_joint", gimbal.estimate.pitch_deg);
+      }
+      if (gimbal?.body_joints) {
+        projectGimbal("head_roll_joint", gimbal.body_joints.roll_deg);
       }
       const q = paired ? value?.body_feedback?.orientation_wxyz : undefined;
       const qNorm =
@@ -893,8 +909,9 @@ export function initRobot() {
       rootTransform = nextRoot;
       positions = next;
       const orientationLabel = validQuat ? "IMU orientation" : "relative to base";
+      const ageSuffix = bodyJointsProjected > 0 && value?.feedback_fresh !== true ? " · age unknown" : "";
       const label = next.size
-        ? `${next.size} ${next.size === 1 ? "joint" : "joints"} · ${orientationLabel}${value.feedback_fresh ? "" : " · age unknown"}`
+        ? `${next.size} ${next.size === 1 ? "joint" : "joints"} · ${orientationLabel}${ageSuffix}`
         : value?.connected && !paired
           ? "Reference pose · source mismatch"
           : value?.connected
@@ -907,121 +924,80 @@ export function initRobot() {
       }
     }
 
-    if (canvas.dataset.pose === "world") {
-      let lastSample;
-      const motionStatus = element("body-motion-status");
-      const motionSource = element("body-motion-source");
-      const fields = {
-        root_position_m: element("body-motion-position"),
-        root_orientation_wxyz: element("body-motion-orientation"),
-        angular_velocity_rad_s: element("body-motion-angular-velocity"),
-        projected_gravity: element("body-motion-gravity"),
-      };
-      function setMotionStatus(state, label) {
-        motionStatus.dataset.state = state;
-        if (motionStatus.textContent !== label) motionStatus.textContent = label;
-      }
-      function showMotionSample(frame, sample) {
-        services.voiceBody = {
-          observedAt: performance.now(),
-          value: {
-            position_m: frame.root_position_m,
-            orientation_wxyz: frame.root_orientation_wxyz,
-            projected_gravity: frame.projected_gravity,
-          },
-        };
-        for (const [key, fieldNode] of Object.entries(fields)) {
-          fieldNode.textContent =
-            frame[key]?.map((value) => formatMeasurement(value)).join(", ") ??
-            "Unavailable in frame";
-        }
-        motionSource.textContent = `Robot pose feed · ${frame.binding} · sample ${sample} ns`;
-        setMotionStatus("available", "Live");
-      }
-      function clearMotionSample(state, label) {
-        services.voiceBody = undefined;
-        for (const fieldNode of Object.values(fields)) fieldNode.textContent = "—";
-        motionSource.textContent = "Robot pose feed";
-        setMotionStatus(state, label);
-      }
-      function updateWorldPose(frame) {
+    let lastRenderedKey;
+    function updateWorldPose(detail) {
+      try {
+        const frame = detail?.world_pose ?? null;
         if (!frame) {
-          services.showMotorMeasurements();
-          clearMotionSample("unavailable", "Pose source unavailable");
           viewStatus(
             "unavailable",
-            lastSample === undefined
+            lastRenderedKey === undefined
               ? "Reference pose · source unavailable"
               : "Last world pose · source unavailable",
           );
           return;
         }
-        try {
-          const sample = BigInt(frame.sampled_at_ns);
-          if (lastSample !== undefined && sample < lastSample) {
-            throw new Error("World pose out of order");
+        const fresh = detail?.world_pose_fresh !== false;
+        const sample = BigInt(frame.sampled_at_ns);
+        const key = `${detail?.world_pose_generation ?? frame.binding ?? ""}:${sample}`;
+        if (key !== lastRenderedKey) {
+          const next = new Map();
+          for (const [name, angle] of Object.entries(frame.joint_positions_rad)) {
+            project(next, name, angle);
           }
-          if (sample !== lastSample) {
-            const next = new Map();
-            for (const [name, angle] of Object.entries(frame.joint_positions_rad)) {
-              project(next, name, angle);
-            }
-            contacts = frame.ground_contacts_m;
-            const contactLabel = element("robot-contacts");
-            contactLabel.hidden = !Array.isArray(contacts);
-            if (!contactLabel.hidden) {
-              contactLabel.textContent = `Ground contacts · ${contacts.length}`;
-            }
-            rootTransform = worldTransform(frame.root_position_m, frame.root_orientation_wxyz);
-            positions = next;
-            bounds = measure(positions, rootTransform);
-            // Fixed height and scale keep falls and forward motion visible in world coordinates.
-            frameCenter = [
-              frame.root_position_m[0],
-              frame.root_position_m[1],
-              modelRadius * 0.62,
-            ];
-            if (!cameraCenter || follow?.getAttribute("aria-pressed") === "true") {
-              cameraCenter = frameCenter.slice();
-            }
-            const height = element("robot-height");
-            if (height) {
-              height.textContent = `Base height · ${formatMeasurement(frame.root_position_m[2], " m")}`;
-            }
-            lastSample = sample;
-            scheduleDraw();
-            const base = element("robot-base");
-            base.textContent = `Last base XYZ (m) · ${frame.root_position_m.map((value) => formatMeasurement(value)).join(", ")}`;
-            base.hidden = false;
-            sampleDetail.textContent = `Last sample · ${sample} ns · ${frame.binding}`;
-            poseDetails.hidden = false;
-            services.showMotorMeasurements(frame.binding, (name) => frame.joint_positions_rad[name]);
-            showMotionSample(frame, sample);
-            viewStatus("available", `World pose · ${next.size} joints`);
-          } else {
-            services.showMotorMeasurements();
-            clearMotionSample("stale", "Awaiting next sample");
-            viewStatus("stale", "Last world pose · waiting for update");
+          contacts = frame.ground_contacts_m;
+          const contactLabel = element("robot-contacts");
+          contactLabel.hidden = !Array.isArray(contacts);
+          if (!contactLabel.hidden) {
+            contactLabel.textContent = `Ground contacts · ${contacts.length}`;
           }
-        } catch {
-          services.showMotorMeasurements();
-          clearMotionSample("unavailable", "Pose source unavailable");
-          viewStatus(
-            "unavailable",
-            lastSample === undefined
-              ? "Reference pose · source unavailable"
-              : "Last world pose · source unavailable",
-          );
+          rootTransform = worldTransform(frame.root_position_m, frame.root_orientation_wxyz);
+          positions = next;
+          bounds = measure(positions, rootTransform);
+          // Fixed height and scale keep falls and forward motion visible in world coordinates.
+          frameCenter = [
+            frame.root_position_m[0],
+            frame.root_position_m[1],
+            modelRadius * 0.62,
+          ];
+          if (!cameraCenter || follow?.getAttribute("aria-pressed") === "true") {
+            cameraCenter = frameCenter.slice();
+          }
+          const height = element("robot-height");
+          if (height) {
+            height.textContent = `Base height · ${formatMeasurement(frame.root_position_m[2], " m")}`;
+          }
+          lastRenderedKey = key;
+          scheduleDraw();
+          const base = element("robot-base");
+          base.textContent = `Last base XYZ (m) · ${frame.root_position_m.map((value) => formatMeasurement(value)).join(", ")}`;
+          base.hidden = false;
+          sampleDetail.textContent = `Last sample · ${sample} ns · ${frame.binding}`;
+          poseDetails.hidden = false;
         }
+        if (fresh) {
+          viewStatus("available", `World pose · ${positions.size} joints`);
+        } else {
+          viewStatus("stale", "Last world pose · stale");
+        }
+      } catch {
+        viewStatus(
+          "unavailable",
+          lastRenderedKey === undefined
+            ? "Reference pose · source unavailable"
+            : "Last world pose · source unavailable",
+        );
       }
+    }
+    if (canvas.dataset.pose === "world") {
       status.textContent = "Reference pose · awaiting world pose";
-      window.addEventListener("onboard-observations", (event) => {
-        updateWorldPose(event.detail?.world_pose ?? null);
-      });
     } else {
-      window.addEventListener("onboard-observations", (event) => update(event.detail));
       update();
     }
+    window.addEventListener("onboard-observations", (event) => {
+      if (canvas.dataset.pose === "world") updateWorldPose(event.detail);
+      else update(event.detail);
+    });
     canvas.addEventListener("webglcontextlost", (event) => {
       event.preventDefault();
       if (!contextLost) {

@@ -228,12 +228,19 @@ export async function verifyJog(session, { scenario, parameters, evidence, start
     await click("release-current");
     await evaluate("window.releaseMotorSession(); window.releaseMotorSession = undefined");
     await until(() => evaluate(`${field("release-current")}.hidden`), "the canceled session to close");
-    assert.deepEqual(await evaluate("window.controlWrites"), ["/api/control/session"]);
+    assert.deepEqual(await evaluate("window.controlWrites"), [
+      "/api/control/session",
+      "/api/control/session/settle",
+    ]);
     await target("-0.375");
     await until(() => evaluate("Boolean(window.releaseMotorSession)"), "the next control session response");
     assert.equal(await evaluate(`${field("jog-position")}.disabled`), false);
     await target("0.125");
-    assert.deepEqual(await evaluate("window.controlWrites"), ["/api/control/session", "/api/control/session"]);
+    assert.deepEqual(await evaluate("window.controlWrites"), [
+      "/api/control/session",
+      "/api/control/session/settle",
+      "/api/control/session",
+    ]);
     await evaluate("window.releaseMotorSession()");
     await until(() => evaluate("Boolean(window.positionOriginal)"), "the first slider position");
     await evaluate(`{

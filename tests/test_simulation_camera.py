@@ -10,8 +10,6 @@ import sys
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import DEFAULT, patch
-from urllib.error import HTTPError, URLError
-from urllib.request import Request
 
 
 def _build_transport_stubs() -> dict[str, ModuleType]:
@@ -91,23 +89,19 @@ class CameraTransportStubTests(unittest.TestCase):
     def setUp(self):
         self.render = _import_render_with_scoped_stubs(self)
         self.camera = self.render.Renderer.__new__(self.render.Renderer)
-        self.camera.pose_request = Request(
-            "http://127.0.0.1:8124/api/media/robot/pose",
-            headers={"X-Console-Instance": "console-instance"},
-        )
+        self.camera.pose_socket = "/run/control/snapshots.sock"
         self.camera.world_binding = "world-binding"
         self.camera.joints = ("joint",)
         self.camera.last_sample = 0
         self.camera.timeout = 75
 
-    def test_pose_read_timeouts_leave_the_original_request_ready_for_a_new_frame(self):
+    def test_direct_pose_socket_reads_pose_and_handles_transient_disconnects(self):
         render = self.render
         camera = self.camera
-        request = camera.pose_request
         pose = {
             "binding": camera.world_binding,
-            "sampled_at_ns": 1,
-            "joint_positions_rad": {"joint": 0.25},
+            "sampled_at_ns": 5,
+            "joint_positions_rad": {"joint": -0.5},
             "root_position_m": [0.0, 0.0, 0.4],
             "root_orientation_wxyz": [1.0, 0.0, 0.0, 0.0],
         }
@@ -118,38 +112,28 @@ class CameraTransportStubTests(unittest.TestCase):
         camera.pixels = render.np.zeros((2, 2, 3), dtype=render.np.uint8)
         camera.stride = 2
         with (
-            patch.object(camera, "read", side_effect=[
-                TimeoutError(), URLError(TimeoutError()), json.dumps(pose).encode(),
-            ]) as read,
-            patch.object(render, "monotonic_ns", return_value=2),
+            patch.object(camera, "read_pose_socket", side_effect=[
+                FileNotFoundError(), TimeoutError(), None, json.dumps(pose).encode(),
+            ]) as direct_read,
+            patch.object(render, "monotonic_ns", return_value=10),
             patch.multiple(render.mujoco, mj_forward=DEFAULT, mjv_updateScene=DEFAULT,
                            mjr_render=DEFAULT, mjr_readPixels=DEFAULT),
             patch.object(render, "nv12", side_effect=lambda pixels, stride: bytes(stride * pixels.shape[0] * 3 // 2)),
         ):
-            for _ in range(2):
+            for _ in range(3):
                 self.assertIsNone(camera.frame())
-                self.assertIs(camera.pose_request, request)
                 self.assertEqual(camera.last_sample, 0)
             timestamp, pixels = camera.frame()
-        self.assertEqual(timestamp, 1)
+        self.assertEqual(timestamp, 5)
         self.assertEqual(len(pixels), 6)
-        self.assertEqual(camera.data.qpos[7], 0.25)
-        self.assertTrue(all(call.args[0] is request for call in read.call_args_list))
+        self.assertEqual(camera.data.qpos[7], -0.5)
+        self.assertEqual(direct_read.call_count, 4)
 
-    def test_startup_timeout_allows_rediscovery(self):
+    def test_direct_pose_socket_permission_error_propagates(self):
         camera = self.camera
-        camera.pose_request = None
-        with patch.object(camera, "connect", side_effect=URLError(TimeoutError())):
-            self.assertIsNone(camera.frame())
-        self.assertIsNone(camera.pose_request)
-
-    def test_console_identity_rejection_propagates(self):
-        camera = self.camera
-        rejection = HTTPError(camera.pose_request.full_url, 403, "Console identity rejected", None, None)
-        with patch.object(camera, "read", side_effect=rejection):
-            with self.assertRaises(HTTPError) as error:
+        with patch.object(camera, "read_pose_socket", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
                 camera.frame()
-        self.assertIs(error.exception, rejection)
 
 
 if __name__ == "__main__":

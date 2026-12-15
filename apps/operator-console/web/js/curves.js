@@ -4,6 +4,7 @@ SPDX-License-Identifier: GPL-3.0-only
 */
 
 import { element } from "./api.js";
+import { DEG_TO_RAD, HEAD_JOINT_NAMES } from "./control/store.js";
 
 export const CURVE_HISTORY_LIMIT = 500;
 
@@ -25,33 +26,78 @@ export function createRingBuffer(limit = CURVE_HISTORY_LIMIT) {
 
 export function extractJointStatus(observation, jointName) {
   const samples = observation?.feedback?.samples;
-  if (!Array.isArray(samples)) return { kind: "missing", reason: "No joint samples" };
-  for (const [, name, reading] of samples) {
-    if (name !== jointName) continue;
-    if (reading?.Fault) {
-      const faultKind = reading.Fault.kind;
-      if (faultKind === "NotSampled") {
-        return { kind: "not_sampled", reason: "Not sampled" };
+  if (Array.isArray(samples)) {
+    for (const [, name, reading] of samples) {
+      if (name !== jointName) continue;
+      if (reading?.Fault) {
+        const faultKind = reading.Fault.kind;
+        if (faultKind === "NotSampled") {
+          return { kind: "not_sampled", reason: "Not sampled" };
+        }
+        const detail = reading.Fault.detail || faultKind || "fault";
+        return { kind: "fault", reason: `Fault: ${detail}` };
       }
-      const detail = reading.Fault.detail || faultKind || "fault";
-      return { kind: "fault", reason: `Fault: ${detail}` };
+      const m = reading?.Measured;
+      if (!m) return { kind: "fault", reason: "Fault: unmeasured" };
+      const observedNs = m.last_observed_at?.ns ?? observation?.feedback?.finished_at?.ns;
+      const t = Number.isFinite(observedNs) ? observedNs / 1e6 : performance.now();
+      return {
+        kind: "measured",
+        source: "body",
+        sample: {
+          t,
+          position: Number.isFinite(m.position_rad) ? m.position_rad : null,
+          velocity: Number.isFinite(m.velocity_rad_per_s) ? m.velocity_rad_per_s : null,
+          current: Number.isFinite(m.current_a) ? m.current_a : null,
+          temperature: Number.isFinite(m.temperature_c) ? m.temperature_c : null,
+        },
+      };
     }
-    const m = reading?.Measured;
-    if (!m) return { kind: "fault", reason: "Fault: unmeasured" };
-    const observedNs = m.last_observed_at?.ns ?? observation?.feedback?.finished_at?.ns;
+  }
+  if (HEAD_JOINT_NAMES.has(jointName)) {
+    const gSrc = observation?.gimbal_observation ?? observation;
+    if (gSrc?.connected !== true) {
+      return { kind: "missing", source: "gimbal", reason: "Disconnected" };
+    }
+    const g = gSrc?.gimbal;
+    if (!g || !gSrc?.gimbal_recently_received) {
+      return { kind: "missing", source: "gimbal", reason: "No gimbal sample" };
+    }
+    if (g.fault) {
+      return { kind: "fault", source: "gimbal", reason: `Gimbal fault ${g.fault}` };
+    }
+    const observedNs = g.observed_at?.ns;
     const t = Number.isFinite(observedNs) ? observedNs / 1e6 : performance.now();
+    let posDeg = null;
+    let velDegS = null;
+    if (jointName === "head_yaw_joint") {
+      posDeg = g.estimate?.yaw_deg;
+      velDegS = g.estimate?.yaw_rate_deg_per_s;
+    } else if (jointName === "head_pitch_joint") {
+      posDeg = g.estimate?.pitch_deg;
+    } else if (jointName === "head_roll_joint") {
+      posDeg = g.body_joints?.roll_deg;
+      velDegS = g.body_joints?.roll_rate_deg_per_s;
+    }
+    if (!Number.isFinite(posDeg)) {
+      return { kind: "not_sampled", source: "gimbal", reason: "Waiting for head axis feedback" };
+    }
     return {
       kind: "measured",
+      source: "gimbal",
       sample: {
         t,
-        position: Number.isFinite(m.position_rad) ? m.position_rad : null,
-        velocity: Number.isFinite(m.velocity_rad_per_s) ? m.velocity_rad_per_s : null,
-        current: Number.isFinite(m.current_a) ? m.current_a : null,
-        temperature: Number.isFinite(m.temperature_c) ? m.temperature_c : null,
+        position: posDeg * DEG_TO_RAD,
+        velocity: Number.isFinite(velDegS) ? velDegS * DEG_TO_RAD : null,
+        current: null,
+        temperature: null,
       },
     };
   }
-  return { kind: "missing", reason: "Joint unavailable" };
+  return {
+    kind: "missing",
+    reason: Array.isArray(samples) ? "Joint unavailable" : "No joint samples",
+  };
 }
 
 export function extractJointTelemetry(observation, jointName) {
@@ -84,9 +130,33 @@ export function initMotorCurves() {
   let raf;
 
   function syncJointOptions(observation) {
+    const names = [];
+    const seen = new Set();
     const samples = observation?.feedback?.samples;
-    if (!Array.isArray(samples) || samples.length === 0) return;
-    const names = samples.map(([, name]) => name).filter(Boolean);
+    if (Array.isArray(samples)) {
+      for (const [, name] of samples) {
+        if (name && !seen.has(name)) {
+          seen.add(name);
+          names.push(name);
+        }
+      }
+    }
+    const gSrc = observation?.gimbal_observation ?? observation;
+    if (gSrc?.gimbal) {
+      const supportsRoll = Boolean(
+        gSrc.gimbal.body_joints_supported === true || gSrc.gimbal.body_joints != null,
+      );
+      const headJoints = supportsRoll
+        ? [...HEAD_JOINT_NAMES]
+        : ["head_yaw_joint", "head_pitch_joint"];
+      for (const headName of headJoints) {
+        if (!seen.has(headName)) {
+          seen.add(headName);
+          names.push(headName);
+        }
+      }
+    }
+    if (names.length === 0) return;
     if (!selectedJoint && names.length > 0) {
       selectedJoint = names[0];
     }
@@ -247,8 +317,20 @@ export function initMotorCurves() {
     syncJointOptions(obs);
     const activeJoint = selectedJoint || select.value;
     if (!panel.open || paused || !activeJoint) return;
-    if (obs?.connected !== true || obs?.feedback_fresh !== true) {
-      ring.push({ t: performance.now(), position: null, velocity: null, current: null, temperature: null });
+    const isGimbalOnlyJoint =
+      HEAD_JOINT_NAMES.has(activeJoint) &&
+      !obs?.feedback?.samples?.some(([, name]) => name === activeJoint);
+    const monotonicGapT = () => {
+      const gNs = (obs?.gimbal_observation ?? obs)?.gimbal?.observed_at?.ns;
+      const bNs = obs?.feedback?.finished_at?.ns;
+      if (isGimbalOnlyJoint && Number.isFinite(gNs)) return gNs / 1e6;
+      if (!isGimbalOnlyJoint && Number.isFinite(bNs)) return bNs / 1e6;
+      if (Number.isFinite(obs?.server_monotonic_ms)) return obs.server_monotonic_ms;
+      const prev = ring.values().at(-1);
+      return prev ? prev.t : performance.now();
+    };
+    if (!isGimbalOnlyJoint && (obs?.connected !== true || obs?.feedback_fresh !== true)) {
+      ring.push({ t: monotonicGapT(), position: null, velocity: null, current: null, temperature: null });
       readout.textContent =
         obs?.connected !== true
           ? "Disconnected"
@@ -260,9 +342,7 @@ export function initMotorCurves() {
     }
     const reading = extractJointStatus(obs, activeJoint);
     if (reading.kind !== "measured") {
-      const observedNs = obs?.feedback?.finished_at?.ns;
-      const t = Number.isFinite(observedNs) ? observedNs / 1e6 : performance.now();
-      ring.push({ t, position: null, velocity: null, current: null, temperature: null });
+      ring.push({ t: monotonicGapT(), position: null, velocity: null, current: null, temperature: null });
       readout.textContent = reading.reason;
       schedule();
       return;

@@ -5,7 +5,7 @@
 //! disk-space reserve guard, automatic segment rotation, and atomic metadata sidecar.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -33,12 +33,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::{
-    archive::{
-        Archive, StagedArchive, available_bytes, protobuf_type, record_descriptor_labeled,
-        sync_directory,
-    },
-    stop,
+use crate::archive::{
+    Archive, StagedArchive, available_bytes, protobuf_type, record_descriptor_labeled,
+    sync_directory,
 };
 
 const DEFAULT_CHUNK_BYTES: u64 = 256 * 1024;
@@ -64,7 +61,7 @@ pub struct TactileSource {
 
 pub struct SessionConfig {
     pub output_dir: PathBuf,
-    pub observations: Option<PathBuf>,
+    pub observations: Vec<PathBuf>,
     pub cameras: Vec<CameraSource>,
     pub tactiles: Vec<TactileSource>,
     pub audio_socket: Option<PathBuf>,
@@ -78,7 +75,7 @@ impl SessionConfig {
     pub fn with_defaults(output_dir: PathBuf) -> Self {
         Self {
             output_dir,
-            observations: None,
+            observations: Vec::new(),
             cameras: Vec::new(),
             tactiles: Vec::new(),
             audio_socket: None,
@@ -281,7 +278,7 @@ impl Schemas {
 }
 
 pub fn record_session(config: SessionConfig) -> Result<()> {
-    let signal_fd = stop::signal()?;
+    let signal_fd = crate::stop_signal()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let signal_stop = Arc::clone(&stop_flag);
     let signal_watcher = thread::Builder::new()
@@ -411,6 +408,23 @@ impl SourceStartup {
     }
 }
 
+fn canonical_or_lexical_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn record_session_with_hooks<F, S>(
     config: SessionConfig,
     stop_flag: Arc<AtomicBool>,
@@ -422,12 +436,21 @@ where
     S: FnMut(String, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<thread::JoinHandle<()>>,
 {
     ensure!(
-        config.observations.is_some()
+        !config.observations.is_empty()
             || !config.cameras.is_empty()
             || !config.tactiles.is_empty()
             || config.audio_socket.is_some(),
-        "record-session requires at least one source (--observations, --camera, --tactile, or --audio)"
+        "record-session requires at least one source (--observations, --gimbal-observations, --camera, --tactile, or --audio)"
     );
+    let mut seen_observations = BTreeSet::new();
+    for obs_socket in &config.observations {
+        let key = canonical_or_lexical_path(obs_socket);
+        ensure!(
+            seen_observations.insert(key),
+            "Duplicate observation socket configured: {}",
+            obs_socket.display()
+        );
+    }
     if config.output_dir.exists() {
         reconcile_session_dir(&config.output_dir)?;
     }
@@ -498,12 +521,8 @@ where
             source_startup_errors,
             errors,
         };
-        if !*created {
-            write_atomic_json(&metadata_path, &metadata)?;
-            *created = true;
-        } else {
-            write_atomic_json_replace(&metadata_path, &metadata)?;
-        }
+        write_atomic_json(&metadata_path, &metadata, *created)?;
+        *created = true;
         Ok(())
     };
 
@@ -511,17 +530,32 @@ where
         let mut tx_slot = Some(tx);
         let mut spec_tx_slot = Some(spec_tx);
 
-        if let Some(obs_socket) = config.observations.clone() {
+        for (idx, obs_socket) in config.observations.iter().cloned().enumerate() {
             let tx = tx_slot.as_ref().unwrap().clone();
             let spec_tx = spec_tx_slot.as_ref().unwrap().clone();
             let stop = Arc::clone(&stop_flag);
             let schemas = Arc::clone(&schemas);
             let startup = Arc::clone(&startup);
             let timeout = config.io_timeout;
+            let source_name = if idx == 0 {
+                "observations".to_owned()
+            } else {
+                format!("observations-{}", idx + 1)
+            };
+            let thread_name = format!("rec-{source_name}");
             workers.push(spawn_worker(
-                "rec-observations".into(),
+                thread_name,
                 Box::new(move || {
-                    run_observations(&obs_socket, timeout, stop, schemas, spec_tx, tx, startup)
+                    run_observations(ObservationRun {
+                        source_name: &source_name,
+                        socket: &obs_socket,
+                        timeout,
+                        stop,
+                        schemas,
+                        spec_tx,
+                        tx,
+                        startup,
+                    })
                 }),
             )?);
         }
@@ -588,9 +622,46 @@ where
         drop(tx_slot.take());
         drop(spec_tx_slot.take());
 
-        loop {
+        let mut obs_clock_boot: Option<String> = None;
+        let mut topic_owners: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut seq_by_topic: BTreeMap<String, u32> = BTreeMap::new();
+        let mut drain_specs = |topic_specs: &mut BTreeMap<String, TopicSpec>,
+                               active: &mut Option<ActiveSegment>|
+         -> Result<()> {
             while let Ok(spec) = spec_rx.try_recv() {
                 let topic = spec.topic.clone();
+                let is_obs_topic = matches!(
+                    topic.as_str(),
+                    "/recorder/gaps" | "/robot/joints" | "/robot/imu" | "/robot/gimbal"
+                );
+                if is_obs_topic && let Some(boot) = spec.metadata.get("clock_boot_id") {
+                    if let Some(expected) = obs_clock_boot.as_deref() {
+                        ensure!(
+                            expected == boot,
+                            "Conflicting observation clock_boot_id on {topic}: expected {expected}, got {boot}"
+                        );
+                    } else {
+                        obs_clock_boot = Some(boot.clone());
+                    }
+                }
+                if topic != "/recorder/gaps"
+                    && let (Some(source), Some(binding)) =
+                        (spec.metadata.get("source"), spec.metadata.get("binding"))
+                {
+                    let owner = (source.clone(), binding.clone());
+                    if let Some(existing) = topic_owners.get(&topic) {
+                        ensure!(
+                            existing == &owner,
+                            "Conflicting observation sources for topic {topic}: {} ({}) vs {} ({})",
+                            existing.0,
+                            existing.1,
+                            owner.0,
+                            owner.1
+                        );
+                    } else {
+                        topic_owners.insert(topic.clone(), owner);
+                    }
+                }
                 topic_specs.entry(topic.clone()).or_insert(spec);
                 if let Some(seg) = active.as_mut()
                     && let Some(spec) = topic_specs.get(&topic)
@@ -598,8 +669,13 @@ where
                     seg.ensure_channel(spec)?;
                 }
             }
+            Ok(())
+        };
+
+        loop {
+            drain_specs(&mut topic_specs, &mut active)?;
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(record) => {
+                Ok(mut record) => {
                     if last_disk_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         last_disk_check = Some(Instant::now());
                         if check_free_bytes(&config.output_dir)? < config.min_free_bytes {
@@ -611,15 +687,7 @@ where
                     if record.topic == "/recorder/gaps" {
                         gap_count = gap_count.saturating_add(1);
                     }
-                    while let Ok(spec) = spec_rx.try_recv() {
-                        let topic = spec.topic.clone();
-                        topic_specs.entry(topic.clone()).or_insert(spec);
-                        if let Some(seg) = active.as_mut()
-                            && let Some(spec) = topic_specs.get(&topic)
-                        {
-                            seg.ensure_channel(spec)?;
-                        }
-                    }
+                    drain_specs(&mut topic_specs, &mut active)?;
                     if active.is_none() {
                         active = Some(ActiveSegment::open(
                             &config.output_dir,
@@ -631,6 +699,9 @@ where
                     let seg = active.as_mut().expect("active segment");
                     if let Some(spec) = topic_specs.get(&record.topic) {
                         let channel_id = seg.ensure_channel(spec)?;
+                        let seq = seq_by_topic.entry(record.topic.clone()).or_insert(0);
+                        *seq = seq.wrapping_add(1).max(1);
+                        record.sequence = *seq;
                         seg.write(channel_id, &record)?;
                         *topic_counts.entry(record.topic).or_insert(0) += 1;
                     }
@@ -661,11 +732,13 @@ where
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    drain_specs(&mut topic_specs, &mut active)?;
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drain_specs(&mut topic_specs, &mut active)?;
                     if !stop_flag.load(Ordering::Acquire) {
                         end_reason = "sources_closed".to_owned();
                     }
@@ -876,7 +949,7 @@ fn publish_staged_segment<F>(
 where
     F: FnOnce(&Path) -> Result<()>,
 {
-    write_atomic_json_replace(journal_path, &summary)?;
+    write_atomic_json(journal_path, &summary, true)?;
     let published_path = staged.persist_file()?;
     segments.push(summary);
     sync_dir(&published_path)
@@ -1016,88 +1089,83 @@ pub fn reconcile_session_dir(dir: &Path) -> Result<bool> {
             metadata.errors.push(recovery_note);
         }
     }
-    write_atomic_json_replace(&metadata_path, &metadata)?;
+    write_atomic_json(&metadata_path, &metadata, true)?;
     clear_pending_journal_if_committed(&journal_path, &metadata.segments)?;
     Ok(true)
 }
 
-fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn write_atomic_json<T: Serialize>(path: &Path, value: &T, replace: bool) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&mut temp, value)?;
     temp.write_all(b"\n")?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)
-        .with_context(|| format!("Persist metadata {} without overwriting", path.display()))?;
+    if replace {
+        temp.persist(path)
+            .with_context(|| format!("Replace metadata {}", path.display()))?;
+    } else {
+        temp.persist_noclobber(path)
+            .with_context(|| format!("Persist metadata {} without overwriting", path.display()))?;
+    }
     sync_directory(dir)
 }
 
-fn write_atomic_json_replace<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp = NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut temp, value)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)
-        .with_context(|| format!("Replace metadata {}", path.display()))?;
-    sync_directory(dir)
-}
-
-fn run_observations(
-    socket: &Path,
+struct ObservationRun<'a> {
+    source_name: &'a str,
+    socket: &'a Path,
     timeout: Duration,
     stop: Arc<AtomicBool>,
     schemas: Arc<Schemas>,
     spec_tx: mpsc::Sender<TopicSpec>,
     tx: mpsc::SyncSender<StampedRecord>,
     startup: Arc<SourceStartup>,
-) {
+}
+
+fn run_observations(run: ObservationRun<'_>) {
+    let ObservationRun {
+        source_name,
+        socket,
+        timeout,
+        stop,
+        schemas,
+        spec_tx,
+        tx,
+        startup,
+    } = run;
     let client = match ControlClient::new(timeout) {
         Ok(client) => client,
         Err(err) => {
-            startup.record_error("observations", err);
+            startup.record_error(source_name, err);
             return;
         }
     };
     let mut watch = match client.watch(socket) {
         Ok(watch) => watch,
         Err(err) => {
-            startup.record_error("observations", err);
+            startup.record_error(source_name, err);
             return;
         }
     };
-    startup.record_connected("observations");
+    startup.record_connected(source_name);
     let boot = watch.started().clock().boot.clone();
-    let meta = BTreeMap::from([("clock_boot_id".into(), boot)]);
-    let _ = spec_tx.send(TopicSpec {
-        topic: "/robot/joints".into(),
-        message_type: "onboard.recorder.v1.JointStateSample",
-        descriptor: schemas.joints_desc.clone(),
-        metadata: meta.clone(),
-    });
-    let _ = spec_tx.send(TopicSpec {
-        topic: "/robot/imu".into(),
-        message_type: "onboard.recorder.v1.ImuSample",
-        descriptor: schemas.imu_desc.clone(),
-        metadata: meta.clone(),
-    });
-    let _ = spec_tx.send(TopicSpec {
-        topic: "/robot/gimbal".into(),
-        message_type: "onboard.recorder.v1.GimbalSample",
-        descriptor: schemas.gimbal_desc.clone(),
-        metadata: meta.clone(),
-    });
+    let binding = watch.started().binding().to_owned();
+    let gap_meta = BTreeMap::from([("clock_boot_id".into(), boot.clone())]);
     let _ = spec_tx.send(TopicSpec {
         topic: "/recorder/gaps".into(),
         message_type: "onboard.recorder.v1.GapEvent",
         descriptor: schemas.gap_desc.clone(),
-        metadata: meta,
+        metadata: gap_meta,
     });
+    let topic_meta = BTreeMap::from([
+        ("clock_boot_id".into(), boot),
+        ("binding".into(), binding.clone()),
+        ("source".into(), source_name.to_owned()),
+    ]);
+    let gap_topic = format!("/robot-control/observations/{source_name}:{binding}");
+    let mut registered_joints = false;
+    let mut registered_imu = false;
+    let mut registered_gimbal = false;
 
-    let mut seq_joints = 0u32;
-    let mut seq_imu = 0u32;
-    let mut seq_gimbal = 0u32;
-    let mut seq_gap = 0u32;
     let mut recorded_samples = 0u64;
     let mut status = "complete";
     let mut stop_reason = "recorder_stopped".to_owned();
@@ -1123,15 +1191,14 @@ fn run_observations(
             .time_ns
             .unwrap_or_else(onboard_robot_control_sdk::monotonic_ns);
         if let Some([first, last]) = event.missing {
-            seq_gap = seq_gap.wrapping_add(1).max(1);
             let mut msg = DynamicMessage::new(schemas.gap.clone());
-            msg.set_field_by_name("topic", Value::String("/robot-control/observations".into()));
+            msg.set_field_by_name("topic", Value::String(gap_topic.clone()));
             msg.set_field_by_name("first_missing", Value::U64(first));
             msg.set_field_by_name("last_missing", Value::U64(last));
             if tx
                 .send(StampedRecord {
                     topic: "/recorder/gaps".into(),
-                    sequence: seq_gap,
+                    sequence: 0,
                     time_ns,
                     payload: msg.encode_to_vec(),
                 })
@@ -1140,6 +1207,37 @@ fn run_observations(
                 break;
             }
         }
+        let emit = |registered: &mut bool,
+                    topic: &'static str,
+                    message_type: &'static str,
+                    descriptor: &Vec<u8>,
+                    time_ns: u64,
+                    payload: Vec<u8>,
+                    recorded: &mut u64|
+         -> bool {
+            if !*registered {
+                *registered = true;
+                let _ = spec_tx.send(TopicSpec {
+                    topic: topic.into(),
+                    message_type,
+                    descriptor: descriptor.clone(),
+                    metadata: topic_meta.clone(),
+                });
+            }
+            if tx
+                .send(StampedRecord {
+                    topic: topic.into(),
+                    sequence: 0,
+                    time_ns,
+                    payload,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            *recorded = recorded.saturating_add(1);
+            true
+        };
         match event.observation {
             Observation::Feedback {
                 finished_at,
@@ -1153,51 +1251,46 @@ fn run_observations(
                 samples,
                 ..
             } => {
-                seq_joints = seq_joints.wrapping_add(1).max(1);
                 let payload =
                     encode_joints(&schemas.joints, finished_at.ns, synchronized, &samples);
-                if tx
-                    .send(StampedRecord {
-                        topic: "/robot/joints".into(),
-                        sequence: seq_joints,
-                        time_ns: finished_at.ns,
-                        payload,
-                    })
-                    .is_err()
-                {
+                if !emit(
+                    &mut registered_joints,
+                    "/robot/joints",
+                    "onboard.recorder.v1.JointStateSample",
+                    &schemas.joints_desc,
+                    finished_at.ns,
+                    payload,
+                    &mut recorded_samples,
+                ) {
                     break;
                 }
-                recorded_samples = recorded_samples.saturating_add(1);
             }
             Observation::StandbyFeedback {
                 sample: Some(sample),
                 ..
             } => {
-                seq_joints = seq_joints.wrapping_add(1).max(1);
                 let payload = encode_joints(
                     &schemas.joints,
                     sample.finished_at.ns,
                     sample.synchronized,
                     &sample.samples,
                 );
-                if tx
-                    .send(StampedRecord {
-                        topic: "/robot/joints".into(),
-                        sequence: seq_joints,
-                        time_ns: sample.finished_at.ns,
-                        payload,
-                    })
-                    .is_err()
-                {
+                if !emit(
+                    &mut registered_joints,
+                    "/robot/joints",
+                    "onboard.recorder.v1.JointStateSample",
+                    &schemas.joints_desc,
+                    sample.finished_at.ns,
+                    payload,
+                    &mut recorded_samples,
+                ) {
                     break;
                 }
-                recorded_samples = recorded_samples.saturating_add(1);
             }
             Observation::BodyFeedback {
                 sample: Some(sample),
                 ..
             } => {
-                seq_imu = seq_imu.wrapping_add(1).max(1);
                 let mut msg = DynamicMessage::new(schemas.imu.clone());
                 msg.set_field_by_name("observed_ns", Value::U64(sample.last_observed_at.ns));
                 msg.set_field_by_name(
@@ -1226,18 +1319,17 @@ fn run_observations(
                         Value::List(q.into_iter().map(Value::F64).collect()),
                     );
                 }
-                if tx
-                    .send(StampedRecord {
-                        topic: "/robot/imu".into(),
-                        sequence: seq_imu,
-                        time_ns: sample.last_observed_at.ns,
-                        payload: msg.encode_to_vec(),
-                    })
-                    .is_err()
-                {
+                if !emit(
+                    &mut registered_imu,
+                    "/robot/imu",
+                    "onboard.recorder.v1.ImuSample",
+                    &schemas.imu_desc,
+                    sample.last_observed_at.ns,
+                    msg.encode_to_vec(),
+                    &mut recorded_samples,
+                ) {
                     break;
                 }
-                recorded_samples = recorded_samples.saturating_add(1);
             }
             Observation::GimbalFeedback {
                 observed_at,
@@ -1249,7 +1341,6 @@ fn run_observations(
                 body_joints,
                 ..
             } => {
-                seq_gimbal = seq_gimbal.wrapping_add(1).max(1);
                 let mut msg = DynamicMessage::new(schemas.gimbal.clone());
                 msg.set_field_by_name("observed_ns", Value::U64(observed_at.ns));
                 msg.set_field_by_name("state", Value::U32(u32::from(state)));
@@ -1268,23 +1359,22 @@ fn run_observations(
                         Value::F32(bj.roll_rate_deg_per_s),
                     );
                 }
-                if tx
-                    .send(StampedRecord {
-                        topic: "/robot/gimbal".into(),
-                        sequence: seq_gimbal,
-                        time_ns: observed_at.ns,
-                        payload: msg.encode_to_vec(),
-                    })
-                    .is_err()
-                {
+                if !emit(
+                    &mut registered_gimbal,
+                    "/robot/gimbal",
+                    "onboard.recorder.v1.GimbalSample",
+                    &schemas.gimbal_desc,
+                    observed_at.ns,
+                    msg.encode_to_vec(),
+                    &mut recorded_samples,
+                ) {
                     break;
                 }
-                recorded_samples = recorded_samples.saturating_add(1);
             }
             _ => {}
         }
     }
-    startup.record_finished("observations", recorded_samples, status, stop_reason);
+    startup.record_finished(source_name, recorded_samples, status, stop_reason);
 }
 
 fn encode_joints(
@@ -1377,23 +1467,8 @@ fn run_camera(
     };
     let label = format!("camera:{stream}");
     startup.record_connected(&label);
-    let b = &sub.binding;
     let topic = format!("/camera/{stream}");
-    let metadata = BTreeMap::from([
-        ("fourcc".into(), b.format.name().into()),
-        ("width".into(), b.width.to_string()),
-        ("height".into(), b.height.to_string()),
-        ("stride".into(), b.stride.to_string()),
-        ("clock_boot_id".into(), b.boot.clone()),
-        ("clock_namespace_inode".into(), b.namespace.to_string()),
-        ("clock_mapping_error_ns".into(), b.mapping_error.to_string()),
-        ("clock_epoch".into(), "linux-time-namespace".into()),
-        ("log_time".into(), "source_receive_monotonic_ns".into()),
-        ("publish_time".into(), "source_receive_monotonic_ns".into()),
-        ("stream".into(), b.stream.clone()),
-        ("sensor_entity".into(), b.sensor.clone()),
-        ("binding_id".into(), b.binding_id.clone()),
-    ]);
+    let metadata = crate::camera::channel_metadata(&sub.binding, false);
     let _ = spec_tx.send(TopicSpec {
         topic: topic.clone(),
         message_type: crate::camera::MESSAGE,
@@ -1401,27 +1476,22 @@ fn run_camera(
         metadata,
     });
     let mut samples = 0u64;
+    let mut seq = 0u32;
     let mut status = "complete";
     let mut stop_reason = "recorder_stopped".to_owned();
     while !stop.load(Ordering::Acquire) {
         let deadline = Instant::now() + timeout;
         match sub.read(Some(deadline)) {
             Ok(ReadFrame::Frame(frame)) => {
-                let mut rec = DynamicMessage::new(schemas.camera.clone());
-                rec.set_field_by_name("pixels", Value::Bytes(frame.pixels.into()));
-                rec.set_field_by_name("driver_sequence", Value::U32(frame.sequence));
-                if let Some(skipped) = frame.skipped {
-                    rec.set_field_by_name("driver_skipped", Value::U32(skipped));
-                }
-                rec.set_field_by_name("driver_timestamp_ns", Value::U64(frame.timestamp));
-                rec.set_field_by_name("driver_timestamp_flags", Value::U32(frame.flags));
-                rec.set_field_by_name("received_ns", Value::U64(frame.received));
+                seq = seq.wrapping_add(1).max(1);
+                let time_ns = frame.received;
+                let payload = crate::camera::encode_frame(&schemas.camera, frame);
                 if tx
                     .send(StampedRecord {
                         topic: topic.clone(),
-                        sequence: 0,
-                        time_ns: frame.received,
-                        payload: rec.encode_to_vec(),
+                        sequence: seq,
+                        time_ns,
+                        payload,
                     })
                     .is_err()
                 {
@@ -1783,7 +1853,7 @@ mod tests {
         });
 
         let mut cfg = SessionConfig::with_defaults(out_dir.clone());
-        cfg.observations = Some(obs_sock);
+        cfg.observations.push(obs_sock);
         cfg.audio_socket = Some(audio_sock);
         cfg.chunk_bytes = 4096;
         cfg.min_free_bytes = 1;
@@ -1917,7 +1987,7 @@ mod tests {
         let audio_sock = dir.path().join("audio.sock");
 
         let mut cfg = SessionConfig::with_defaults(out_dir);
-        cfg.observations = Some(obs_sock);
+        cfg.observations.push(obs_sock);
         cfg.audio_socket = Some(audio_sock);
         cfg.io_timeout = Duration::from_millis(100);
         cfg.min_free_bytes = 1;
@@ -2010,7 +2080,7 @@ mod tests {
         });
 
         let mut cfg = SessionConfig::with_defaults(out_dir);
-        cfg.observations = Some(dir.path().join("obs.sock"));
+        cfg.observations.push(dir.path().join("obs.sock"));
         cfg.audio_socket = Some(audio_sock);
         cfg.io_timeout = Duration::from_millis(200);
         cfg.min_free_bytes = 1024;
@@ -2287,7 +2357,7 @@ mod tests {
         )?;
         let (staged1, summary1) = seg1.stage()?;
         let journal1 = dir1.path().join(PENDING_SEGMENT_JOURNAL);
-        write_atomic_json_replace(&journal1, &summary1)?;
+        write_atomic_json(&journal1, &summary1, true)?;
         drop(staged1); // Simulate crash before publish()
         assert!(!dir1.path().join("segment-0000.mcap").exists());
         assert!(!reconcile_session_dir(dir1.path())?);
@@ -2310,7 +2380,7 @@ mod tests {
         )?;
         let (staged2, summary2) = seg2.stage()?;
         let journal2 = dir2.path().join(PENDING_SEGMENT_JOURNAL);
-        write_atomic_json_replace(&journal2, &summary2)?;
+        write_atomic_json(&journal2, &summary2, true)?;
         staged2.publish()?;
         assert!(reconcile_session_dir(dir2.path())?);
         assert!(!journal2.exists());
@@ -2332,7 +2402,7 @@ mod tests {
             },
         )?;
         let (staged3, summary3) = seg3.stage()?;
-        write_atomic_json_replace(&journal2, &summary3)?;
+        write_atomic_json(&journal2, &summary3, true)?;
         staged3.publish()?;
         assert!(reconcile_session_dir(dir2.path())?);
         assert!(!journal2.exists());
@@ -2396,14 +2466,278 @@ mod tests {
         let mut corrupted_meta: SessionMetadata =
             serde_json::from_slice(&fs::read(dir4.path().join("session_metadata.json"))?)?;
         corrupted_meta.segments[0].sha256 = "0".repeat(64);
-        write_atomic_json_replace(&dir4.path().join("session_metadata.json"), &corrupted_meta)?;
-        write_atomic_json_replace(&journal4, &summary4)?;
+        write_atomic_json(
+            &dir4.path().join("session_metadata.json"),
+            &corrupted_meta,
+            true,
+        )?;
+        write_atomic_json(&journal4, &summary4, true)?;
         let mismatch = reconcile_session_dir(dir4.path());
         assert!(
             mismatch.is_err(),
             "existing manifest digest mismatch must fail closed instead of trusting filename"
         );
         assert!(journal4.exists());
+        Ok(())
+    }
+
+    fn boot_stamp(boot: &str, ns: u64) -> BootTime {
+        BootTime {
+            boot: boot.into(),
+            ns,
+        }
+    }
+
+    fn spawn_obs_server(
+        sock: &Path,
+        events: Vec<Observation>,
+    ) -> Result<thread::JoinHandle<Result<()>>> {
+        let listener = UnixListener::bind(sock)?;
+        Ok(thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            for obs in events {
+                send_observation(&mut stream, &obs)?;
+            }
+            Ok(())
+        }))
+    }
+
+    fn sample_gimbal_obs(sequence: u64, boot: &str, with_estimate: bool) -> Observation {
+        Observation::GimbalFeedback {
+            sequence,
+            grant: 0,
+            device_generation: 1,
+            device_frame_sequence: 7,
+            observed_at: boot_stamp(boot, 120),
+            state: 3,
+            active_axis: 0,
+            calibrated_mask: 0x7,
+            fault: 0,
+            uptime_ms: 500,
+            last_request_sequence: 0,
+            estimate: with_estimate.then_some(onboard_robot_control_sdk::GimbalEstimate {
+                yaw_deg: 5.0,
+                pitch_deg: -2.0,
+                yaw_rate_deg_per_s: 0.0,
+                pitch_reference: None,
+            }),
+            body_joints_supported: with_estimate.then_some(true),
+            body_joints: None,
+        }
+    }
+
+    #[test]
+    fn records_dual_observation_sockets_body_and_gimbal_simultaneously() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out_dir = dir.path().join("dual-obs");
+        let body_sock = dir.path().join("body.sock");
+        let gimbal_sock = dir.path().join("gimbal.sock");
+
+        let body_server = spawn_obs_server(
+            &body_sock,
+            vec![
+                Observation::Started {
+                    binding: "robot-body".into(),
+                    started_at: boot_stamp("boot-dual", 100),
+                    next_sequence: 1,
+                },
+                Observation::Feedback {
+                    sequence: 1,
+                    transaction: DeviceTransaction {
+                        generation: 1,
+                        request: 1,
+                    },
+                    started_at: boot_stamp("boot-dual", 101),
+                    finished_at: boot_stamp("boot-dual", 105),
+                    synchronized: true,
+                    samples: vec![(
+                        1,
+                        Some("left_hip_pitch_joint".into()),
+                        JointObservation::Measured {
+                            first_observed_at: boot_stamp("boot-dual", 102),
+                            last_observed_at: boot_stamp("boot-dual", 104),
+                            position_rad: Some(0.1),
+                            velocity_rad_per_s: Some(0.0),
+                            torque_enabled: false,
+                            torque_verified_at: Some(boot_stamp("boot-dual", 104)),
+                            alarm: false,
+                            voltage_v: Some(12.0),
+                            current_a: Some(0.1),
+                            temperature_c: Some(30.0),
+                            status_flags: Some(0),
+                        },
+                    )],
+                },
+            ],
+        )?;
+        let gimbal_server = spawn_obs_server(
+            &gimbal_sock,
+            vec![
+                Observation::Started {
+                    binding: "robot-gimbal".into(),
+                    started_at: boot_stamp("boot-dual", 100),
+                    next_sequence: 1,
+                },
+                sample_gimbal_obs(1, "boot-dual", true),
+            ],
+        )?;
+
+        let mut cfg = SessionConfig::with_defaults(out_dir.clone());
+        cfg.observations.extend([body_sock, gimbal_sock]);
+        cfg.chunk_bytes = 4096;
+        cfg.min_free_bytes = 1;
+        record_session_with_stop(cfg, Arc::new(AtomicBool::new(false)))?;
+        body_server.join().unwrap()?;
+        gimbal_server.join().unwrap()?;
+
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(out_dir.join("session_metadata.json"))?)?;
+        assert_eq!(meta["topics"]["/robot/joints"], 1);
+        assert_eq!(meta["topics"]["/robot/gimbal"], 1);
+        assert_eq!(meta["gaps"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_observation_socket_is_rejected_before_recording() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = SessionConfig::with_defaults(dir.path().join("dup-obs"));
+        cfg.observations.extend([
+            dir.path().join("body.sock"),
+            dir.path().join(".").join("body.sock"),
+        ]);
+        cfg.min_free_bytes = 1;
+        let err = record_session_with_stop(cfg, Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(err.to_string().contains("Duplicate observation socket"));
+        Ok(())
+    }
+
+    #[test]
+    fn dual_observation_gaps_are_attributed_with_monotonic_sequences_and_clock_mismatch_fails()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out_dir = dir.path().join("dual-gaps");
+        let body_sock = dir.path().join("body.sock");
+        let gimbal_sock = dir.path().join("gimbal.sock");
+
+        let body_server = spawn_obs_server(
+            &body_sock,
+            vec![
+                Observation::Started {
+                    binding: "robot-body".into(),
+                    started_at: boot_stamp("boot-same", 100),
+                    next_sequence: 1,
+                },
+                Observation::Feedback {
+                    sequence: 3,
+                    transaction: DeviceTransaction {
+                        generation: 1,
+                        request: 1,
+                    },
+                    started_at: boot_stamp("boot-same", 101),
+                    finished_at: boot_stamp("boot-same", 105),
+                    synchronized: true,
+                    samples: vec![],
+                },
+            ],
+        )?;
+        let gimbal_server = spawn_obs_server(
+            &gimbal_sock,
+            vec![
+                Observation::Started {
+                    binding: "robot-gimbal".into(),
+                    started_at: boot_stamp("boot-same", 100),
+                    next_sequence: 1,
+                },
+                sample_gimbal_obs(4, "boot-same", false),
+            ],
+        )?;
+
+        let mut cfg = SessionConfig::with_defaults(out_dir.clone());
+        cfg.observations.extend([body_sock, gimbal_sock]);
+        cfg.chunk_bytes = 4096;
+        cfg.min_free_bytes = 1;
+        record_session_with_stop(cfg, Arc::new(AtomicBool::new(false)))?;
+        body_server.join().unwrap()?;
+        gimbal_server.join().unwrap()?;
+
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(out_dir.join("session_metadata.json"))?)?;
+        assert_eq!(meta["gaps"], 2);
+        let raw = fs::read(out_dir.join(meta["segments"][0]["file"].as_str().unwrap()))?;
+        let schemas = Schemas::build()?;
+        let mut gap_seqs = Vec::new();
+        let mut gap_topics = BTreeSet::new();
+        for msg in mcap::MessageStream::new(&raw)? {
+            let msg = msg?;
+            match msg.channel.topic.as_str() {
+                "/recorder/gaps" => {
+                    gap_seqs.push(msg.sequence);
+                    let decoded = DynamicMessage::decode(schemas.gap.clone(), msg.data.as_ref())?;
+                    gap_topics.insert(
+                        decoded
+                            .get_field_by_name("topic")
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+                "/robot/joints" => {
+                    assert_eq!(
+                        msg.channel.metadata.get("binding").map(String::as_str),
+                        Some("robot-body")
+                    );
+                    assert_eq!(
+                        msg.channel.metadata.get("source").map(String::as_str),
+                        Some("observations")
+                    );
+                }
+                "/robot/gimbal" => {
+                    assert_eq!(
+                        msg.channel.metadata.get("binding").map(String::as_str),
+                        Some("robot-gimbal")
+                    );
+                    assert_eq!(
+                        msg.channel.metadata.get("source").map(String::as_str),
+                        Some("observations-2")
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(gap_seqs, vec![1, 2]);
+        assert!(gap_topics.contains("/robot-control/observations/observations:robot-body"));
+        assert!(gap_topics.contains("/robot-control/observations/observations-2:robot-gimbal"));
+
+        // Mismatched clock_boot_id across two observation sockets MUST fail the session.
+        let sock_a = dir.path().join("a.sock");
+        let sock_b = dir.path().join("b.sock");
+        let sa = spawn_obs_server(
+            &sock_a,
+            vec![Observation::Started {
+                binding: "robot-body".into(),
+                started_at: boot_stamp("boot-A", 100),
+                next_sequence: 1,
+            }],
+        )?;
+        let sb = spawn_obs_server(
+            &sock_b,
+            vec![Observation::Started {
+                binding: "robot-gimbal".into(),
+                started_at: boot_stamp("boot-B", 100),
+                next_sequence: 1,
+            }],
+        )?;
+        let mut cfg_bad = SessionConfig::with_defaults(dir.path().join("clock-mismatch"));
+        cfg_bad.observations.extend([sock_a, sock_b]);
+        cfg_bad.min_free_bytes = 1;
+        let err = record_session_with_stop(cfg_bad, Arc::new(AtomicBool::new(false))).unwrap_err();
+        let _ = (sa.join(), sb.join());
+        assert!(
+            err.to_string()
+                .contains("Conflicting observation clock_boot_id")
+        );
         Ok(())
     }
 }

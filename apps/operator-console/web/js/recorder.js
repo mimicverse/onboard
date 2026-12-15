@@ -3,7 +3,13 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 */
 
-import { BROWSER_READ_TIMEOUT_MS, call, canControl, element, nextOperation } from "./api.js";
+import {
+  BROWSER_READ_TIMEOUT_MS,
+  call,
+  canControl,
+  element,
+  nextOperation,
+} from "./api.js";
 import { services } from "./bus.js";
 
 const RECORDING_LABELS = {
@@ -28,7 +34,6 @@ export function initRecorder() {
   const recorderForm = element("recorder-form");
   if (!recorderForm) return;
 
-  const recorderOrigin = document.querySelector('meta[name="recorder-origin"]').content;
   const id = element("recording-id");
   const state = element("recording-state");
   const summary = element("recording-summary");
@@ -68,7 +73,14 @@ export function initRecorder() {
       return;
     }
     const control = services.getControlSession();
-    if (playback && (!canControl() || control?.scope !== "playback" || !control.playbackEnabled)) {
+    if (
+      playback &&
+      (!canControl() ||
+        control?.scope !== "playback" ||
+        !control.playbackEnabled ||
+        control.closing ||
+        control.settlementPending)
+    ) {
       return;
     }
     const buttons = [...recorderForm.querySelectorAll("button")];
@@ -92,7 +104,7 @@ export function initRecorder() {
     }
     try {
       const path =
-        `${recorderOrigin}/api/recorder/${requestedID}` +
+        `/api/recorder/${requestedID}` +
         (teaching ? `/teaching/${requestedRelease}` : "") +
         (playback ? `/playback/${operation}` : "");
       const headers = playback ? { "X-Control-Session": control.session } : undefined;

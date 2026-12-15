@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Vendor-neutral WebSocket Realtime voice and multimodal upstream bridge.
-//! Implements the single persistent full-duplex `ONBRTS01` stream protocol with
+//! Implements the single persistent full-duplex `ONBRTS02` stream protocol with
 //! instant `speech_started` barge-in, PCM16 audio streaming, optional text turns,
 //! 1 Hz camera frame sharing, and verified typed robot tool calls.
 
@@ -342,11 +342,22 @@ fn decode_tool_motion(name: &str, arguments: &str, context: &CapabilityContext) 
             no_arguments(arguments)?;
             Ok(Motion::EmergencyStop)
         }
-        MOTOR_JOG if hw.is_some_and(|h| h.motor_jog) => {
+        MOTOR_JOG if hw.is_some_and(|h| h.motor_jog && !h.motor_joints.is_empty()) => {
             let args: MotorJogArgs = serde_json::from_str(arguments)?;
             ensure!(
                 !args.joint.is_empty() && args.joint.len() <= 128 && args.position_rad.is_finite(),
                 "Invalid motor jog arguments"
+            );
+            let spec = hw
+                .expect("checked hardware")
+                .motor_joints
+                .iter()
+                .find(|item| item.joint == args.joint)
+                .context("Motor joint is not in the live control catalog")?;
+            ensure!(
+                valid_motor_joint(spec)
+                    && (spec.min_rad..=spec.max_rad).contains(&args.position_rad),
+                "Motor jog position is outside the live joint limits"
             );
             Ok(Motion::MotorJog {
                 joint: args.joint,
@@ -357,13 +368,17 @@ fn decode_tool_motion(name: &str, arguments: &str, context: &CapabilityContext) 
             no_arguments(arguments)?;
             Ok(Motion::MotorRelease)
         }
-        GIMBAL_POINT if hw.is_some_and(|h| h.gimbal) => {
+        GIMBAL_POINT if hw.is_some_and(|h| h.gimbal && h.gimbal_limits.is_some()) => {
             let args: GimbalPointArgs = serde_json::from_str(arguments)?;
+            let limits = hw
+                .and_then(|h| h.gimbal_limits.as_ref())
+                .expect("checked gimbal limits");
             ensure!(
-                args.yaw_deg.is_finite()
+                valid_gimbal_limits(limits)
+                    && args.yaw_deg.is_finite()
                     && args.pitch_deg.is_finite()
-                    && (-90.0..=90.0).contains(&args.yaw_deg)
-                    && (-60.0..=60.0).contains(&args.pitch_deg),
+                    && (limits.yaw_deg[0]..=limits.yaw_deg[1]).contains(&args.yaw_deg)
+                    && (limits.pitch_deg[0]..=limits.pitch_deg[1]).contains(&args.pitch_deg),
                 "Gimbal pointing angles out of range"
             );
             Ok(Motion::GimbalPoint {
@@ -393,6 +408,20 @@ fn decode_tool_motion(name: &str, arguments: &str, context: &CapabilityContext) 
         }
         _ => anyhow::bail!("Realtime tool selected an unavailable operation"),
     }
+}
+
+fn valid_motor_joint(j: &onboard_realtime_wire::MotorJointCapability) -> bool {
+    !j.joint.is_empty()
+        && j.joint.len() <= 128
+        && j.min_rad.is_finite()
+        && j.max_rad.is_finite()
+        && j.min_rad <= j.max_rad
+}
+
+fn valid_gimbal_limits(limits: &onboard_realtime_wire::GimbalLimits) -> bool {
+    let [y0, y1] = limits.yaw_deg;
+    let [p0, p1] = limits.pitch_deg;
+    y0.is_finite() && y1.is_finite() && y0 <= y1 && p0.is_finite() && p1.is_finite() && p0 <= p1
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -468,15 +497,32 @@ fn motion_tools(context: &CapabilityContext) -> Vec<Value> {
             ));
         }
         if hw.motor_jog {
-            tools.push(tool(
-                MOTOR_JOG,
-                "Move one joint to a target angle in radians.",
-                json!({
-                    "joint": {"type": "string"},
-                    "position_rad": {"type": "number"},
-                }),
-                &["joint", "position_rad"],
-            ));
+            let valid_joints: Vec<_> = hw
+                .motor_joints
+                .iter()
+                .filter(|j| valid_motor_joint(j))
+                .collect();
+            // Fail closed: expose MOTOR_JOG only when the live joint catalog was queried.
+            if !valid_joints.is_empty() {
+                let names: Vec<&str> = valid_joints.iter().map(|j| j.joint.as_str()).collect();
+                let summary: Vec<String> = valid_joints
+                    .iter()
+                    .map(|j| format!("{} [{:.2}, {:.2}]", j.joint, j.min_rad, j.max_rad))
+                    .collect();
+                let description = format!(
+                    "Move one joint to a target angle in radians. Limits: {}",
+                    summary.join(", ")
+                );
+                tools.push(tool(
+                    MOTOR_JOG,
+                    &description,
+                    json!({
+                        "joint": {"type": "string", "enum": names},
+                        "position_rad": {"type": "number"},
+                    }),
+                    &["joint", "position_rad"],
+                ));
+            }
             tools.push(tool(
                 MOTOR_RELEASE,
                 "Release active direct motor control torque.",
@@ -485,15 +531,17 @@ fn motion_tools(context: &CapabilityContext) -> Vec<Value> {
             ));
         }
         if hw.gimbal {
-            tools.push(tool(
-                GIMBAL_POINT,
-                "Adjust the head gimbal by relative yaw and pitch degrees.",
-                json!({
-                    "yaw_deg": {"type": "number", "minimum": -90, "maximum": 90},
-                    "pitch_deg": {"type": "number", "minimum": -60, "maximum": 60},
-                }),
-                &["yaw_deg", "pitch_deg"],
-            ));
+            if let Some(limits) = hw.gimbal_limits.as_ref().filter(|l| valid_gimbal_limits(l)) {
+                tools.push(tool(
+                    GIMBAL_POINT,
+                    "Adjust the head gimbal by relative yaw and pitch degrees.",
+                    json!({
+                        "yaw_deg": {"type": "number", "minimum": limits.yaw_deg[0], "maximum": limits.yaw_deg[1]},
+                        "pitch_deg": {"type": "number", "minimum": limits.pitch_deg[0], "maximum": limits.pitch_deg[1]},
+                    }),
+                    &["yaw_deg", "pitch_deg"],
+                ));
+            }
             tools.push(tool(
                 GIMBAL_HOME,
                 "Return the head gimbal to its home pose.",
@@ -716,7 +764,7 @@ async fn establish_session(
     Ok(session)
 }
 
-/// Persistent full-duplex stream session over `ONBRTS01` Unix socket backed by a single
+/// Persistent full-duplex stream session over `ONBRTS02` Unix socket backed by a single
 /// upstream WebSocket connection across unlimited voice/text turns with instant barge-in.
 pub async fn run_stream(mut client: UnixStream, supplier: Arc<Supplier>) -> Result<()> {
     let Some((FRAME_CLIENT_JSON, payload)) = read_stream_frame(&mut client, supplier.io).await?
@@ -1781,6 +1829,11 @@ mod tests {
             hardware: Some(HardwareCapabilities {
                 emergency_stop: true,
                 gimbal: true,
+                gimbal_limits: Some(onboard_realtime_wire::GimbalLimits {
+                    yaw_deg: [-90.0, 90.0],
+                    pitch_deg: [-60.0, 60.0],
+                    roll_deg: None,
+                }),
                 ..Default::default()
             }),
         };
@@ -2403,18 +2456,28 @@ mod tests {
         let console_port = probe.local_addr().unwrap().port();
         drop(probe);
 
+        let console_config = dir.join("console.json");
+        std::fs::write(
+            &console_config,
+            serde_json::json!({
+                "version": 1,
+                "listen": format!("127.0.0.1:{console_port}"),
+                "io_timeout_ms": 2000,
+                "http_workers": 4,
+                "target_kind": "simulation",
+                "realtime": {
+                    "relay_socket": relay_sock,
+                    "relay_uid": uid
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
         let mut console_child = ChildGuard(
             Command::new(&console_bin)
-                .args([
-                    &format!("127.0.0.1:{console_port}"),
-                    "2000",
-                    "--http-workers",
-                    "4",
-                    "--local-camera-preview",
-                    "--realtime-turns",
-                    relay_sock.to_str().unwrap(),
-                    &uid.to_string(),
-                ])
+                .args(["serve", "--config"])
+                .arg(&console_config)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -3456,5 +3519,156 @@ mod tests {
             assert!(!auth.is_valid(3));
             reader_handle.abort();
         }
+    }
+
+    #[test]
+    fn hardware_tool_schemas_and_validation_use_live_catalog_limits() {
+        use onboard_realtime_wire::{GimbalLimits, HardwareCapabilities, MotorJointCapability};
+
+        let ctx = CapabilityContext {
+            catalog_sha256: None,
+            run_request_sha256: None,
+            start_available: false,
+            skills: std::collections::BTreeMap::new(),
+            run: None,
+            body: None,
+            previous: None,
+            hardware: Some(HardwareCapabilities {
+                motor_jog: true,
+                gimbal: true,
+                gimbal_limits: Some(GimbalLimits {
+                    yaw_deg: [-30.0, 30.0],
+                    pitch_deg: [-20.0, 20.0],
+                    roll_deg: Some([-15.0, 15.0]),
+                }),
+                motor_joints: vec![MotorJointCapability {
+                    joint: "left_elbow_pitch_joint".into(),
+                    min_rad: -1.2,
+                    max_rad: 0.8,
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let tools = motion_tools(&ctx);
+        let jog = tools
+            .iter()
+            .find(|t| t["function"]["name"] == MOTOR_JOG)
+            .unwrap();
+        assert_eq!(
+            jog["function"]["parameters"]["properties"]["joint"]["enum"],
+            json!(["left_elbow_pitch_joint"])
+        );
+        let gimbal = tools
+            .iter()
+            .find(|t| t["function"]["name"] == GIMBAL_POINT)
+            .unwrap();
+        assert_eq!(
+            gimbal["function"]["parameters"]["properties"]["yaw_deg"]["minimum"],
+            -30.0
+        );
+        assert_eq!(
+            gimbal["function"]["parameters"]["properties"]["yaw_deg"]["maximum"],
+            30.0
+        );
+        assert_eq!(
+            gimbal["function"]["parameters"]["properties"]["pitch_deg"]["minimum"],
+            -20.0
+        );
+        assert_eq!(
+            gimbal["function"]["parameters"]["properties"]["pitch_deg"]["maximum"],
+            20.0
+        );
+
+        // Live limits reject out-of-range gimbal angles and unknown/out-of-range joints.
+        assert!(
+            decode_tool_motion(GIMBAL_POINT, r#"{"yaw_deg":25.0,"pitch_deg":-10.0}"#, &ctx).is_ok()
+        );
+        assert!(
+            decode_tool_motion(GIMBAL_POINT, r#"{"yaw_deg":45.0,"pitch_deg":0.0}"#, &ctx).is_err()
+        );
+        assert!(
+            decode_tool_motion(
+                MOTOR_JOG,
+                r#"{"joint":"left_elbow_pitch_joint","position_rad":0.5}"#,
+                &ctx
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_tool_motion(
+                MOTOR_JOG,
+                r#"{"joint":"left_elbow_pitch_joint","position_rad":1.5}"#,
+                &ctx
+            )
+            .is_err()
+        );
+        assert!(
+            decode_tool_motion(
+                MOTOR_JOG,
+                r#"{"joint":"unknown_joint","position_rad":0.0}"#,
+                &ctx
+            )
+            .is_err()
+        );
+
+        // Inertial-only BodyObservation without world position_m serializes & deserializes cleanly.
+        let inertial = onboard_realtime_wire::BodyObservation {
+            position_m: None,
+            orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
+            projected_gravity: Some([0.0, 0.0, -1.0]),
+        };
+        let encoded = serde_json::to_string(&inertial).unwrap();
+        assert!(!encoded.contains("position_m"));
+        let decoded: onboard_realtime_wire::BodyObservation =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, inertial);
+
+        // Missing live limits/catalog MUST pause GIMBAL_POINT and MOTOR_JOG fail-closed
+        // while retaining protective/safe tools (MOTOR_RELEASE, GIMBAL_HOME, GIMBAL_CALIBRATE).
+        let degraded = CapabilityContext {
+            catalog_sha256: None,
+            run_request_sha256: None,
+            start_available: false,
+            skills: std::collections::BTreeMap::new(),
+            run: None,
+            body: None,
+            previous: None,
+            hardware: Some(HardwareCapabilities {
+                motor_jog: true,
+                gimbal: true,
+                gimbal_limits: None,
+                motor_joints: Vec::new(),
+                ..Default::default()
+            }),
+        };
+        let degraded_tools = motion_tools(&degraded);
+        let degraded_names: Vec<&str> = degraded_tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(!degraded_names.contains(&MOTOR_JOG));
+        assert!(!degraded_names.contains(&GIMBAL_POINT));
+        assert!(degraded_names.contains(&MOTOR_RELEASE));
+        assert!(degraded_names.contains(&GIMBAL_HOME));
+        assert!(degraded_names.contains(&GIMBAL_CALIBRATE));
+        assert!(
+            decode_tool_motion(
+                GIMBAL_POINT,
+                r#"{"yaw_deg":5.0,"pitch_deg":0.0}"#,
+                &degraded
+            )
+            .is_err()
+        );
+        assert!(
+            decode_tool_motion(
+                MOTOR_JOG,
+                r#"{"joint":"left_elbow_pitch_joint","position_rad":0.0}"#,
+                &degraded
+            )
+            .is_err()
+        );
+        assert!(decode_tool_motion(MOTOR_RELEASE, "{}", &degraded).is_ok());
+        assert!(decode_tool_motion(GIMBAL_HOME, "{}", &degraded).is_ok());
     }
 }

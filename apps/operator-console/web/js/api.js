@@ -36,19 +36,20 @@ export const consoleInstance =
     ? (document.querySelector('meta[name="console-instance"]')?.content ?? "")
     : "";
 
-export const mediaOrigin =
-  typeof document !== "undefined"
-    ? (document.querySelector('meta[name="media-origin"]')?.content ?? "")
-    : "";
-
 export const taskConfigured =
   typeof document !== "undefined" && document.body?.dataset?.taskConfigured === "true";
 
 let consoleChangedFlag = false;
+const consoleRestartListeners = new Set();
 let motionCatalogRevision;
 let operationNumber = crypto.getRandomValues(new BigUint64Array(1))[0] >> 1n;
 
 export const isConsoleChanged = () => consoleChangedFlag;
+
+export function onConsoleRestart(listener) {
+  consoleRestartListeners.add(listener);
+  return () => consoleRestartListeners.delete(listener);
+}
 
 export function setMotionCatalogRevision(revision) {
   motionCatalogRevision = revision;
@@ -71,28 +72,75 @@ export function readOriginalRecord(key, valid) {
   return saved;
 }
 
+function bindRequestTimeout(callerSignal, timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return { signal: callerSignal, clear: () => {} };
+  }
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Request timed out.", "TimeoutError"));
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    clear: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
 export function showConsoleRestart() {
   consoleChangedFlag = true;
-  services.stopMainCamera("Reload this tab to view the camera.", "unavailable");
+  for (const listener of [...consoleRestartListeners]) {
+    try {
+      listener();
+    } catch {
+      // Keep notifying all listeners even if one fails.
+    }
+  }
+  try {
+    services.stopMainCamera("Reload this tab to view the camera.", "unavailable");
+  } catch {
+    // Camera teardown must never prevent reload notice or safety revocation.
+  }
   const reload = element("console-reload");
   if (reload) reload.hidden = false;
-  services.setConnection("unavailable", "Reload required");
+  try {
+    services.setConnection("unavailable", "Reload required");
+  } catch {
+    // Connection badge update must never block restart handling.
+  }
 }
 
 export async function consoleFetch(path, options = {}) {
   if (consoleChangedFlag) {
     throw Error("The Console restarted. Reload this tab to continue.");
   }
-  const headers = new Headers(options.headers);
+  const { timeoutMs, signal: callerSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers);
   headers.set("X-Console-Instance", consoleInstance);
   if (
     motionCatalogRevision &&
-    options.method === "POST" &&
+    fetchOptions.method === "POST" &&
     (path.startsWith("/api/motion/") || path.startsWith("/api/control/simulation-reset/"))
   ) {
     headers.set("X-Motion-Catalog", motionCatalogRevision);
   }
-  const response = await fetch(path, { ...options, headers });
+  const { signal, clear } = bindRequestTimeout(callerSignal, timeoutMs);
+  let response;
+  try {
+    response = await fetch(path, { ...fetchOptions, headers, signal });
+  } finally {
+    clear();
+  }
   if (response.headers.get("X-Console-Changed") === "true") {
     showConsoleRestart();
   }
@@ -112,12 +160,18 @@ export function parseJson(text) {
 }
 
 export async function call(path, options = {}) {
-  const response = await consoleFetch(path, options);
-  const value = parseJson(await response.text());
-  if (consoleChangedFlag) {
-    throw Error("The Console restarted. Reload this tab to continue.");
+  const { timeoutMs, signal: callerSignal, ...rest } = options;
+  const { signal, clear } = bindRequestTimeout(callerSignal, timeoutMs);
+  try {
+    const response = await consoleFetch(path, { ...rest, signal });
+    const value = parseJson(await response.text());
+    if (consoleChangedFlag) {
+      throw Error("The Console restarted. Reload this tab to continue.");
+    }
+    return { status: response.status, headers: response.headers, value };
+  } finally {
+    clear();
   }
-  return { status: response.status, headers: response.headers, value };
 }
 
 export function splitNdjsonLines(buffer, chunk) {
@@ -143,6 +197,7 @@ export async function consumeNdjsonStream(path, { controller, timeoutMs, onFrame
     watchdog = setTimeout(() => controller.abort(), timeoutMs);
   };
   let reader;
+  let onAbort;
   try {
     armWatchdog();
     const requestedAt = performance.now();
@@ -159,6 +214,18 @@ export async function consumeNdjsonStream(path, { controller, timeoutMs, onFrame
     const headerMs = parseServerMonotonicHeader(response.headers);
     let clockOffset = headerMs !== null ? requestedAt - headerMs : null;
     reader = response.body.getReader();
+    onAbort = () => {
+      try {
+        void reader.cancel();
+      } catch {
+        // Ignore cancel errors on already-closed stream.
+      }
+    };
+    if (controller.signal.aborted) {
+      onAbort();
+      return "eof";
+    }
+    controller.signal.addEventListener("abort", onAbort, { once: true });
     const decoder = new TextDecoder();
     let buffer = "";
     for (;;) {
@@ -182,6 +249,7 @@ export async function consumeNdjsonStream(path, { controller, timeoutMs, onFrame
     }
   } finally {
     clearTimeout(watchdog);
+    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
     if (reader) {
       try {
         reader.releaseLock();

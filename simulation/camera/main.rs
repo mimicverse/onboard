@@ -19,12 +19,15 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+const MAX_SUBSCRIBERS: usize = 8;
+const MAX_ACCEPTS_PER_TICK: usize = 16;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +46,7 @@ struct Runtime {
     #[serde(rename = "head_axes_enabled")]
     _head_axes_enabled: bool,
     world_binding: String,
-    console_origin: String,
+    pose_socket: PathBuf,
     console_uid: u32,
     io_timeout_ms: u64,
     socket_path: PathBuf,
@@ -109,7 +112,7 @@ impl Runtime {
                 && self.scene.path.is_absolute()
                 && self.scene.sha256.len() == 64
                 && !self.world_binding.is_empty()
-                && !self.console_origin.is_empty()
+                && self.pose_socket.is_absolute()
                 && self.console_uid > 0
                 && self.console_uid < u32::MAX
                 && self.io_timeout_ms > 0
@@ -117,6 +120,10 @@ impl Runtime {
             "Invalid simulation camera runtime binding"
         );
         Ok(())
+    }
+
+    fn allowed_readers(&self) -> [u32; 1] {
+        [self.console_uid]
     }
 }
 
@@ -158,34 +165,221 @@ impl Drop for Endpoint<'_> {
     }
 }
 
-fn subscribe(
-    listener: &UnixListener,
-    runtime: &Runtime,
-    header: &[u8],
-) -> io::Result<Option<UnixStream>> {
-    let (mut peer, _) = match listener.accept() {
-        Ok(accepted) => accepted,
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if socket_peercred(&peer)?.uid.as_raw() != runtime.console_uid {
-        return Ok(None);
+struct SharedFrame {
+    sequence: u32,
+    sampled_at_ns: u64,
+    received_ns: u64,
+    pixels: Vec<u8>,
+}
+
+struct FrameHubState {
+    latest: Option<Arc<SharedFrame>>,
+    closed: bool,
+    active_subscribers: usize,
+}
+
+struct FrameHub {
+    state: Mutex<FrameHubState>,
+    notify: Condvar,
+}
+
+impl FrameHub {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FrameHubState {
+                latest: None,
+                closed: false,
+                active_subscribers: 0,
+            }),
+            notify: Condvar::new(),
+        }
     }
-    let timeout = Duration::from_millis(runtime.io_timeout_ms);
-    peer.set_read_timeout(Some(timeout))?;
-    peer.set_write_timeout(Some(timeout))?;
+
+    fn publish(&self, frame: Option<Arc<SharedFrame>>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest = frame;
+        self.notify.notify_all();
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        self.notify.notify_all();
+    }
+
+    fn try_reserve(self: &Arc<Self>) -> Option<SubscriberGuard> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active_subscribers >= MAX_SUBSCRIBERS {
+            return None;
+        }
+        guard.active_subscribers += 1;
+        Some(SubscriberGuard(Arc::clone(self)))
+    }
+
+    #[cfg(test)]
+    fn active_subscribers(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_subscribers
+    }
+}
+
+struct SubscriberGuard(Arc<FrameHub>);
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_subscribers = guard.active_subscribers.saturating_sub(1);
+    }
+}
+
+fn frame_skipped(previous: Option<u32>, sequence: u32) -> Option<u32> {
+    let distance = sequence.wrapping_sub(previous?);
+    (1..=i32::MAX as u32)
+        .contains(&distance)
+        .then(|| distance - 1)
+}
+
+fn peer_disconnected(peer: &mut UnixStream) -> bool {
+    if peer.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut probe = [0u8; 1];
+    let disconnected = match peer.read(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => true,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    };
+    if peer.set_nonblocking(false).is_err() {
+        return true;
+    }
+    disconnected
+}
+
+fn serve_subscriber(
+    mut peer: UnixStream,
+    hub: Arc<FrameHub>,
+    header: Arc<[u8]>,
+    timeout: Duration,
+    frame_size: u32,
+    _guard: SubscriberGuard,
+) {
+    if peer.set_read_timeout(Some(timeout)).is_err()
+        || peer.set_write_timeout(Some(timeout)).is_err()
+    {
+        return;
+    }
     let mut request = [0; camera::VERSION.len()];
     if peer.read_exact(&mut request).is_err()
         || &request != camera::VERSION
-        || peer.write_all(header).is_err()
+        || peer.write_all(&header).is_err()
     {
-        return Ok(None);
+        return;
     }
-    Ok(Some(peer))
+    let mut last_sequence: Option<u32> = None;
+    let wait_step = Duration::from_millis(50).min(timeout);
+    loop {
+        let frame = loop {
+            let maybe_frame = {
+                let mut guard = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                let next_for = |state: &FrameHubState| {
+                    state
+                        .latest
+                        .as_ref()
+                        .filter(|current| last_sequence != Some(current.sequence))
+                        .map(Arc::clone)
+                };
+                if guard.closed {
+                    return;
+                }
+                if let Some(frame) = next_for(&guard) {
+                    Some(frame)
+                } else {
+                    guard = hub
+                        .notify
+                        .wait_timeout(guard, wait_step)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    if guard.closed {
+                        return;
+                    }
+                    next_for(&guard)
+                }
+            };
+            if let Some(frame) = maybe_frame {
+                break frame;
+            }
+            if peer_disconnected(&mut peer) {
+                return;
+            }
+        };
+        let skipped = frame_skipped(last_sequence, frame.sequence);
+        let Ok(wire_header) = camera::FrameHeader {
+            payload_len: frame_size,
+            sequence: frame.sequence,
+            skipped,
+            driver_timestamp_ns: frame.sampled_at_ns,
+            driver_timestamp_flags: 0,
+            received_ns: frame.received_ns,
+        }
+        .encode() else {
+            return;
+        };
+        if peer.write_all(&wire_header).is_err() || peer.write_all(&frame.pixels).is_err() {
+            return;
+        }
+        last_sequence = Some(frame.sequence);
+    }
 }
 
-fn frame_packet(renderer: &Renderer, number: u32, frame_size: u32) -> Result<Option<Vec<u8>>> {
-    let Some((sampled_at, pixels)) = renderer.frame()? else {
+fn accept_subscribers(
+    listener: &UnixListener,
+    allowed_readers: &[u32],
+    hub: &Arc<FrameHub>,
+    header: &Arc<[u8]>,
+    timeout: Duration,
+    frame_size: u32,
+) -> io::Result<()> {
+    for _ in 0..MAX_ACCEPTS_PER_TICK {
+        let (peer, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(cred) = socket_peercred(&peer) else {
+            continue;
+        };
+        if !allowed_readers.contains(&cred.uid.as_raw()) {
+            continue;
+        }
+        let Some(guard) = hub.try_reserve() else {
+            continue;
+        };
+        let hub = Arc::clone(hub);
+        let header = Arc::clone(header);
+        let _ = thread::Builder::new()
+            .name("sim-camera-client".into())
+            .spawn(move || serve_subscriber(peer, hub, header, timeout, frame_size, guard));
+    }
+    Ok(())
+}
+
+fn render_shared_frame(
+    renderer: &Renderer,
+    number: u32,
+    frame_size: u32,
+) -> Result<Option<Arc<SharedFrame>>> {
+    let Some((sampled_at_ns, pixels)) = renderer.frame()? else {
         return Ok(None);
     };
     ensure!(
@@ -194,24 +388,19 @@ fn frame_packet(renderer: &Renderer, number: u32, frame_size: u32) -> Result<Opt
     );
     let now = time::clock_gettime(time::ClockId::Monotonic);
     let received_ns = u64::try_from(now.tv_sec)? * 1_000_000_000 + u64::try_from(now.tv_nsec)?;
-    let mut packet = Vec::with_capacity(camera::FRAME_HEADER_BYTES + pixels.len());
-    packet.extend(
-        camera::FrameHeader {
-            payload_len: frame_size,
-            sequence: number,
-            skipped: None,
-            driver_timestamp_ns: sampled_at,
-            driver_timestamp_flags: 0,
-            received_ns,
-        }
-        .encode()?,
-    );
-    packet.extend(pixels);
-    Ok(Some(packet))
+    Ok(Some(Arc::new(SharedFrame {
+        sequence: number,
+        sampled_at_ns,
+        received_ns,
+        pixels,
+    })))
 }
 
 fn camera_header(runtime: &Runtime, camera: &Camera) -> Result<Vec<u8>> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let started = Instant::now();
+    let _ = time::clock_gettime(time::ClockId::Monotonic);
+    let clock_error_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let mut binding = Sha256::new();
     binding.update(runtime.world_binding.as_bytes());
     binding.update([0]);
@@ -231,7 +420,7 @@ fn camera_header(runtime: &Runtime, camera: &Camera) -> Result<Vec<u8>> {
         binding: Binding {
             boot_id: boot.trim(),
             time_namespace: fs::metadata("/proc/self/ns/time")?.ino(),
-            clock_error_ns: 0,
+            clock_error_ns,
             id,
         },
     }
@@ -255,27 +444,27 @@ fn serve(
     listener.set_nonblocking(true)?;
     let mut notify =
         Some(env::var_os("NOTIFY_SOCKET").context("Missing simulation camera readiness socket")?);
+    let allowed_readers = runtime.allowed_readers();
+    let timeout = Duration::from_millis(runtime.io_timeout_ms);
+    let header: Arc<[u8]> = Arc::from(header);
+    let hub = Arc::new(FrameHub::new());
     let mut sequence = 0u32;
-    let mut latest: Option<Vec<u8>> = None;
-    let mut subscriber: Option<UnixStream> = None;
     let mut next = Instant::now();
     let startup_poll = Duration::from_millis(20);
     while !stopping.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next {
-            latest = frame_packet(renderer, sequence, size)?;
-            if let Some(packet) = &latest {
-                sequence = sequence.wrapping_add(1);
-                if let Some(path) = notify.take() {
-                    UnixDatagram::unbound()?.send_to(b"READY=1", PathBuf::from(path))?;
+            match render_shared_frame(renderer, sequence, size)? {
+                Some(frame) => {
+                    sequence = sequence.wrapping_add(1);
+                    hub.publish(Some(frame));
+                    if let Some(path) = notify.take() {
+                        UnixDatagram::unbound()?.send_to(b"READY=1", PathBuf::from(path))?;
+                    }
                 }
-                if let Some(peer) = subscriber.as_mut()
-                    && peer.write_all(packet).is_err()
-                {
-                    subscriber = None;
+                None => {
+                    hub.publish(None);
                 }
-            } else {
-                subscriber = None;
             }
             next = now
                 + if notify.is_some() {
@@ -284,18 +473,13 @@ fn serve(
                     interval
                 };
         }
-        if subscriber.is_none()
-            && let Some(packet) = &latest
-            && let Some(mut peer) = subscribe(&listener, runtime, header)?
-            && peer.write_all(packet).is_ok()
-        {
-            subscriber = Some(peer);
-        }
+        accept_subscribers(&listener, &allowed_readers, &hub, &header, timeout, size)?;
         thread::sleep(
             next.saturating_duration_since(Instant::now())
                 .min(startup_poll),
         );
     }
+    hub.close();
     Ok(())
 }
 
@@ -342,4 +526,173 @@ fn main() -> Result<()> {
         return Ok(());
     }
     serve(&runtime, &renderer, &header, size, interval)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_runtime() -> Runtime {
+        Runtime {
+            schema_version: 1,
+            camera_config: PathBuf::from("/run/camera-config.json"),
+            scene: Scene {
+                path: PathBuf::from("/run/scene.json"),
+                sha256: "a".repeat(64),
+            },
+            _head_axes_enabled: true,
+            world_binding: "sim-world".into(),
+            pose_socket: PathBuf::from("/run/control/snapshots.sock"),
+            console_uid: 1000,
+            io_timeout_ms: 500,
+            socket_path: PathBuf::from("/run/camera/camera.sock"),
+        }
+    }
+
+    #[test]
+    fn runtime_requires_absolute_pose_socket() {
+        let rt = sample_runtime();
+        rt.qualify()
+            .expect("direct pose_socket runtime must qualify");
+        assert_eq!(rt.allowed_readers(), [1000]);
+
+        let mut relative_pose = sample_runtime();
+        relative_pose.pose_socket = PathBuf::from("control/snapshots.sock");
+        assert!(relative_pose.qualify().is_err());
+    }
+
+    fn handshake_client(client: &mut UnixStream, timeout: Duration) {
+        client.set_read_timeout(Some(timeout)).unwrap();
+        client.write_all(camera::VERSION).unwrap();
+        let mut got_hdr = [0u8; 3];
+        client.read_exact(&mut got_hdr).unwrap();
+        assert_eq!(&got_hdr, b"HDR");
+    }
+
+    fn read_frame(client: &mut UnixStream) -> (camera::FrameHeader, [u8; 4]) {
+        let mut fh = [0u8; camera::FRAME_HEADER_BYTES];
+        let mut px = [0u8; 4];
+        client.read_exact(&mut fh).unwrap();
+        client.read_exact(&mut px).unwrap();
+        (camera::FrameHeader::decode(&fh, 4).unwrap(), px)
+    }
+
+    fn publish_frame(hub: &FrameHub, sequence: u32, pixels: [u8; 4]) {
+        hub.publish(Some(Arc::new(SharedFrame {
+            sequence,
+            sampled_at_ns: u64::from(sequence),
+            received_ns: u64::from(sequence) + 1,
+            pixels: pixels.to_vec(),
+        })));
+    }
+
+    #[test]
+    fn frame_hub_fans_out_to_concurrent_subscribers_and_reports_skips() {
+        let hub = Arc::new(FrameHub::new());
+        let header: Arc<[u8]> = Arc::from(b"HDR".as_slice());
+        let timeout = Duration::from_secs(2);
+
+        let mut clients = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let (server_end, mut client_end) = UnixStream::pair().unwrap();
+            let guard = hub.try_reserve().unwrap();
+            let (hub_c, header_c) = (Arc::clone(&hub), Arc::clone(&header));
+            servers.push(thread::spawn(move || {
+                serve_subscriber(server_end, hub_c, header_c, timeout, 4, guard)
+            }));
+            handshake_client(&mut client_end, timeout);
+            clients.push(client_end);
+        }
+        assert_eq!(hub.active_subscribers(), 2);
+
+        for (seq, px, expected_skip) in [
+            (1, [1, 2, 3, 4], None),
+            (2, [5, 6, 7, 8], Some(0)),
+            (5, [9, 8, 7, 6], Some(2)),
+        ] {
+            publish_frame(&hub, seq, px);
+            for client in &mut clients {
+                let (parsed, got_px) = read_frame(client);
+                assert_eq!(
+                    (parsed.sequence, parsed.skipped, got_px),
+                    (seq, expected_skip, px)
+                );
+            }
+        }
+        assert_eq!(frame_skipped(None, 0), None);
+        assert_eq!(frame_skipped(Some(u32::MAX), 0), Some(0));
+        assert_eq!(frame_skipped(Some(u32::MAX - 1), 1), Some(2));
+
+        hub.close();
+        drop(clients);
+        for handle in servers {
+            handle.join().unwrap();
+        }
+        assert_eq!(hub.active_subscribers(), 0);
+    }
+
+    #[test]
+    fn disconnects_during_frame_drought_release_slots_and_reject_unauthorized_uid() {
+        let dir = env::temp_dir().join(format!("sim-cam-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("camera.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let hub = Arc::new(FrameHub::new());
+        let header: Arc<[u8]> = Arc::from(b"HDR".as_slice());
+        let timeout = Duration::from_secs(2);
+        let my_uid = fs::metadata(&sock_path).unwrap().uid();
+
+        // 1. Unauthorized UID is rejected without reserving any slot.
+        let mut rogue = UnixStream::connect(&sock_path).unwrap();
+        rogue
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        accept_subscribers(
+            &listener,
+            &[my_uid.wrapping_add(1)],
+            &hub,
+            &header,
+            timeout,
+            4,
+        )
+        .unwrap();
+        let _ = rogue.write_all(camera::VERSION);
+        assert!(rogue.read_exact(&mut [0u8; 3]).is_err());
+        assert_eq!(hub.active_subscribers(), 0);
+
+        // 2. Connect MAX_SUBSCRIBERS clients and drop them all during frame drought.
+        let mut connected = Vec::new();
+        for _ in 0..MAX_SUBSCRIBERS {
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            accept_subscribers(&listener, &[my_uid], &hub, &header, timeout, 4).unwrap();
+            handshake_client(&mut client, timeout);
+            connected.push(client);
+        }
+        assert_eq!(hub.active_subscribers(), MAX_SUBSCRIBERS);
+        drop(connected);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.active_subscribers() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(hub.active_subscribers(), 0);
+
+        // 3. A 9th subscriber connects and observes wrap-around sequence u32::MAX -> 0.
+        let mut ninth = UnixStream::connect(&sock_path).unwrap();
+        accept_subscribers(&listener, &[my_uid], &hub, &header, timeout, 4).unwrap();
+        handshake_client(&mut ninth, timeout);
+        publish_frame(&hub, u32::MAX, [1, 2, 3, 4]);
+        assert_eq!(read_frame(&mut ninth).0.skipped, None);
+        publish_frame(&hub, 0, [5, 6, 7, 8]);
+        let (wrapped, _) = read_frame(&mut ninth);
+        assert_eq!((wrapped.sequence, wrapped.skipped), (0, Some(0)));
+
+        hub.close();
+        drop(ninth);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

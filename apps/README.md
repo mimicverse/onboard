@@ -103,14 +103,14 @@ Run history checks the Task endpoint independently of the Skill library.
 If the tab cannot read its original skill or reset request, it pauses new
 requests that would depend on that record. Run history remains available.
 
-With `--motion-actions <profile>`, the Console validates the action file before
+With `task.motion_actions` set in the `console-config-v1` JSON, the Console validates the action file before
 opening its listeners and subscriptions. Run `onboard-console check-config
---motion` with the same application arguments to print the SHA-256 of the
+--motion --config <config.json>` to print the SHA-256 of the
 parsed file and its available selections. Each resolved row identifies the installed
 library, entry, contract, method version, device binding and Control mode.
 Use the release launcher for Linux simulation. It generates those identities from
 the installed library and its deployment bindings before starting the Console.
-A Console configured with `--motion-actions` rejects any action row that lacks
+A Console configured with `task.motion_actions` rejects any action row that lacks
 these verified identities, in both simulation and board deployments.
 
 The browser and Voice select by the opaque row ID. The Console sends the
@@ -141,7 +141,7 @@ The four bundled starting poses enable **Single motor**. In **Single motor contr
 
 Check **Configured range**, then drag **Target** to command the selected motor. Selecting an axis only reads its configuration. **Measured position** shows feedback from the simulator, and a missing reading is shown as unavailable. Select **Release control** to hand the grant back. Use **Authorization and receipts** to look up the original operation or release number if its outcome is unclear.
 
-Closing the tab (`pagehide`) or hiding an unsubmitted preparation requests protective settlement. Hiding or blurring the tab during an active run commands zero walking velocity while keeping upright support active; when browser heartbeats stop on hardware without `--simulation-reset`, the Console commands board-local zero velocity and holds upright until explicit cancellation or tab return (under `--simulation-reset`, idle expiry withdraws the original authority through Skill Execution and checks handback). A new tab can look up the original receipts. Set `--control-idle-ms <ms>` for manual motion over the Task socket. Supply a `--control-scope` only for a direct Control session.
+Closing the tab (`pagehide`) or hiding an unsubmitted preparation requests protective settlement. Hiding or blurring the tab during an active run commands zero walking velocity while keeping upright support active; when browser heartbeats stop on a robot target (the default `"target_kind": "robot"`, or explicit `"motion_idle_policy": "upright-hold"`), the Console commands board-local zero velocity and holds upright until explicit cancellation or tab return (under `"target_kind": "simulation"`, or explicit `"motion_idle_policy": "withdraw"`, idle expiry withdraws the original authority through Skill Execution and checks handback). A new tab can look up the original receipts. Set `control.idle_timeout_ms` for manual motion over the Task socket, and supply entries in `control.scopes` only for direct Control sessions.
 
 For a dedicated loopback MuJoCo run started from protected main, pass the
 printed Console URL on stdin to the Chromium driver. Use a separate qualified
@@ -177,16 +177,18 @@ When a world-pose source is configured, body pose, angular velocity and projecte
 
 Physical robot deployments use the same Web Console and task and control interfaces. The current public release supports MuJoCo on Linux x86-64. In a deployed system with its own verified profile and authorized providers, open the robot host over HTTPS with a trusted certificate. Console API availability is scoped by the deployed operator network. Task admission, device control grants and handback keep their existing lifetimes.
 
-Configure `onboard-console <http-address> [<runtime-socket>] <io-timeout-ms> --http-workers <count>`
-with the board's concrete numeric address and a fixed TCP port. Omit the Task
-socket when running without task queries or motion. Motion and managed Task
-readiness require the Task socket. Set the
-`onboard-console` profile entry's `version` to `task-api-v1`, as recorded by
-the ARM64 build.
+Configure `onboard-console serve --config <config.json>` (validated via
+`onboard-console check-config [--motion | --activation] --config <config.json>`)
+with `"version": 1`, the board's concrete numeric `"listen"` address and fixed
+TCP port, `"io_timeout_ms"`, and `"http_workers"`. Omit `"task.socket"` when
+running without task queries or motion. Motion and managed Task readiness
+require `"task.socket"`. Set the `onboard-console` profile entry's `version` to
+`console-config-v1` with native file configuration, as recorded by the ARM64
+build.
 
 All Console surfaces — web UI, observations NDJSON stream, camera fMP4/MJPEG/NV12
 endpoints, 3D robot assets, tactile & vision-tactile states, Recorder control,
-board health telemetry (`--board-monitor-socket`), direct audio (`--audio-socket`),
+board health telemetry (`board_monitor_socket`), direct audio (`audio_socket`),
 and full-duplex realtime voice WebSocket (`/api/realtime/ws`) — share that single
 same-origin TCP port without auxiliary lane ports or CORS preflights.
 
@@ -195,7 +197,7 @@ port (`127.0.0.1:0`) for local software tests.
 
 ### Configure HTTPS and HTTP workers
 
-To publish the Console through a TLS proxy, set `--public-origin <https-origin>`
+To publish the Console through a TLS proxy, set `"public_origin": "<https-origin>"`
 with a fixed private Console port (every route is served on the primary port).
 
 The proxy validates the public Host, forwards HTTP/1.1 and WebSocket upgrades to the
@@ -233,25 +235,34 @@ If handback is unconfirmed, select **Check device release** in **Run details**. 
 
 Set `ONBOARD_CONSOLE_BROWSER` to a local Chrome executable when running `tests/task-client.sh` to also exercise the page in Chrome with Node.js. The browser check covers current and historical records, pending choice details and their removal after the provider consumes the events, a lost connection, and a fresh lookup after reconnection.
 
-Enable the grant release panel with `--control-idle-ms <ms> --control-scope joint /absolute/path/to/control.sock <binding> <mode>`. The Console connects to Robot Control with the pinned SDK. Run it under the UID configured for the operator source.
+Enable the grant release panel by configuring `control.idle_timeout_ms` and a `control.scopes` entry (`{"name": "joint", "socket": "/absolute/path/to/control.sock", "binding": "<binding>", "mode": "<mode>"}`). The Console connects to Robot Control with the pinned SDK. Run it under the UID configured for the operator source.
 
 Open a control session in the browser. Enter the existing grant ID and a new release number from that source’s operation namespace. The Console confirms the configured mode on the same provider connection when the session opens and on each heartbeat. A timely confirmation renews the idle period. The browser schedules heartbeats from the last send time, with at most one in flight. Each HTTP request has its own I/O deadline. When the idle period expires, the provider connection closes.
 
 If the reply is lost, enter the original number and select **Look up release**. The provider checks the source and grant, then returns the disposition, device generation and handback evidence. See the [grant release and observations check](docs/software-acceptance.md#grant-release-and-observations) to exercise this path.
 
-Append `--observation-socket /absolute/path/to/observations.sock` to enable the observation panel. To enable both panels, supply `--control-scope` and `--observation-socket` with distinct paths. Robot Control authorizes the Console process on the observation socket. The process keeps one subscription for its browser sessions and reconnects after the configured I/O interval.
+Configure `observations.body.socket` (`"/absolute/path/to/observations.sock"`) to enable the observation panel. To enable both panels, supply `control.scopes` and `observations.body.socket` with distinct paths. Robot Control authorizes the Console process on the observation socket. The process keeps one subscription for its browser sessions and reconnects after the configured I/O interval.
 
-The panel shows the provider binding and boot ID, source time, joint feedback, device generation, and the latest receipt. The sample age is unavailable by default. If Onboard places the two processes in the same monotonic clock domain, it can supply `--observation-local-max-age-ms <ms>`. The Console then uses the provider's finish time and checks the boot ID before comparing it with the local monotonic clock.
+The panel shows the provider binding and boot ID, source time, joint feedback, device generation, and the latest receipt. The sample age is unavailable by default. If Onboard places the two processes in the same monotonic clock domain, it can set `observations.body.local_max_age_ms`. The Console then uses the provider's finish time and checks the boot ID before comparing it with the local monotonic clock.
 
 On disconnect the panel reports unknown coverage and clears the disconnected stream's values. See the [grant release and observations check](docs/software-acceptance.md#grant-release-and-observations).
 
 ### Camera and Robot 3D
 
-Onboard may add either preview after the task and control arguments.
+Onboard may configure either preview inside the `media` object of `console-config-v1`:
 
-```text
---camera-preview <absolute-unix-socket> <stream> <sensor-entity> <max-frame-bytes>
---robot-preview <absolute-model-manifest>
+```json
+{
+  "media": {
+    "camera": {
+      "socket": "/absolute/path/to/camera.sock",
+      "stream": "head-camera",
+      "sensor": "Head camera",
+      "max_frame_bytes": 1048576
+    },
+    "robot_preview": "payload/robot-preview.json"
+  }
+}
 ```
 
 Camera preview uses the Hardware Interface camera provider's authorized
@@ -280,8 +291,8 @@ from the live simulation world; see [Simulated camera](../docs/simulation.md#sim
 
 - **Emergency stop**: Available in the top bar whenever motion or a direct control scope is configured. **Emergency stop** latches the Console stop state and triggers protective withdrawal/fencing across active control and task sessions; **Clear stop** is a separate explicit control that unlatches only after the server confirms state. Network failures show an unknown status rather than fabricating a latched stop.
 - **Hardware verification (`/setup`)**: Open `/setup` to run read-only pre-flight checks for torque-off safety, per-joint telemetry, IMU/attitude status, camera/tactile previews, and audio. Torque-off confirmation is computed server-side and turns green only when the binding matches, all configured axes are present and fresh, and every axis has a verified torque-off reading.
-- **Board health & machine audio**: Supply `--board-monitor-socket <socket>` to stream CPU, memory, disk, voltage, and thermal readings (`GET /api/v1/system`, displayed as **Host system telemetry** in local simulation). Supply `--audio-socket <socket>` to enable direct machine microphone monitoring and playback controls.
-- **Full-duplex realtime voice**: Configure `--realtime-turns <relay-socket> <relay-uid> [<state-dir> <retained-turns> <retention-ms>]` (or `--voice-config` via the simulation launcher) to enable the single-path WebSocket session at `/api/realtime/ws` (`ONBRTS01`), supporting continuous microphone PCM16 streaming, instant barge-in, session-authorized 1 Hz camera frame sharing, and typed skill and hardware tool execution. See [Assistant voice](docs/realtime-voice.md).
+- **Board health & machine audio**: Set `"board_monitor_socket": "<socket>"` to stream CPU, memory, disk, voltage, and thermal readings (`GET /api/v1/system`, displayed as **Host system telemetry** in local simulation). Set `"audio_socket": "<socket>"` to enable direct machine microphone monitoring and playback controls.
+- **Full-duplex realtime voice**: Configure `"realtime": {"relay_socket": "<socket>", "relay_uid": <uid>, "history": {"directory": "<state-dir>", "capacity": <count>, "retention_ms": <ms>}}` (or `--voice-config` via the simulation launcher) to enable the single-path WebSocket session at `/api/realtime/ws` (`ONBRTS02`), supporting continuous microphone PCM16 streaming, instant barge-in, session-authorized 1 Hz camera frame sharing, and typed skill and hardware tool execution. See [Assistant voice](docs/realtime-voice.md).
 
 Onboard verifies and installs the model manifest alongside the paired URDF
 and binary STL visual meshes. Bind the manifest as an installed artifact
@@ -371,12 +382,12 @@ CARGO_ARCHIVES_FETCH=1 RECORDER_CHECK_PYTHON=/tmp/onboard-recorder-reader/bin/py
 
 ### Multi-stream session recording and quiesce
 
-- `onboard-recorder record-session <output-dir> [--observations <sock>] [--camera <sock> <stream> <sensor> <max-bytes>]... [--tactile <pressure|touch> <sock> <stream> <bus> <addr>]... [--audio <sock>] [--io-timeout-ms <ms>] [--chunk-bytes <bytes>] [--max-segment-bytes <bytes>] [--min-free-bytes <bytes>]` records a synchronized multi-channel MCAP session with optional segment rotation and free-space guards.
+- `onboard-recorder record-session <output-dir> [--observations <sock>]... [--camera <sock> <stream> <sensor> <max-bytes>]... [--tactile <pressure|touch> <sock> <stream> <bus> <addr>]... [--audio <sock>] [--io-timeout-ms <ms>] [--chunk-bytes <bytes>] [--max-segment-bytes <bytes>] [--min-free-bytes <bytes>]` records a synchronized multi-channel MCAP session with optional segment rotation and free-space guards.
 - `onboard-recorder quiesce <absolute-control-socket> <io-timeout-ms> <expected-peer-pid> <expected-peer-uid> [<recording-id> [recording | teaching <binding> <grant>]]` verifies the target Recorder peer identity and cleanly stops and seals an active capture before shutdown or handoff.
 
 ### Recorder service
 
-Onboard can run `onboard-recorder serve` as the owner of a private archive directory. The configured Unix socket admits the assigned peer UID. Start and stop accept an opaque numeric recording ID. Inspection reads the actual sealed MCAP for that ID. Waypoint lookup uses the recording ID and original teaching binding and grant to read the entire checked trajectory within the configured byte budget. The service accepts one versioned request per connection and keeps one active capture. A repeated Start for the same ID reads back its current disposition. Configure the Console with `--recorder-control <absolute-socket>` to open the recording panel.
+Onboard can run `onboard-recorder serve` as the owner of a private archive directory. The configured Unix socket admits the assigned peer UID. Start and stop accept an opaque numeric recording ID. Inspection reads the actual sealed MCAP for that ID. Waypoint lookup uses the recording ID and original teaching binding and grant to read the entire checked trajectory within the configured byte budget. The service accepts one versioned request per connection and keeps one active capture. A repeated Start for the same ID reads back its current disposition. Configure `recorder_socket` in the `console-config-v1` JSON to open the recording panel.
 
 Place the socket in the Recorder service's private, non-preserved Onboard runtime directory and place the archives in its separate durable directory. The Recorder syncs the archive root when reserving a new recording ID and syncs the output file and its parent when sealing without replacement. On restart the service binds a freshly created runtime path and reads existing archives in place.
 
@@ -388,20 +399,20 @@ Sealed archive reads and their responses use one worker and one waiting slot, le
 
 The Console serves recording requests on its same-origin HTTP port. It checks the Console origin and requires the current Console instance for writes, applying a bounded per-request deadline while keeping Recorder waits outside the Control session lock.
 
-Onboard can supply separate control entries to one Console with repeated `--control-scope <joint|gimbal|teaching|playback> <absolute-socket> <binding> <mode>` arguments. The page selects a configured entry. Each browser control token applies to its original entry.
+Onboard can supply separate control entries to one Console as elements of `control.scopes` (`{"name": "joint"|"gimbal"|"teaching"|"playback", "socket": "<absolute-socket>", "binding": "<binding>", "mode": "<mode>"}`). The page selects a configured entry. Each browser control token applies to its original entry.
 
 If the Console sent a complete Acquire request and its outcome is still unknown, the Console uses `QueryAcquire` on the original provider before opening another session. A durable denial or confirmed handback permits the switch. For an absent request, the Console sends the exact original request once the original board deadline has elapsed or the provider reports a different boot. It then reads the original number again to obtain the provider's durable disposition.
 
 When the Console also has a Control connection for the teaching binding, enter the original release number to save teaching or check Playback input. The Recorder listener reads the provider's original reply and uses its confirmed grant for the Recorder request. The panel displays handback and sample coverage separately.
 
-Supply `--gimbal-observation-socket <absolute-socket> <binding>` to display
+Configure `observations.gimbal` (`{"socket": "<absolute-socket>", "binding": "<binding>"}`) in the `console-config-v1` JSON to display
 independently authorized Gimbal feedback without opening a control session.
 When a writable `gimbal` scope is configured, its binding supplies the default
 and an explicit observation binding must agree with it. The Console checks
 the observation stream against the expected binding. It keeps the source timestamp with each pose and reports loss of that stream separately from body feedback.
 
-Use `--tactile-preview <left|right> <socket> <stream> <max-frame-bytes>` for an approved UVC MJPEG provider. Use `--tactile-state <pressure|touch> <socket> <stream> <i2c-bus> <i2c-address>` for an approved tactile snapshot provider. Both arguments can be repeated for distinct sources. The Console verifies the declared source against the provider binding and releases failed subscriptions. Each source uses its own response and deadline on the same page. The pressure panel reports raw counts, millivolts, calibration revision, and optional newtons. The contact panel preserves unknown state, lost events, the original time domains, and the independent strength status.
+Configure `media.tactile_previews` (`left` / `right`) for approved UVC MJPEG providers and `media.tactile_states` (`pressure` / `touch`) for approved tactile snapshot providers in the `console-config-v1` JSON. Each entry must use a distinct socket path. The Console verifies the declared source against the provider binding and releases failed subscriptions. Each source uses its own response and deadline on the same page. The pressure panel reports raw counts, millivolts, calibration revision, and optional newtons. The contact panel preserves unknown state, lost events, the original time domains, and the independent strength status.
 
-Pressure and contact panels use the configured stream name as their identity. To display a subset of a contact stream, repeat `--tactile-electrode <stream> <index> <point>` with the configured physical indices and labels. The Console checks the indices when opening the stream and displays each key code from the provider's scan map. Without a selection, the panel displays every physical electrode.
+Pressure and contact panels use the configured stream name as their identity. To display a subset of a contact stream, set `electrodes` (mapping physical indices to labels) on that `media.tactile_states` entry. The Console checks the indices when opening the stream and displays each key code from the provider's scan map. Without a selection, the panel displays every physical electrode.
 
 Licensed under [GPL-3.0-only](../LICENSE).

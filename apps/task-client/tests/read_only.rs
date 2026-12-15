@@ -1095,11 +1095,27 @@ struct Console {
 
 impl Console {
     fn start(socket: &Path) -> Result<Self> {
+        let config_path = socket
+            .parent()
+            .context("Task socket must have a parent directory")?
+            .join("console.json");
+        fs::write(
+            &config_path,
+            serde_json::json!({
+                "version": 1,
+                "listen": "127.0.0.1:0",
+                "io_timeout_ms": 3000,
+                "http_workers": 4,
+                "task": {
+                    "socket": socket
+                }
+            })
+            .to_string(),
+        )?;
         let mut process = Host(
             Command::new(environment_path("ONBOARD_TASK_CONSOLE")?)
-                .arg("127.0.0.1:0")
-                .arg(socket)
-                .args(["3000", "--http-workers", "4"])
+                .args(["serve", "--config"])
+                .arg(&config_path)
                 .stdout(Stdio::piped())
                 .spawn()?,
         );

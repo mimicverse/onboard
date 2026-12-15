@@ -18,7 +18,7 @@ globalThis.document = {
 };
 
 const { switchFailureMessage, formatRunSummary, composeStatusSummary } = await import(
-  "../operator-console/web/js/skill/renderer.js"
+  "../operator-console/web/js/skill/panel.js"
 );
 
 const switchedSubmit = { action: "submit", fromExecution: "14" };
@@ -342,6 +342,52 @@ test("leaveMotion does not withdraw an active hardware run on pagehide", () => {
     lifecycle.leaveMotion();
     assert.deepEqual(fetchCalls, []);
     assert.equal(store.lease?.token, "hw-tok");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("leaveMotion follows uprightHold independently of simulation flag", () => {
+  const fetchCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    fetchCalls.push(url);
+    return { ok: true, status: 200, headers: new Headers() };
+  };
+  const callbacks = {
+    updateUI: () => {},
+    display: () => {},
+    showStageHistory: () => {},
+    showPreviousCancellations: () => {},
+    showMotionHandback: () => {},
+    setFocusTarget: () => {},
+    isSendingSpeed: () => false,
+  };
+  try {
+    // Robot target configured with motion_idle_policy="withdraw" (uprightHold=false) must withdraw.
+    const withdrawStore = {
+      dom: { simulation: false, uprightHold: false, retry: {}, handback: {}, checkHandback: {}, retryRelease: {}, stageStatus: {} },
+      lease: { token: "tok-w", timer: setTimeout(() => {}, 10_000) },
+      original: { action: "submit", original: [4, 5, 6], skill: "bipedal_walk" },
+      switching: undefined,
+      preparing: undefined,
+    };
+    createSkillLifecycle(withdrawStore, callbacks).leaveMotion();
+    assert.deepEqual(fetchCalls, ["/api/motion/withdraw"]);
+    assert.equal(withdrawStore.lease, undefined);
+
+    // Simulation target configured with motion_idle_policy="upright-hold" (uprightHold=true) must keep hold.
+    fetchCalls.length = 0;
+    const holdStore = {
+      dom: { simulation: true, uprightHold: true, retry: {}, handback: {}, checkHandback: {}, retryRelease: {}, stageStatus: {} },
+      lease: { token: "tok-h", timer: setTimeout(() => {}, 10_000) },
+      original: { action: "submit", original: [7, 8, 9], skill: "bipedal_walk" },
+      switching: undefined,
+      preparing: undefined,
+    };
+    createSkillLifecycle(holdStore, callbacks).leaveMotion();
+    assert.deepEqual(fetchCalls, []);
+    assert.equal(holdStore.lease?.token, "tok-h");
   } finally {
     globalThis.fetch = origFetch;
   }

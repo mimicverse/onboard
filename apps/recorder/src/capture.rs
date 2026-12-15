@@ -17,10 +17,7 @@ use mcap::records::MessageHeader;
 use onboard_operator_client::{ControlClient, ObservationEnd};
 use onboard_robot_control_sdk::Observation;
 
-use crate::{
-    archive::{Archive, protobuf_type, record_descriptor},
-    stop,
-};
+use crate::archive::{Archive, protobuf_type, record_descriptor};
 use prost::Message;
 use prost_reflect::{DynamicMessage, MessageDescriptor, Value};
 use prost_types::field_descriptor_proto::Type;
@@ -202,7 +199,7 @@ impl Coverage {
 }
 
 pub fn record(socket: &Path, timeout: Duration, output: &Path) -> Result<()> {
-    let stop = stop::signal()?;
+    let stop = crate::stop_signal()?;
     let operator = ControlClient::new(timeout)?;
     record_until(
         &operator,

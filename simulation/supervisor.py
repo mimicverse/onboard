@@ -171,6 +171,32 @@ class Runtime:
         self.services.append((name, process, shutdown_timeout or self.shutdown_timeout))
         return process
 
+    def start_notified(
+        self,
+        resources,
+        name: str,
+        argv,
+        notify_path: Path,
+        *,
+        uid: int,
+        label: str,
+        env=None,
+        group: int | None = None,
+        identity=None,
+        ready_fn=service_ready,
+    ):
+        """Start a service with an authenticated NOTIFY_SOCKET and wait for READY=1."""
+        notify = resources.enter_context(NotifySocket(notify_path, group=group))
+        process = self.start(
+            name,
+            argv,
+            env=(dict(os.environ) if env is None else dict(env)) | {"NOTIFY_SOCKET": str(notify_path)},
+            identity=identity,
+        )
+        self.wait(lambda: select.select([notify], [], [], 0)[0], label, process=process)
+        ready_fn(notify, process, uid, label)
+        return process
+
     def _drain_service(self, name: str, process: subprocess.Popen, timeout: float) -> str | None:
         try:
             live = process.poll() is None

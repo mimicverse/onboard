@@ -159,25 +159,43 @@ class ServiceIdentityTests(unittest.TestCase):
 
 
 class ConsoleMediaTests(unittest.TestCase):
-    def test_forwards_configured_observation_sources_in_order(self):
-        groups = [
-            ["--camera-preview", "/run/sensors/view", "view", "head", "1048576"],
-            ["--tactile-preview", "left", "/run/sensors/left", "left", "65536"],
-            ["--tactile-preview", "right", "/run/sensors/right", "right", "65536"],
-            ["--tactile-state", "pressure", "/run/sensors/load", "load", "4", "32"],
-            ["--tactile-state", "touch", "/run/sensors/touch", "touch", "8", "90"],
-            ["--tactile-electrode", "touch", "3", "Palm"],
-        ]
-        self.assertEqual(launch.console_media_arguments(groups), [arg for group in groups for arg in group])
-        self.assertEqual(launch.console_media_arguments([]), [])
+    def test_validates_structured_external_media_settings(self):
+        media = {
+            "camera": {
+                "socket": "/run/sensors/view",
+                "stream": "view",
+                "sensor": "head",
+                "max_frame_bytes": 1048576,
+            },
+            "tactile_previews": {
+                "left": {"socket": "/run/sensors/left", "stream": "left", "max_frame_bytes": 65536},
+                "right": {"socket": "/run/sensors/right", "stream": "right", "max_frame_bytes": 65536},
+            },
+            "tactile_states": [
+                {"kind": "pressure", "socket": "/run/sensors/load", "stream": "load", "i2c_bus": 4, "i2c_address": 32},
+                {
+                    "kind": "touch",
+                    "socket": "/run/sensors/touch",
+                    "stream": "touch",
+                    "i2c_bus": 8,
+                    "i2c_address": 90,
+                    "electrodes": {"3": "Palm"},
+                },
+            ],
+        }
+        self.assertEqual(launch.console_media_config(media), media)
+        self.assertEqual(launch.console_media_config(None), {})
+        self.assertEqual(launch.console_media_config({}), {})
 
     def test_media_cannot_append_control_or_redirect_the_model(self):
-        for group in (["--control-scope", "joint", "/tmp/control", "binding", "mode"],
-                      ["--robot-preview", "/tmp/other-model"],
-                      ["--camera-preview", "/run/sensors/view", "view", "head", "1024",
-                       "--robot-preview", "/tmp/other-model"]):
-            with self.subTest(group=group), self.assertRaises(ValueError):
-                launch.console_media_arguments([group])
+        for bad in (
+            {"control": {"scopes": []}},
+            {"robot_preview": "/tmp/other-model"},
+            {"robot_pose_socket": "/tmp/other.sock"},
+            ["--camera-preview", "/run/sensors/view", "view", "head", "1024"],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                launch.console_media_config(bad)
 
 
 class MotionActionTests(unittest.TestCase):
@@ -254,6 +272,36 @@ class MotionActionTests(unittest.TestCase):
         self.assertEqual(set(poses), {"transition"})
 
 
+def _minimal_sim_profile(head_axes: str | None = None) -> dict:
+    profile = {
+        "scene": "payload/scene/scene.json",
+        "initial_pose": "payload/pose.json",
+        "operator_joint": {
+            "mode": "single_joint",
+            "source": {"identity": "console", "generation": 1},
+            "observation": {"capacity": 4, "check_period": {"secs": 0, "nanos": 20_000_000}},
+        },
+        "control": {
+            "startup_budget": {"secs": 3, "nanos": 0},
+            "local_io_budget": {"secs": 2, "nanos": 0},
+            "shutdown_check_period": {"secs": 0, "nanos": 10_000_000},
+            "max_connections_per_endpoint": 4,
+            "hardware": {"scenario": {}, "joints": [{"id": 1, "name": "body_joint"}]},
+            "control": {
+                "identity": "simulation",
+                "device": {"policy_setup": {"runtime": "payload/ort.so"}},
+                "modes": [
+                    {"name": "walk", "scope": "body", "tracking": {"policy": {}}},
+                    {"name": "single_joint", "scope": "joint"},
+                ],
+            },
+        },
+    }
+    if head_axes is not None:
+        profile["head_axes"] = head_axes
+    return profile
+
+
 class SimulationStartupTests(unittest.TestCase):
     def test_rejects_a_locomotion_session_before_staging(self):
         profile = {"schema_version": 1, "skill": {"task_methods": [{"locomotion_session": True}]}}
@@ -281,37 +329,19 @@ class SimulationStartupTests(unittest.TestCase):
     def test_joint_only_projection_keeps_the_world_and_excludes_skill_authority(self):
         head = "gimbal/head.json"
         payload_digests = {"scene/scene.json": "a", "pose.json": "b", head: "c"}
-        profile = {
-            "head_axes": f"payload/{head}",
-            "scene": "payload/scene/scene.json",
-            "initial_pose": "payload/pose.json",
+        profile = _minimal_sim_profile(f"payload/{head}") | {
             "payload": {"directory": "payload"},
             "console": {"io_timeout_ms": 100},
             "motion": {
                 "machine": "machine", "reference_frame": "world", "reference_point": "body",
                 "calibration_version": "1", "max_age_ms": 50,
             },
-            "operator_joint": {
-                "mode": "single_joint", "source": {"identity": "console", "generation": 1},
-                "observation": {"capacity": 4, "check_period": {"secs": 0, "nanos": 20_000_000}},
-            },
-            "control": {
-                "hardware": {"scenario": {}, "joints": [{"id": 1, "name": "body_joint"}]},
-                "control": {
-                    "identity": "simulation",
-                    "device": {"policy_setup": {"runtime": "payload/ort.so"}},
-                    "modes": [
-                        {"name": "walk", "scope": "body", "tracking": {"policy": {}}},
-                        {"name": "single_joint", "scope": "joint"},
-                    ],
-                },
-            },
         }
         run = Path("/run/simulation")
         control, skill, actions = launch.project(
             profile, run, run, 2001, payload_digests=payload_digests, enable_skill=False
         )
-        argv = launch.project_operator_joint(profile["operator_joint"], control, 2003)
+        scope = launch.project_operator_joint(profile["operator_joint"], control, 2003)
         binding = control["control"]
         self.assertIsNone(skill)
         self.assertEqual(actions, [])
@@ -319,7 +349,8 @@ class SimulationStartupTests(unittest.TestCase):
             {"identity": "console", "generation": 1, "uid": 2003, "role": "independent",
              "modes": ["single_joint"]},
         ])
-        self.assertNotIn("--head-axes", argv)
+        self.assertEqual(scope["name"], "joint")
+        self.assertEqual(scope["mode"], "single_joint")
         self.assertEqual(binding["modes"], [{"name": "single_joint", "scope": "joint"}])
         self.assertNotIn("policy_setup", binding["device"])
         self.assertFalse(binding["device"]["locomotion_session"])
@@ -347,8 +378,9 @@ class SimulationStartupTests(unittest.TestCase):
         profile.pop("operator_joint")
         without_operator, skill_only, _ = launch.project(profile, run, run, 2001, payload_digests=payload_digests)
         self.assertEqual(without_operator["control"]["modes"], with_operator["control"]["modes"])
-        self.assertEqual(without_operator["control"]["modes"][0]["scope"],
-                         {"joints": {"resources": ["body_joint"]}})
+        # Body keeps pure body axes and scope="body"; head gimbal is projected separately.
+        self.assertEqual(without_operator["control"]["modes"][0]["scope"], "body")
+        self.assertEqual(without_operator["hardware"]["joints"], [{"id": 1, "name": "body_joint"}])
         self.assertEqual(without_operator["hardware"]["head_axes"], with_operator["hardware"]["head_axes"])
         self.assertEqual(skill_only["observation_sources"], skill["observation_sources"])
 
@@ -411,7 +443,11 @@ class SimulationStartupTests(unittest.TestCase):
                 "task_methods": [{"method_id": "walk", "version": "1", "steps": [{"entry_id": "walk-entry"}]}],
             }
             control = {
-                "sockets": {"skill": "/tmp/control.sock"},
+                "sockets": {
+                    "control": "/tmp/control-direct.sock",
+                    "skill": "/tmp/control.sock",
+                    "observations": [],
+                },
                 "control": {"modes": [{"name": "walking", "tracking": {"policy": {
                     "model": "payload/models/walk.onnx",
                     "manifest": "payload/models/walk.json",
@@ -559,7 +595,11 @@ class SimulationStartupTests(unittest.TestCase):
             if desktop:
                 profile["browser"] = ["/bin/true"]
             control = {
-                "sockets": {"skill": "/tmp/control.sock"},
+                "sockets": {
+                    "control": "/tmp/control-direct.sock",
+                    "skill": "/tmp/control.sock",
+                    "observations": [],
+                },
                 "control": {"modes": []},
                 "hardware": {},
             }
@@ -601,13 +641,17 @@ class SimulationStartupTests(unittest.TestCase):
                         self.assertNotIn("bounded_simulation", installed)
                 if name == "console":
                     self.assertTrue(options["pipe"])
-                    self.assertEqual(argv[2], skill["socket_path"])
-                    self.assertEqual("--control-idle-ms" in argv, manual_walk)
-                    self.assertNotIn("--control-scope", argv)
+                    self.assertEqual(argv[1:3], ["serve", "--config"])
+                    console_cfg = json.loads(Path(argv[3]).read_bytes())
+                    self.assertEqual(console_cfg["version"], 1)
+                    self.assertEqual(console_cfg["task"]["socket"], skill["socket_path"])
+                    self.assertEqual("idle_timeout_ms" in console_cfg.get("control", {}), manual_walk)
+                    self.assertNotIn("scopes", console_cfg.get("control", {}))
+                    self.assertEqual(console_cfg["observations"]["body"]["local_max_age_ms"], 2500)
                     if manual_walk:
-                        self.assertEqual(argv[argv.index("--control-idle-ms") + 1], "1000")
+                        self.assertEqual(console_cfg["control"]["idle_timeout_ms"], 1000)
                     self.assertEqual((runtime.run / "browser").exists(), desktop)
-                    motion_path = Path(argv[argv.index("--motion-actions") + 1])
+                    motion_path = Path(console_cfg["task"]["motion_actions"])
                     self.assertEqual(json.loads(motion_path.read_bytes()), visible_actions)
                 if name == "browser":
                     self.assertEqual(argv, ["/bin/true", origin])
@@ -618,8 +662,12 @@ class SimulationStartupTests(unittest.TestCase):
                     installed["bounded_simulation"] = True
                 return root / "control.json", bounded_motion
 
-            def cold_check(run, timeout, command, path, component):
+            def cold_check(run, timeout, command, path, component, **_kwargs):
                 configured = json.loads(path.read_bytes())
+                if component == "Console":
+                    self.assertEqual(configured["version"], 1)
+                    self.assertEqual(configured["target_kind"], "simulation")
+                    return {"config_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                 self.assertEqual(configured.get("bounded_simulation", False), bounded_motion)
                 self.assertEqual(configured["limits"]["task_window_ms"], 120_000)
                 contract = {"id": "walk-contract", "sha256": "c" * 64}
@@ -659,9 +707,8 @@ class SimulationStartupTests(unittest.TestCase):
                 patch.object(launch, "stage_payload", side_effect=stage_test_payload),
                 patch.object(launch, "project", return_value=(control, skill, actions)),
                 patch.object(launch, "qualify_motion_evidence", side_effect=qualify),
-                patch.object(launch, "qualify_managed_configuration", side_effect=cold_check) as check_skill,
+                patch.object(launch, "qualify_managed_configuration", side_effect=cold_check) as check_managed,
                 patch.object(launch, "snapshot_environment", return_value={}),
-                patch.object(launch, "check_configuration", return_value=b"{}") as check_console,
                 patch.object(launch, "service_ready"),
                 patch.object(launch.signal, "signal"),
                 patch.object(launch.Runtime, "start", start),
@@ -672,8 +719,7 @@ class SimulationStartupTests(unittest.TestCase):
             ):
                 launch.launch(profile, sealed=True, checksums={"profile.json": "0" * 64})
             stop.assert_called_once()
-            self.assertEqual(check_skill.call_count, 1)
-            self.assertEqual(check_console.call_count, int(manual_walk))
+            self.assertEqual(check_managed.call_count, 2)
             self.assertEqual(names.count("browser"), int(desktop and launches))
             lines = output.getvalue().splitlines()
             self.assertEqual("Onboard simulation ready" in lines, launches)
@@ -1005,8 +1051,8 @@ class DesktopExperienceTests(unittest.TestCase):
             launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=False)
 
         # Single-user desktop mode permits independent + skill_runtime on the same UID with distinct identities.
-        argv = launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=True)
-        self.assertEqual(argv[2], str(sock / "control" / "control.sock"))
+        scope = launch.project_operator_joint(profile["operator_joint"], control, uid, allow_shared_role_uid=True)
+        self.assertEqual(scope["socket"], str(sock / "control" / "control.sock"))
         self.assertEqual(len(control["control"]["sources"]), 2)
         self.assertEqual({s["role"] for s in control["control"]["sources"]}, {"skill_runtime", "independent"})
 
@@ -1148,13 +1194,13 @@ class DesktopExperienceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--list-poses", "--port", "54899"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            launch.main(["--prepare-motion-request", "--no-cpu-isolation"])
-        with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--list-poses", "--single-joint-only"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             launch.main(["--models-dir", "/tmp/models", "--single-joint-only"])
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            launch.main(["--sealed", "--prepare-motion-request"])
+            launch.main(["--list-poses", "--sealed"])
+        with self.assertRaises(SystemExit):
+            launch.main(["--prepare-motion-request"])
 
     def test_full_skill_profile_never_silently_downgrades_to_single_joint(self):
         broken_skill_profile = {
@@ -1323,6 +1369,209 @@ class DesktopExperienceTests(unittest.TestCase):
                 b'{"schema_version":1,"poses":[]}',
             )
             self.assertIn("models/recovery/entry_poses.json", sc_digests)
+
+    def test_simulation_projection_unifies_standby_pose_readers_and_console_config(self):
+        payload_digests = {"scene/scene.json": "a" * 64, "pose.json": "b" * 64}
+        profile = _minimal_sim_profile() | {
+            "console": {"io_timeout_ms": 3000, "workers": 4, "control_idle_ms": 5000},
+            "executables": {"console": "/opt/bin/onboard-console"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            manifest_calls = []
+
+            def fake_manifest(*args, **kwargs):
+                manifest_calls.append((args, kwargs))
+                return {"schema_version": 1, **({"gimbal_joints": list(kwargs["gimbal_joints"])} if kwargs.get("gimbal_joints") else {})}
+
+            scene = types.SimpleNamespace(
+                simulation={"gimbal_joints": ["head_pitch_joint", "head_yaw_joint", "head_roll_joint"]},
+                preview_manifest=fake_manifest,
+            )
+            control, _, _ = launch.project(
+                profile,
+                run,
+                run,
+                2001,
+                payload_digests=payload_digests,
+                robot_preview=(scene, 2003),
+                extra_pose_readers=[2004, 2003],
+                enable_skill=False,
+            )
+            self.assertEqual(control["hardware"]["robot_pose"]["extra_reader_uids"], [2004])
+            op_scope = launch.project_operator_joint(profile["operator_joint"], control, 2003)
+            body_obs = launch.project_observations(control, 2003, profile["operator_joint"]["observation"])
+            self.assertEqual(body_obs["local_max_age_ms"], 2500)
+            obs_permit = control["sockets"]["observations"][-1]
+            self.assertIn("standby_feedback", obs_permit)
+            self.assertNotIn("body_feedback", obs_permit)
+
+            prepared = launch.PreparedLaunch(
+                control=control,
+                control_scopes=[op_scope],
+                actions=[],
+                control_path=run / "control.json",
+                skill_path=None,
+                skill=None,
+                host=None,
+                skill_report={},
+                observations={"body": body_obs},
+            )
+            console_cfg = launch._build_console_config(
+                profile,
+                prepared,
+                "127.0.0.1:8080",
+                run / "robot-preview.json",
+                run / "control/snapshots.sock",
+                {},
+                None,
+            )
+            self.assertEqual(console_cfg["version"], 1)
+            self.assertEqual(console_cfg["target_kind"], "simulation")
+            self.assertEqual(console_cfg["control"]["idle_timeout_ms"], 5000)
+            self.assertEqual(console_cfg["control"]["scopes"], [op_scope])
+            self.assertEqual(console_cfg["observations"]["body"], body_obs)
+            for removed in (
+                "motion_idle_policy",
+                "simulation_reset",
+                "backend_label",
+                "camera_label",
+                "local_camera_preview",
+                "disable_robot_target",
+            ):
+                self.assertNotIn(removed, console_cfg)
+
+    def test_milestone2_gimbal_projection_and_decoupled_observations(self):
+        import math
+
+        head_bytes = json.dumps({
+            "schema_version": 1,
+            "pitch": {"home_rad": 0.0, "range_rad": [-0.5, 0.5]},
+            "yaw": {"home_rad": 0.1, "range_rad": [-0.6, 0.6]},
+            "roll": {"home_rad": -0.05, "range_rad": [-0.3, 0.35]},
+        }).encode()
+        head_sha = hashlib.sha256(head_bytes).hexdigest()
+        payload_digests = {
+            "scene/scene.json": "a" * 64,
+            "pose.json": "b" * 64,
+            "head/head.json": head_sha,
+        }
+        profile = _minimal_sim_profile("payload/head/head.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            state = Path(tmp) / "state"
+            (run / "payload/head").mkdir(parents=True)
+            (run / "payload/head/head.json").write_bytes(head_bytes)
+            manifest_kwargs = {}
+
+            def capture_manifest(prefix, binding, joints, *, gimbal_joints=()):
+                manifest_kwargs["joints"] = list(joints)
+                manifest_kwargs["gimbal_joints"] = list(gimbal_joints)
+                return {"joints": {j: {} for j in joints}, "gimbal_joints": list(gimbal_joints)}
+
+            scene = types.SimpleNamespace(
+                simulation={"gimbal_joints": ["head_pitch_joint", "head_yaw_joint", "head_roll_joint"]},
+                preview_manifest=capture_manifest,
+            )
+            control, _, _ = launch.project(
+                profile,
+                run,
+                state,
+                2001,
+                payload_digests=payload_digests,
+                robot_preview=(scene, 2003),
+                enable_skill=False,
+            )
+            # Preview manifest receives both full joints and explicit gimbal_joints.
+            self.assertEqual(
+                manifest_kwargs["joints"],
+                ["body_joint", "head_pitch_joint", "head_yaw_joint", "head_roll_joint"],
+            )
+            self.assertEqual(
+                manifest_kwargs["gimbal_joints"],
+                ["head_pitch_joint", "head_yaw_joint", "head_roll_joint"],
+            )
+            # Body observations project independently without requiring operator_joint.
+            body_obs = launch.project_observations(control, 2003)
+            self.assertTrue(body_obs["socket"].endswith("console-observation.sock"))
+            self.assertEqual(body_obs["local_max_age_ms"], 2500)
+            self.assertEqual(control["control"]["observation_readers"], 1)
+
+            # Gimbal projects as an independent 3-axis control-v2 device sharing MuJoCo.
+            gimbal, gimbal_path, gimbal_scope, gimbal_obs = launch.project_gimbal(
+                control, run, state, 2003
+            )
+            self.assertEqual(control["hardware"]["joints"], [{"id": 1, "name": "body_joint"}])
+            self.assertEqual(control["hardware"]["gimbal_config"], str(gimbal_path))
+            self.assertTrue(gimbal_path.is_file())
+            self.assertEqual(gimbal["control"]["device"], {"resource": "simulation-head"})
+            self.assertEqual(gimbal["hardware"]["receipt_capacity"], 65536)
+            self.assertAlmostEqual(gimbal["hardware"]["pitch_deg"][0], math.degrees(-0.5))
+            self.assertAlmostEqual(gimbal["hardware"]["yaw_deg"][1], math.degrees(0.6))
+            self.assertAlmostEqual(gimbal["hardware"]["roll_deg"][1], math.degrees(0.35))
+            self.assertAlmostEqual(gimbal["hardware"]["home_deg"][1], math.degrees(0.1))
+            self.assertEqual(gimbal_scope["name"], "gimbal")
+            self.assertEqual(gimbal_scope["mode"], "discrete")
+            self.assertEqual(gimbal_scope["binding"], gimbal_obs["binding"])
+            self.assertTrue(gimbal_obs["socket"].endswith("observations.sock"))
+
+    def test_check_configuration_passes_stdin_input_without_devnull_conflict(self):
+        from simulation import qualification
+
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = b'{"sealed_motion": true}'
+            output = qualification.check_configuration(
+                [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
+                Path(tmp),
+                5.0,
+                "Real subprocess input",
+                input=payload,
+            )
+            self.assertEqual(output, payload)
+            # Without input, check_configuration still defaults stdin to DEVNULL (reads EOF immediately).
+            eof_output = qualification.check_configuration(
+                [sys.executable, "-c", "import sys; sys.stdout.write(str(len(sys.stdin.read())))"],
+                Path(tmp),
+                5.0,
+                "Real subprocess devnull",
+            )
+            self.assertEqual(eof_output, b"0")
+
+    def test_launch_plan_is_deeply_immutable(self):
+        from simulation.launch import LaunchPlan, VoicePlan
+
+        voice = VoicePlan(
+            relay=Path("/bin/relay"),
+            relay_path=Path("/tmp/relay.json"),
+            relay_socket=Path("/tmp/relay.sock"),
+            credentials=Path("/tmp/creds"),
+            realtime_config={"relay_socket": "/tmp/relay.sock", "nested": {"k": [1, 2]}},
+        )
+        plan = LaunchPlan(
+            profile={"console": {"port": 54875}},
+            prepared=None,  # type: ignore[arg-type]
+            ids=None,  # type: ignore[arg-type]
+            run=Path("/tmp/run"),
+            state=Path("/tmp/state"),
+            socket_root=Path("/tmp/sock"),
+            env={"FOO": "bar"},
+            group=None,
+            control_argv=["/bin/ctrl", "serve"],
+            console_config={"version": 1, "control": {"scopes": [{"name": "joint"}]}},
+            console_origin="http://127.0.0.1:54875",
+            voice_plan=voice,
+            camera_plan=("/bin/cam", Path("/tmp/cam.json"), Path("/tmp/cam.sock"), {"stream": "head"}),
+            browser=["/usr/bin/chrome", "--app"],
+            independent_operator=False,
+        )
+        with self.assertRaises(TypeError):
+            plan.env["FOO"] = "mutated"  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            plan.console_config["control"]["scopes"][0]["name"] = "gimbal"  # type: ignore[index]
+        with self.assertRaises(AttributeError):
+            plan.control_argv.append("extra")  # type: ignore[attr-defined]
+        with self.assertRaises(TypeError):
+            plan.voice_plan.realtime_config["nested"]["k"] = []  # type: ignore[index]
 
 
 if __name__ == "__main__":

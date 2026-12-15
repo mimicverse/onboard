@@ -7,7 +7,6 @@
 
 use std::{
     collections::BTreeMap,
-    io::Read,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -27,8 +26,6 @@ use crate::{
 
 const MAX_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 const BROADCAST_CAPACITY: usize = 32;
-
-pub type AssetBody = Box<dyn Read + Send>;
 
 pub(crate) struct MediaHub {
     main_camera: Option<Arc<CameraFeed>>,
@@ -90,19 +87,12 @@ impl MediaHub {
             let Some(asset) = self
                 .model
                 .as_deref()
-                .and_then(|model| model.asset(asset_path, deadline))
+                .and_then(|model| model.asset(asset_path))
             else {
                 return ResponseAction::Reply(problem(404, "This preview asset is unavailable."));
             };
             return ResponseAction::Reply(match asset {
-                Ok((content_type, mut body, size)) => {
-                    let mut bytes = Vec::with_capacity(size);
-                    if body.read_to_end(&mut bytes).is_ok() {
-                        reply(200, content_type, bytes)
-                    } else {
-                        problem(503, "Could not read the preview asset.")
-                    }
-                }
+                Ok((content_type, bytes)) => reply(200, content_type, bytes),
                 Err(error) => {
                     eprintln!("Open robot preview asset: {error:#}");
                     problem(503, "Could not open the preview asset.")
@@ -112,12 +102,8 @@ impl MediaHub {
         ResponseAction::Reply(problem(404, "This media route is unavailable."))
     }
 
-    pub(crate) fn model(&self) -> Option<&Model> {
-        self.model.as_deref()
-    }
-
-    pub(crate) fn main_health(&self) -> Option<Value> {
-        self.main_camera.as_ref().map(|f| f.health())
+    pub(crate) fn probe_main_health(&self, deadline: Instant) -> Option<Value> {
+        self.main_camera.as_ref().map(|f| f.probe_health(deadline))
     }
 
     pub(crate) fn has_camera(&self) -> bool {
@@ -128,6 +114,16 @@ impl MediaHub {
         self.main_camera
             .as_ref()
             .and_then(|feed| feed.state.lock().ok().and_then(|s| s.format))
+    }
+
+    pub(crate) fn camera_supports_jpeg_snapshot(&self, probe_deadline: Instant) -> bool {
+        let Some(feed) = self.main_camera.as_ref() else {
+            return false;
+        };
+        if let Some(format) = self.camera_format() {
+            return format == Format::Mjpeg;
+        }
+        feed.probe_format(probe_deadline) == Some(Format::Mjpeg)
     }
 
     pub(crate) fn snapshot_jpeg_base64(&self, deadline: Instant) -> Option<String> {
@@ -180,6 +176,21 @@ struct FeedState {
     bitrate_kbps: f64,
 }
 
+impl FeedState {
+    fn reset_disconnected(&mut self) {
+        self.latest = None;
+        self.connected = false;
+        self.format = None;
+        self.width = 0;
+        self.height = 0;
+        self.fps = 0.0;
+        self.bitrate_kbps = 0.0;
+        self.fmp4_init = None;
+        self.fmp4_codec = None;
+        self.fmp4_init_gen = 0;
+    }
+}
+
 pub(crate) struct CameraFeed {
     state: Arc<Mutex<FeedState>>,
     changed: Arc<Condvar>,
@@ -204,11 +215,7 @@ impl CameraFeed {
                 {
                     let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                     if !is_active(&guard) {
-                        guard.latest = None;
-                        guard.connected = false;
-                        guard.fmp4_init = None;
-                        guard.fmp4_codec = None;
-                        guard.fmp4_init_gen = 0;
+                        guard.reset_disconnected();
                         drop(worker_changed.wait_while(guard, |s| !is_active(s)));
                         continue;
                     }
@@ -230,6 +237,7 @@ impl CameraFeed {
                         guard.window_start = Some(Instant::now());
                         guard.window_frames = 0;
                         guard.window_bytes = 0;
+                        worker_changed.notify_all();
                     }
                     while current() {
                         let deadline = Instant::now()
@@ -310,11 +318,7 @@ impl CameraFeed {
                 })();
                 {
                     let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.latest = None;
-                    guard.connected = false;
-                    guard.fmp4_init = None;
-                    guard.fmp4_codec = None;
-                    guard.fmp4_init_gen = 0;
+                    guard.reset_disconnected();
                     guard.generation = guard.generation.wrapping_add(1);
                     worker_changed.notify_all();
                 }
@@ -332,10 +336,48 @@ impl CameraFeed {
         })
     }
 
+    fn has_live_frame(&self, guard: &FeedState) -> bool {
+        guard
+            .latest
+            .as_ref()
+            .is_some_and(|(at, frame)| at.elapsed() < self.timeout && !frame.payload.is_empty())
+    }
+
+    fn wait_for<F>(&self, deadline: Instant, ready: F) -> std::sync::MutexGuard<'_, FeedState>
+    where
+        F: Fn(&FeedState) -> bool,
+    {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.viewed = Some(Instant::now());
+        self.changed.notify_all();
+        if !ready(&guard) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                let (g, _) = self
+                    .changed
+                    .wait_timeout_while(guard, wait, |s| !ready(s))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+        }
+        guard
+    }
+
+    fn probe_format(&self, deadline: Instant) -> Option<Format> {
+        self.wait_for(deadline, |s| s.format.is_some()).format
+    }
+
+    fn probe_health(&self, deadline: Instant) -> Value {
+        drop(self.wait_for(deadline, |s| s.connected && self.has_live_frame(s)));
+        self.health()
+    }
+
     fn health(&self) -> Value {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let has_frame = guard.connected && self.has_live_frame(&guard);
         json!({
             "connected": guard.connected,
+            "has_frame": has_frame,
             "codec": guard.format.map(Format::name),
             "rfc6381_codec": guard.fmp4_codec,
             "width": guard.width,
@@ -351,24 +393,8 @@ impl CameraFeed {
     }
 
     fn snapshot(&self, deadline: Instant) -> Option<Arc<CameraFrame>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.viewed = Some(Instant::now());
-        self.changed.notify_all();
-        if let Some((arrived, frame)) = &state.latest
-            && arrived.elapsed() < self.timeout
-        {
-            return Some(Arc::clone(frame));
-        }
-        let before = state.generation;
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
-            return None;
-        }
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, wait, |current| current.generation == before)
-            .unwrap_or_else(|e| e.into_inner());
-        let (arrived, frame) = state.latest.as_ref()?;
+        let guard = self.wait_for(deadline, |s| self.has_live_frame(s));
+        let (arrived, frame) = guard.latest.as_ref()?;
         (arrived.elapsed() < self.timeout).then(|| Arc::clone(frame))
     }
 
