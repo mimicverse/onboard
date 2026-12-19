@@ -1,12 +1,5 @@
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
-/operator-client/target/
-/operator-console/target/
 /realtime-relay/target/
 /realtime-wire/target/
-/recorder/target/
-/task-client/target/
-/task-query/target/
-/tests/control-sdk-peer/target/
-/tests/sdk-consumer/target/

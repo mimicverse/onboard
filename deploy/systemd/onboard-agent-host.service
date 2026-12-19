@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[Unit]
+Description=Onboard v0.6.0 Isolated Embodied Agent Host (DeepSeek Harness + Cordis)
+After=network-online.target robot-app.service
+Wants=network-online.target robot-app.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=onboard-agent
+Group=onboard-agent-ipc
+AllowedCPUs=0-3
+CPUQuota=150%
+MemoryMax=512M
+Nice=10
+StateDirectory=onboard/agent-state
+StateDirectoryMode=0700
+Environment=ONBOARD_AGENT_CONFIG=/etc/onboard/agent-config.json
+Environment=ONBOARD_AGENT_SOCK=/run/onboard-app/agent.sock
+Environment=ONBOARD_AGENT_STATE_DIR=/var/lib/onboard/agent-state
+ExecStart=/opt/onboard/current/agent-host/bin/node /opt/onboard/current/agent-host/src/start.mjs
+Restart=on-failure
+RestartSec=2s
+
+# Strict least-privilege isolation: zero inbound ports, zero HAL/Core/Media/recordings access.
+PrivateDevices=yes
+DevicePolicy=closed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+InaccessiblePaths=-/run/onboard-hal -/run/onboard-core -/run/onboard-media -/var/lib/onboard/recordings
+LoadCredential=llm-api-token:/etc/onboard/credentials/llm-api-token
+ReadOnlyPaths=/opt/onboard/current/agent-host -/etc/onboard/agent-config.json
+ReadWritePaths=/var/lib/onboard/agent-state -/run/onboard-app
+
+[Install]
+WantedBy=multi-user.target

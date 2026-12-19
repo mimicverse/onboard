@@ -3,17 +3,17 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Contributing to Onboard, Robot Control and Skill Execution
+# Contributing
 
 <a id="contributing-to-onboard"></a>
 
-Use this guide for changes to Onboard, Robot Control or Skill Execution. Report a bug in the repository that owns the behavior. Include the Onboard release or the tested commits, your platform and configuration, the steps to reproduce, the expected result and what you observed.
+Applies to the GPL-3.0-only components listed in [Suite Topology](README.md#suite-topology). File issues in the owning repository with the release or commit SHA, platform/config, reproduction steps, and expected vs. observed behavior.
 
-## Submit a change
+## Pull Request Rules
 
-1. **Choose the repository.** For the Web Console, launcher or runtime package, use [Onboard](https://github.com/mimicverse/onboard). For motion policies and device commands, use [Robot Control](https://github.com/mimicverse/onboard-robot-control). For tasks, skills and their APIs, use [Skill Execution](https://github.com/mimicverse/onboard-skill-execution).
-2. **Branch from `main`.** Open pull requests against `main` containing only code, tests, data and documentation intended for public release under the repository’s license, with no secrets or private deployment details.
-3. **Send one focused commit.** Squash related edits before review. Describe the problem, show the change and tell the reviewer how to check it. For changes across repositories, link the companion PRs and name the exact revisions you tested together.
-4. **Request review on the tested revision.** Wait for CI checks and maintainer review. If the patch changes, rerun the affected checks and push the updated revision for re-review.
+1. **Pick the owning repo** from [Suite Topology](README.md#suite-topology) and branch from `main`.
+2. **Keep diffs public-safe**: include only code, tests, data, and docs intended for public GPL-3.0-only release—no secrets or private deployment details.
+3. **One focused commit per PR**: squash related edits, explain the change and verification steps, and link companion PRs with exact tested SHAs for cross-repo work.
+4. **Verify before review**: wait for CI and maintainer sign-off; rerun affected checks whenever the patch updates.
 
-Maintainers build from fixed commits on `main`, record each full revision and test the assembled runtime. Use the matching [Onboard Release](https://github.com/mimicverse/onboard/releases) for downloads, the source input manifest and build instructions across all three repositories.
+Official `v0.6.0` SDK crate archives, `SHA256SUMS`, and release notes are published in [Onboard Releases](https://github.com/mimicverse/onboard/releases).

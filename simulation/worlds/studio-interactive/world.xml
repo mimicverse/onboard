@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 mimicverse.ai -->
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<mujoco model="studio_interactive">
+  <asset>
+    <texture
+      name="studio_skybox"
+      type="skybox"
+      builtin="gradient"
+      rgb1="0.35 0.40 0.49"
+      rgb2="0.24 0.27 0.33"
+      width="512"
+      height="512"
+    />
+    <texture
+      name="studio_floor_tex"
+      type="2d"
+      builtin="checker"
+      rgb1="0.27 0.29 0.35"
+      rgb2="0.34 0.37 0.44"
+      mark="edge"
+      markrgb="0.50 0.54 0.63"
+      width="512"
+      height="512"
+    />
+    <material
+      name="studio_floor_mat"
+      texture="studio_floor_tex"
+      texuniform="true"
+      texrepeat="1 1"
+      reflectance="0.0"
+      specular="0.06"
+      shininess="0.15"
+    />
+    <material
+      name="ball_mat"
+      rgba="0.90 0.38 0.22 1"
+      specular="0.45"
+      shininess="0.60"
+      reflectance="0.05"
+    />
+    <material
+      name="box_mat"
+      rgba="0.24 0.64 0.72 1"
+      specular="0.25"
+      shininess="0.35"
+    />
+    <material
+      name="cylinder_mat"
+      rgba="0.86 0.68 0.24 1"
+      specular="0.30"
+      shininess="0.40"
+    />
+    <material
+      name="curb_mat"
+      rgba="0.48 0.52 0.60 1"
+      specular="0.15"
+      shininess="0.25"
+    />
+  </asset>
+
+  <visual>
+    <headlight
+      ambient="0.22 0.22 0.24"
+      diffuse="0.20 0.20 0.22"
+      specular="0.06 0.06 0.06"
+    />
+    <rgba fog="0.24 0.27 0.33 1"/>
+    <map fogstart="3.0" fogend="12.0"/>
+  </visual>
+
+  <worldbody>
+    <light
+      name="studio_key_light"
+      type="directional"
+      pos="1.5 -1.0 3.5"
+      dir="-0.3 0.2 -1.0"
+      diffuse="0.56 0.56 0.58"
+      specular="0.12 0.12 0.12"
+      ambient="0.18 0.18 0.20"
+      castshadow="false"
+    />
+    <light
+      name="studio_fill_light"
+      type="directional"
+      pos="-1.8 1.5 2.2"
+      dir="0.45 -0.35 -0.8"
+      diffuse="0.24 0.24 0.26"
+      specular="0.06 0.06 0.06"
+      ambient="0.10 0.10 0.11"
+      castshadow="false"
+    />
+
+    <geom
+      name="studio_axis_x"
+      type="box"
+      pos="0.275 0.0 0.0006"
+      size="0.275 0.004 0.0006"
+      rgba="0.82 0.38 0.42 1"
+      group="2"
+      contype="0"
+      conaffinity="0"
+    />
+    <geom
+      name="studio_axis_y"
+      type="box"
+      pos="0.0 0.275 0.0006"
+      size="0.004 0.275 0.0006"
+      rgba="0.32 0.72 0.64 1"
+      group="2"
+      contype="0"
+      conaffinity="0"
+    />
+
+    <body name="ball" pos="0.90 0.25 0.09">
+      <freejoint name="ball_joint"/>
+      <inertial pos="0 0 0" mass="0.35" diaginertia="0.001134 0.001134 0.001134"/>
+      <geom
+        name="ball_geom"
+        type="sphere"
+        size="0.09"
+        material="ball_mat"
+        condim="4"
+        friction="0.60 0.005 0.0005"
+        contype="3"
+        conaffinity="3"
+      />
+    </body>
+
+    <body name="box" pos="0.95 -0.35 0.08">
+      <freejoint name="box_joint"/>
+      <inertial pos="0 0 0" mass="0.60" diaginertia="0.002560 0.002560 0.002560"/>
+      <geom
+        name="box_geom"
+        type="box"
+        size="0.08 0.08 0.08"
+        material="box_mat"
+        friction="0.70 0.005 0.0005"
+        contype="3"
+        conaffinity="3"
+      />
+    </body>
+
+    <body name="cylinder" pos="1.20 0.55 0.10">
+      <freejoint name="cylinder_joint"/>
+      <inertial pos="0 0 0" mass="0.45" diaginertia="0.0018403 0.0018403 0.0006806"/>
+      <geom
+        name="cylinder_geom"
+        type="cylinder"
+        size="0.055 0.10"
+        material="cylinder_mat"
+        friction="0.65 0.005 0.0005"
+        contype="3"
+        conaffinity="3"
+      />
+    </body>
+
+    <body name="obstacle_curb" pos="1.60 0.0 0.03">
+      <geom
+        name="obstacle_curb_geom"
+        type="box"
+        size="0.09 0.45 0.03"
+        material="curb_mat"
+        friction="0.80 0.005 0.0005"
+        contype="3"
+        conaffinity="3"
+      />
+    </body>
+  </worldbody>
+</mujoco>

@@ -3,25 +3,25 @@
 
 [package]
 name = "onboard-realtime-relay"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.93"
-license = "GPL-3.0-only"
-repository = "https://github.com/mimicverse/onboard"
-description = "Isolated WebSocket realtime voice relay for Onboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stateless isolated TLS/WSS + 0600 credential proxy for Onboard Realtime Voice"
 publish = false
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-getrandom = "0.4"
 libc = "0.2"
-onboard-realtime-wire = { path = "../realtime-wire" }
-ring = "0.17"
+onboard-hardware-sdk.workspace = true
+onboard-realtime-wire.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 

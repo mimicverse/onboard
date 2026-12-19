@@ -1,0 +1,347 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="console-instance" content="<!-- console-instance -->">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Onboard Studio (<!-- app-version -->)</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-panels.css">
+  <link rel="stylesheet" href="/console-telemetry.css">
+  <script type="module" src="/js/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-left">
+      <a class="brand-mark" href="/">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="wordmark">Onboard</span>
+      </a>
+
+      <details id="target-picker" class="topbar-popover">
+        <summary class="popover-trigger target-trigger" title="Switch target host">
+          <span id="connection-dot" class="status-dot" data-state="checking" aria-hidden="true"></span>
+          <span class="backend-tag"><!-- backend --></span>
+          <span id="target-address" class="mono-num"></span>
+          <span id="connection" class="sr-only" role="status" data-state="checking">Connecting</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </summary>
+        <div id="target-form" class="popover-card">
+          <div class="popover-head">
+            <span class="popover-title">Target host</span>
+          </div>
+          <div class="target-presets" id="target-list"></div>
+          <form id="target-connect-form" class="target-connect-form">
+            <label for="target-url-input">Host address</label>
+            <div class="inline-field">
+              <input id="target-url-input" type="text" placeholder="http://robot.local:8088" autocomplete="off">
+              <button type="submit">Connect</button>
+            </div>
+            <p id="target-error" class="field-hint error-text" hidden></p>
+          </form>
+        </div>
+      </details>
+    </div>
+
+    <div class="connection-bar">
+      <button id="power-health-pill" class="system-pill mono-num" type="button" title="View power and actuator diagnostics" hidden></button>
+      <button id="system-health-pill" class="system-pill mono-num" type="button" title="View host diagnostics" hidden></button>
+      <button id="emergency-stop" class="estop-button" type="button" data-estop-state="ready" title="Emergency stop">E-Stop</button>
+    </div>
+  </header>
+
+  <p id="console-reload" class="reload-banner" role="alert" hidden>Onboard restarted. Reload this tab.</p>
+
+  <main class="studio-shell">
+    <div class="operator-workspace">
+      <section class="viewport" aria-label="Robot 3D view">
+        <div class="robot-stage">
+          <canvas id="robot-canvas" data-scene-mode="<!-- scene-mode -->" data-scene-interactive="<!-- scene-interactive -->" data-scene-module="<!-- scene-module -->" width="900" height="560" tabindex="0" aria-label="Robot 3D view" hidden></canvas>
+
+          <div class="stage-hud-top">
+            <div class="hud-pill">
+              <span id="robot-status" class="hud-label" role="status">Initializing 3D…</span>
+              <span class="hud-sep" aria-hidden="true"></span>
+              <span id="robot-height" class="hud-metric mono-num">Z —</span>
+            </div>
+            <div id="robot-tactile-badge" class="hud-pill hud-tactile mono-num" role="status" hidden></div>
+            <div id="robot-joint-alert" class="hud-pill hud-joint-alert mono-num" role="status" hidden></div>
+          </div>
+
+          <div class="stage-hud-bottom">
+            <div class="view-tools" role="group" aria-label="3D camera controls">
+              <button id="robot-zoom-out" type="button" class="secondary icon-tool" aria-label="Zoom out" title="Zoom out" disabled>−</button>
+              <button id="robot-zoom-in" type="button" class="secondary icon-tool" aria-label="Zoom in" title="Zoom in" disabled>+</button>
+              <span class="tool-divider" aria-hidden="true"></span>
+              <button id="robot-turn" type="button" class="secondary" aria-pressed="false" title="Toggle camera orbit" disabled>Orbit</button>
+              <button id="robot-follow" type="button" class="secondary" aria-pressed="true" title="Follow robot position" hidden>Follow</button>
+              <button id="view-contacts" type="button" class="secondary" aria-pressed="true" title="Toggle contact indicators" hidden>Contacts</button>
+              <span class="tool-divider" aria-hidden="true"></span>
+              <button id="robot-fit" type="button" class="secondary" title="Reset camera view" disabled>Reset view</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="operation-panels" data-configured="true" aria-label="Studio inspector">
+        <div class="inspector-header">
+          <nav class="inspector-tabs" role="tablist" aria-label="Inspector sections">
+            <button type="button" class="tab-btn" role="tab" id="tab-joints" aria-controls="panel-joints" aria-selected="false" data-tab="joints">Joints</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-skills" aria-controls="panel-skills" aria-selected="true" data-tab="skills">Skills</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="false" data-tab="agent">Agent</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-tools" aria-controls="panel-tools" aria-selected="false" data-tab="tools">Tools</button>
+          </nav>
+        </div>
+
+        <div class="inspector-scroll">
+          <!-- LAYER 1: JOINTS -->
+          <div id="panel-joints" class="tab-panel" role="tabpanel" aria-labelledby="tab-joints" hidden>
+            <section id="control" class="section" aria-labelledby="control-title">
+              <div class="section-head">
+                <h2 id="control-title">Body joints</h2>
+                <button id="release-current" type="button" class="ghost-btn" hidden>Release torque</button>
+              </div>
+              <div id="joint-control">
+                <select id="jog-joint" aria-label="Select joint axis" disabled><option value="">Waiting for telemetry…</option></select>
+                <div id="jog-motor-details" hidden>
+                  <div class="channel-row">
+                    <label for="jog-position">Position <output id="jog-value" class="mono-num">—</output></label>
+                    <input id="jog-position" type="range" step="0.5" disabled>
+                  </div>
+                  <div class="jog-range-row">
+                    <span class="meta-text">Range</span>
+                    <span id="jog-range" class="meta-text mono-num">—</span>
+                  </div>
+                  <div id="jog-health-row" class="jog-range-row" hidden>
+                    <span class="meta-text">Motor</span>
+                    <span id="jog-health" class="meta-text mono-num">—</span>
+                  </div>
+                </div>
+              </div>
+              <p id="control-status" class="status-line" role="status" hidden></p>
+            </section>
+
+            <section class="section" aria-labelledby="gimbal-title">
+              <div class="section-head">
+                <h2 id="gimbal-title">Head gimbal</h2>
+                <span id="observation-gimbal-state" class="status" data-state="idle">Standby</span>
+              </div>
+              <div id="gimbal-control" class="gimbal-btn-grid">
+                <button id="gimbal-home" type="button" disabled>Home</button>
+                <button id="gimbal-calibrate" type="button" class="secondary" disabled>Calibrate</button>
+                <button id="gimbal-stop" type="button" class="secondary" disabled>Stop</button>
+              </div>
+              <select id="gimbal-axis" aria-label="Select gimbal axis" disabled><option value="">Waiting for telemetry…</option></select>
+              <div id="gimbal-axis-details" hidden>
+                <div class="channel-row">
+                  <label for="gimbal-position">Position <output id="gimbal-value" class="mono-num">—</output></label>
+                  <input id="gimbal-position" type="range" step="0.5" disabled>
+                </div>
+                <div class="jog-range-row">
+                  <span class="meta-text">Range</span>
+                  <span id="gimbal-range" class="meta-text mono-num">—</span>
+                </div>
+              </div>
+            </section>
+
+            <section class="section" aria-labelledby="feedback-title">
+              <div class="section-head">
+                <h2 id="feedback-title">Telemetry</h2>
+                <div class="scope-head-right">
+                  <span id="observation-status" class="status" role="status" data-state="checking">Connecting</span>
+                  <button id="scope-collapse" type="button" class="ghost-btn" aria-expanded="true" aria-controls="scope-body">Hide</button>
+                </div>
+              </div>
+
+              <div id="scope-body" class="scope-body">
+                <div class="scope-toolbar">
+                  <details id="scope-signals-dropdown" class="scope-compare-menu">
+                    <summary id="scope-signals-summary">Signals ▾</summary>
+                    <div class="scope-compare-list">
+                      <input id="scope-signals-filter" class="scope-filter-input" type="search" placeholder="Filter signals…" autocomplete="off">
+                      <div id="scope-signals-list" class="scope-signals-items"></div>
+                    </div>
+                  </details>
+                  <div class="scope-tools" role="group" aria-label="Chart actions">
+                    <button id="scope-pause" type="button" class="ghost-btn" aria-pressed="false" title="Pause or resume live stream">Live</button>
+                    <button id="scope-autoy" type="button" class="ghost-btn" aria-pressed="true" title="Auto-scale Y axis">Auto Y</button>
+                    <button id="scope-zoom-in" type="button" class="ghost-btn" title="Zoom in time axis">+</button>
+                    <button id="scope-zoom-out" type="button" class="ghost-btn" title="Zoom out time axis">−</button>
+                    <button id="scope-fit" type="button" class="ghost-btn" title="Reset zoom and follow live">Fit</button>
+                    <button id="scope-clear" type="button" class="ghost-btn" title="Clear buffered history">Clear</button>
+                    <button id="scope-csv" type="button" class="ghost-btn" title="Export visible range to CSV">CSV</button>
+                  </div>
+                </div>
+
+                <div id="scope-card" class="scope-card" title="Drag to pan · Shift+drag for box zoom · Scroll wheel for X zoom (Y-axis or Alt+wheel for Y zoom) · Double-click to fit">
+                  <canvas id="scope-canvas" class="scope-canvas" aria-label="Interactive telemetry time-series chart"></canvas>
+                  <pre id="scope-tooltip" class="scope-tooltip mono-num" hidden></pre>
+                  <div id="scope-resize" class="scope-resize-handle" title="Drag to resize chart height"></div>
+                </div>
+                <div id="scope-legend" class="scope-legend" aria-live="off"></div>
+                <p class="scope-hint" title="Drag to pan · Shift+drag for box zoom · Scroll wheel for X zoom (Y-axis or Alt+wheel for Y zoom) · Double-click to fit">Drag to pan · Wheel / Shift+drag to zoom · Double-click to fit</p>
+              </div>
+
+              <details class="section-details">
+                <summary id="observation-axes-summary">All axes</summary>
+                <p id="observation-count" class="meta-text"></p>
+                <ul id="observation-joints" class="joint-list mono-num"></ul>
+              </details>
+            </section>
+          </div>
+
+          <!-- LAYER 2: SKILLS -->
+          <div id="panel-skills" class="tab-panel" role="tabpanel" aria-labelledby="tab-skills">
+            <section class="section" id="skill-panel" aria-labelledby="skill-title">
+              <div class="section-head">
+                <h2 id="skill-title">Skill</h2>
+                <span id="skill-phase-pill" class="status" data-state="idle">Standby</span>
+              </div>
+
+              <select id="skill-select" aria-label="Select skill" disabled></select>
+              <p id="skill-experimental-note" class="inline-alert tone-warn" role="status" hidden></p>
+
+              <div class="skill-actions" id="skill-actions">
+                <button id="skill-start" type="button" disabled>Start</button>
+                <button id="skill-stop" class="stop-btn" type="button" hidden disabled>Stop</button>
+                <button id="skill-cancel" class="secondary" type="button" hidden disabled>Release torque</button>
+                <button id="pose-prepare" class="secondary" type="button" data-prepare-url="/api/skills/prepare-pose" disabled>Prepare pose</button>
+              </div>
+
+              <p id="skill-status" class="status-line" role="status" hidden></p>
+              <p id="skill-error" class="status-line" role="alert" hidden></p>
+              <p id="skill-eval" class="status-line mono-num" role="status" hidden></p>
+
+              <div id="skill-input" class="velocity-block" tabindex="0" hidden>
+                <div class="section-head">
+                  <h3>Controls</h3>
+                  <div class="velocity-head-right">
+                    <span id="skill-input-status" class="meta-text mono-num" role="status"></span>
+                    <button id="skill-input-zero" type="button" class="ghost-btn" title="Zero rate controls" disabled>Zero</button>
+                  </div>
+                </div>
+                <div id="skill-input-channels" class="channel-list"></div>
+                <p id="skill-input-keys" class="hotkey-hint"></p>
+              </div>
+            </section>
+          </div>
+
+          <!-- LAYER 3: AGENT (Multimodal Voice + Vision Inputs) -->
+          <div id="panel-agent" class="tab-panel" role="tabpanel" aria-labelledby="tab-agent" hidden>
+            <section id="assistant" class="section" aria-labelledby="assistant-title">
+              <div class="section-head">
+                <h2 id="assistant-title">Agent</h2>
+                <span id="agent-state-pill" class="status" data-state="idle">Offline</span>
+              </div>
+
+              <button id="voice-open" class="full-width-btn" type="button" aria-pressed="false">Connect</button>
+              <button id="agent-release-operator" class="secondary full-width-btn" type="button" hidden>Return control to agent</button>
+              <p id="voice-status" class="status-line" role="status" hidden></p>
+            </section>
+
+            <section class="section" aria-labelledby="agent-channels-title">
+              <div class="section-head">
+                <h2 id="agent-channels-title">Devices</h2>
+              </div>
+              <div class="permission-list">
+                <label class="perm-row">
+                  <span class="perm-copy"><strong>Microphone</strong><small>Send voice input to agent</small></span>
+                  <input id="voice-chip-mic" type="checkbox" class="switch">
+                </label>
+                <label class="perm-row">
+                  <span class="perm-copy"><strong>Speaker</strong><small>Play spoken agent replies</small></span>
+                  <input id="voice-chip-speaker" type="checkbox" class="switch">
+                </label>
+                <label class="perm-row">
+                  <span class="perm-copy"><strong>Camera</strong><small>Share head camera view with agent</small></span>
+                  <input id="voice-chip-vision" type="checkbox" class="switch">
+                </label>
+              </div>
+            </section>
+
+            <section id="voice-session-box" class="section" aria-labelledby="agent-chat-title" hidden>
+              <div class="section-head">
+                <h2 id="agent-chat-title">Conversation</h2>
+                <div class="voice-head-actions">
+                  <button id="voice-clear-history" type="button" class="ghost-btn" title="Clear conversation history">Clear</button>
+                  <button id="audio-flush" type="button" class="ghost-btn" title="Stop current audio playback">Stop audio</button>
+                </div>
+              </div>
+              <p id="audio-status" class="meta-text" hidden></p>
+              <div class="voice-box">
+                <div id="voice-history" class="voice-history" role="log" aria-live="polite" aria-relevant="additions text"></div>
+                <form id="voice-text-form" class="voice-text-row">
+                  <input id="voice-text-input" type="text" placeholder="Tell the agent what to do…" autocomplete="off" disabled>
+                  <button id="voice-text-send" class="secondary" type="submit" disabled>Send</button>
+                </form>
+              </div>
+            </section>
+          </div>
+
+          <!-- LAYER 4: TOOLS (Recorder, Replay & Host Diagnostics) -->
+          <div id="panel-tools" class="tab-panel" role="tabpanel" aria-labelledby="tab-tools" hidden>
+            <section id="recorder" class="section" aria-labelledby="recorder-title">
+              <div class="section-head">
+                <h2 id="recorder-title">MCAP recorder</h2>
+                <span id="recorder-schema" class="meta-text mono-num"></span>
+              </div>
+              <form id="recorder-form">
+                <input id="recording-id" type="text" autocomplete="off" placeholder="Session ID (optional)">
+                <details id="recorder-tracks-picker" class="tracks-dropdown">
+                  <summary id="recorder-tracks-summary">Tracks ▾</summary>
+                  <div id="recorder-tracks-list" class="tracks-checklist"></div>
+                </details>
+                <div class="recorder-actions">
+                  <button id="recording-start" type="submit">Record</button>
+                  <button id="recording-stop" type="submit" class="secondary">Stop</button>
+                  <button id="recording-inspect" type="submit" class="secondary">Inspect</button>
+                  <button id="recording-playback-check" type="submit" class="secondary">Preflight</button>
+                  <button id="recording-playback" type="submit" hidden>Play</button>
+                  <button id="recording-release" type="button" class="secondary" hidden>Release torque</button>
+                </div>
+              </form>
+              <p id="recording-state" class="status-line" role="status" hidden></p>
+              <pre id="recording-summary" class="code-box" hidden></pre>
+            </section>
+
+            <section id="system-telemetry" class="section" aria-labelledby="host-health-title">
+              <div class="section-head">
+                <h2 id="host-health-title">Host diagnostics</h2>
+                <a class="ghost-link" href="/setup">Hardware verification →</a>
+              </div>
+              <pre id="system-summary" class="code-box mono-num">Waiting for host telemetry…</pre>
+              <pre id="latency-summary" class="code-box mono-num" hidden></pre>
+              <pre id="tactile-summary" class="code-box mono-num" hidden></pre>
+              <div id="robot-pose-details" class="diag-row" hidden>
+                <span class="meta-text">Telemetry sync</span>
+                <span id="robot-sample" class="meta-text mono-num"></span>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Docked Head Camera Monitor (anchored cleanly inside inspector, never blocks 3D stage) -->
+        <section class="camera-dock" aria-label="Head camera monitor">
+          <div class="camera-dock-bar">
+            <span class="camera-dock-title">
+              <span id="camera-live-dot" class="status-dot" data-state="idle"></span>
+              <span>Head camera</span>
+            </span>
+            <div class="camera-dock-actions">
+              <span id="camera-status" class="meta-text mono-num"></span>
+              <button id="camera-toggle" type="button" class="ghost-btn camera-dock-toggle" aria-pressed="false">Show</button>
+            </div>
+          </div>
+          <div id="camera-frame" class="camera-dock-viewport" hidden>
+            <canvas id="camera-preview-canvas" width="640" height="480"></canvas>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

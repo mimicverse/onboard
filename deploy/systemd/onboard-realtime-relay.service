@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[Unit]
+Description=Onboard v0.6.0 Isolated Realtime Cloud Voice Relay
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/onboard/relay-config.json
+ConditionPathExists=/etc/onboard/credentials/realtime-api-token
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=onboard-relay
+Group=onboard-ipc
+SupplementaryGroups=onboard-ipc
+RuntimeDirectory=onboard-relay
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0750
+ExecStart=/opt/onboard/current/bin/onboard-realtime-relay serve --config /etc/onboard/relay-config.json --enforce-distinct-uid
+Restart=on-failure
+RestartSec=2s
+
+# Hardened least-privilege isolation: zero device nodes, 0 HAL/Core/recordings access, 0600 credential only.
+PrivateDevices=yes
+DevicePolicy=closed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0007
+
+LoadCredential=realtime-api-token:/etc/onboard/credentials/realtime-api-token
+ReadOnlyPaths=/etc/onboard/relay-config.json
+ReadWritePaths=/run/onboard-relay
+
+[Install]
+WantedBy=multi-user.target

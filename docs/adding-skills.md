@@ -3,61 +3,73 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Adding or replacing a skill in Onboard
+# Adding Skills & Deploying Board Releases (`v0.6.0`)
 
-Onboard separates motion execution into three orthogonal layers so policy iteration and new same-protocol skills require zero Robot Control or Skill Runtime code changes:
+Adding or updating a same-protocol skill requires zero changes to `robot-core` or `robot-app`: `robot-core` executes skill-agnostic admission (`EntryGate`), `policy_io_contract.json` bindings, CAS `StartIntent`, and settling, while `robot-app` loads verified `.skill` catalogs directly in-process via `onboard-skill-sdk`.
 
-1. **Generic execution primitives (`onboard-robot-control`)**: skill-agnostic admission (`EntryGate`), `manifest.json`-driven observation delays and action-history reset, and terminal rules (`endpoint_hold`, `receiver_handoff`, `fixed_pose`).
-2. **Versioned policy contracts (routed by `manifest.json` `contract`)**:
-   - `onboard-walk-78x23-v1` — continuous velocity-commanded 78×23 policies.
-   - `onboard-transition-78x23-v1` — single-shot 78×23 posture transitions, either trajectory-guided (with `reference.json`) or self-contained zero-command (`command_semantics = "zero_command"`, `observation_units[5] = "unit,unit,unit"`).
-3. **Skill instances (data + config)**: `<mode>.onnx`, `<mode>.manifest.json`, optional `<mode>.entry_poses.json`, and profile declarations.
+Each `.skill` bundle (`<skills_dir>/<skill_id>{,.skill}`) contains `manifest.pb`, `verification.pb`, `model.onnx`, `policy_io_contract.json`, and optional `entry_pose.json`, `reference.json`, and `control_profile.json` (defined by `onboard-skill-sdk`).
 
----
+## 1. Test Locally in MuJoCo Simulation
 
-## 1. Replace an existing skill model (1 step)
-
-You do **not** need to rebuild `skills/library.pb`, edit `profile.json`, or touch any hash tables during development and acceptance testing.
-
-1. Place the updated model and its single-source-of-truth manifest (containing `delay_actor_body_one_tick`, `delay_joint_velocity_one_tick`, and `reset`) into a directory using either layout:
-   - **Flat**: `<DIR>/<mode>.onnx`, `<DIR>/<mode>.manifest.json` (plus optional `<DIR>/<mode>.entry_poses.json`, `<DIR>/<mode>.reference.json`, or `<DIR>/reference.json`)
-   - **Nested**: `<DIR>/<mode>/model.onnx`, `<DIR>/<mode>/manifest.json` (plus optional `<DIR>/<mode>/entry_poses.json` or `<DIR>/<mode>/reference.json`)
-2. Launch Onboard directly with `--models-dir`:
+Pass a verified catalog directory (`library.pb`, `control-manifest.json`, `.skill` bundles, and matching unpacked `<skill_id>/` directories) via `--skills-dir`:
 
 ```sh
-python3.12 simulation/launch.pyc --pose <pose> --models-dir <DIR>
+./target/release/sim-launch \
+  --world-mode interactive_sandbox \
+  --skills-dir <SKILLS_DIR> \
+  --mujoco-config <MUJOCO_CONFIG_JSON>
 ```
 
-The launcher stages your overridden files and runs the real Rust `check-world`, `check-policy`, and `check-config` contract checks before starting the simulation.
+`sim-launch` verifies every archive, emits policy specs into `robot-core.json`, extracts canonical reset poses for `sim-hald`, materializes `active-release.bin` (`OBAR` v1), and exposes the updated catalog dynamically in Web UI (`GET /api/skills/catalog`) and Voice (`/api/voice/ws`). See [World Modes and Viewport Actions](simulation.md#world-modes-and-viewport-actions) for **Prepare pose**, **Reset sim**, and **Reset view**.
 
----
+## 2. Board Deployment
 
-## 2. Add a new same-protocol 78×23 skill (0 Rust, 0 Wasm)
+### One-Command Board Deployment
 
-Adding a new posture-transition or recovery skill (for example `prone_to_quadrupedal` or `supine_to_quadrupedal`) reuses the existing Boolean posture Wasm module and requires only assets and profile configuration:
+`build/deploy_board.py` runs ARM64 cross-compilation, 5-layer Zero-Sim verification, packaging, release sealing, pre-commit `robot-core --check-config` gating, and atomic board apply over `ssh://` or `adb://`:
 
-1. **Stage policy assets** under `payload/models/<mode>/`:
-   - `model.onnx` — exports `command_semantics = "zero_command"` (or trajectory semantics), `default_joint_pos`, `default_root_quat`, `position_target_limits_rad`, and explicit `delay_actor_body_one_tick` / `delay_joint_velocity_one_tick`.
-   - `manifest.json` — matches the ONNX contract, observation delay flags, and protocol `reset` strategy (`entry_position_current_velocity_then_previous_target` for `onboard-transition-78x23-v1`; `zero_action_current_velocity_then_previous` for `onboard-walk-78x23-v1`).
-   - `entry_poses.json` *(optional)* — `{"schema_version": 1, "poses": [...]}` for multi-pose admission gates; omit to default to inline `entry.poses` or ONNX `default_joint_pos`.
-2. **Declare the Control mode** in `profile.json`:
-   - Add `<mode>` under `control.control.modes` with `entry` (`EntryGate`), `transition` (`tracking_angular_speed_rad_per_s` and optional `target_projected_gravity`, omitting `reference`/`direction` for self-contained zero-command policies), and `terminal` (`{"kind": "endpoint_hold", "settling": {...}}`).
-   - Add `<mode>` under `control.hardware.scenario.mode_actuation` (`kp_gain`, `kd_gain`, `delay_steps`, `vin`, and `contacts`).
-3. **Register the skill entry and action** in `profile.json` and `skills/library.pb`:
-   - Add the action to `motion_actions`, its binding to `skill.principals`, its method to `skill.task_methods`, and its entry to `skill.library.entries` reusing the existing Boolean posture Wasm artifact (`device_posture_transition` scope, `materials = []`).
-4. **Add an optional start pose** (`payload/<pose>.json` + 5-line `payload/start-profiles/<pose>/profile.json` with `"extends": "profile.json"`), then verify with `--pose <pose>` and `--models-dir <DIR>`.
+```sh
+python3 -B build/deploy_board.py \
+  --bsp-dir <BSP_DIR> \
+  --skills-dir <SKILLS_DIR> \
+  --target ssh://ops@robot-host.example \
+  --bootstrap
+```
 
----
+| Flag | Purpose |
+| --- | --- |
+| `--bsp-dir <DIR>` | Required board BSP source repository (or set `ONBOARD_BSP_DIR`). |
+| `--target ssh://user@host[:port]` / `adb://<serial>` | Target board transport. |
+| `--package-only --output-dir <DIR>` | Build, verify all 5 Zero-Sim layers, and stage archives offline without pushing. |
+| `--bootstrap` | Install BSP assets, systemd units, and sysusers, and disable specified legacy units (`--disable-service`). |
+| `--board-trial` | Project a board-trial `control-manifest.json` for formally passing non-reflex skills (add `--include-safety-reflex` or repeatable `--allow-unverified-skill <id>` if explicitly opted in). |
+| `--dry-run` | Validate and seal on the target board without mutating live services. |
 
-## 3. Sealed releases vs. development runs
+### Manual Seal & Atomic Apply (`onboard-deploy`)
 
-| Mode | Command | Verification |
-| --- | --- | --- |
-| Dev / acceptance (default) | `python3.12 simulation/launch.pyc [--models-dir DIR]` | Runs Rust `check-world`, `check-policy`, and `check-config` contract checks; skips release-seal evidence matching. |
-| Formal release (`--sealed`) | `python3.12 simulation/launch.pyc --sealed` | Verifies every installed file against top-level `SHA256SUMS` and runs full `check-motion-evidence` qualification. Cannot be combined with `--models-dir`. |
+Seal `active-release.bin` (`OBAR` v1) and board `robot-core.json` manually using regular non-symlink topology/limits files (e.g., `/etc/onboard/<board>/topology.json` and `/etc/onboard/<board>/limits.json`), the HAL daemon's `--check-config` calibration SHA-256 (`--calibration-sha256`, or `--calibration <PATH>`), the board's HAL service user (`--hal-user`), a strictly increasing `--revision` and `--catalog-generation`, and `--ort-library-path` whenever policies are non-empty. Update `active-release.bin` in `<RELEASE_DIR>/SHA256SUMS` before running `apply`:
 
----
+```sh
+onboard-deploy seal-release \
+  --topology /etc/onboard/<board>/topology.json \
+  --limits /etc/onboard/<board>/limits.json \
+  --calibration-sha256 <CAL_SHA256> \
+  --skills-dir /var/lib/onboard/skills \
+  --control-manifest /var/lib/onboard/skills/control-manifest.json \
+  --hal-user <HAL_USER> \
+  --ort-library-path /opt/onboard/lib/libonnxruntime.so \
+  --revision 2 \
+  --catalog-generation 2 \
+  --output-release /opt/onboard/releases/v0.6.0-r2/active-release.bin \
+  --output-core-config /etc/onboard/robot-core.json
 
-## 4. Extending to new policy paradigms
+# Refresh active-release.bin digest in SHA256SUMS before atomic apply:
+REL_SHA=$(sha256sum /opt/onboard/releases/v0.6.0-r2/active-release.bin | awk '{print $1}')
+grep -v '  active-release.bin$' /opt/onboard/releases/v0.6.0-r2/SHA256SUMS > /opt/onboard/releases/v0.6.0-r2/SHA256SUMS.tmp
+printf '%s  active-release.bin\n' "$REL_SHA" >> /opt/onboard/releases/v0.6.0-r2/SHA256SUMS.tmp
+mv -f /opt/onboard/releases/v0.6.0-r2/SHA256SUMS.tmp /opt/onboard/releases/v0.6.0-r2/SHA256SUMS
 
-New architectures (different observation/action shapes, history windows, or reflex preemption) do not modify existing `onboard-*-78x23-v1` contracts or skills: define a new versioned `contract` identifier (for example `onboard-<paradigm>-v1`) and register an independent contract adapter in `onboard-robot-control` without introducing skill-specific names into generic control primitives.
+sudo onboard-deploy apply --release-dir /opt/onboard/releases/v0.6.0-r2
+```
+
+Licensed under [GPL-3.0-only](../LICENSE).

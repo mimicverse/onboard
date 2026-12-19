@@ -1,0 +1,81 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="console-instance" content="<!-- console-instance -->">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hardware verification · Onboard Studio (<!-- app-version -->)</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-panels.css">
+  <script type="module" src="/js/setup.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-left">
+      <a class="brand-mark" href="/">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="wordmark">Onboard</span>
+      </a>
+      <h1>Hardware verification</h1>
+    </div>
+    <div class="connection-bar">
+      <span id="setup-connection" class="status" role="status" data-state="checking">Connecting</span>
+      <a class="setup-link" href="/">← Back to Studio</a>
+      <button id="emergency-stop" class="estop-button" type="button" data-estop-state="ready" title="Emergency stop">E-Stop</button>
+    </div>
+  </header>
+  <p id="console-reload" class="reload-banner" role="alert" hidden>Onboard restarted. Reload this tab.</p>
+  <main class="frame setup-grid">
+    <section class="panel" aria-labelledby="setup-readiness-title">
+      <div class="panel-heading">
+        <h2 id="setup-readiness-title">Readiness &amp; release</h2>
+        <button id="setup-selftest-run" class="secondary" type="button">Run self-test</button>
+      </div>
+      <p id="setup-active-release" class="source-detail mono-num">Waiting for active release…</p>
+      <ul id="setup-selftest-results" class="selftest-list" hidden></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="setup-imu-title">
+      <div class="panel-heading">
+        <h2 id="setup-imu-title">IMU level &amp; stationary check</h2>
+        <button id="setup-imu-check" class="secondary" type="button">Run level check</button>
+      </div>
+      <p class="source-detail">Passes when gravity tilt &lt; 2.0° and gyro norm &lt; 0.05 rad/s.</p>
+      <dl class="setup-checklist">
+        <div><dt>Gravity tilt</dt><dd id="setup-imu-tilt">—</dd></div>
+        <div><dt>Gyro norm</dt><dd id="setup-imu-gyro">—</dd></div>
+        <div><dt>Projected gravity</dt><dd id="setup-imu-gravity">—</dd></div>
+        <div><dt>IMU status</dt><dd id="setup-imu-gate" class="status" data-state="idle">Waiting</dd></div>
+      </dl>
+      <p id="setup-imu-result" class="status-line" role="status" hidden></p>
+    </section>
+
+    <section class="panel setup-wide" aria-labelledby="setup-joints-title">
+      <div class="panel-heading">
+        <h2 id="setup-joints-title">Joint direction &amp; center check (torque off)</h2>
+        <span id="setup-torque-badge" class="status" data-state="idle">Unknown</span>
+      </div>
+      <div class="setup-table-wrap">
+        <table class="sensor-table" aria-labelledby="setup-joints-title">
+          <thead>
+            <tr>
+              <th class="num-col">ID</th>
+              <th>Joint</th>
+              <th class="num-col">Position (°)</th>
+              <th>Torque</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="setup-joint-rows">
+            <tr><td colspan="5" class="meta-text">Waiting for joint telemetry…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

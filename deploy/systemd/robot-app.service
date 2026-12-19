@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[Unit]
+Description=Onboard v0.6.0 Robot App (sole ordinary motion submitter, control authority, agent UDS, UI, Voice, MCAP)
+Requires=onboard-deploy-verify.service
+After=onboard-deploy-verify.service
+After=network-online.target onboard-hal.service onboard-media.service robot-core.service onboard-realtime-relay.service
+Wants=onboard-hal.service onboard-media.service robot-core.service onboard-realtime-relay.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=onboard-app
+Group=onboard-agent-ipc
+SupplementaryGroups=onboard-ipc
+AllowedCPUs=0-3
+RuntimeDirectory=onboard-app
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0750
+StateDirectory=onboard/recordings onboard/state
+StateDirectoryMode=0750
+ExecStart=/opt/onboard/current/bin/robot-app --bind 0.0.0.0:8088 --hal-socket /run/onboard-hal/hal-rt.sock --expected-hal-user onboard-hal --media-socket /run/onboard-media/hal-media.sock --expected-media-user onboard-media --control-socket /run/onboard-core/control.sock --expected-core-user onboard-control --relay-socket /run/onboard-relay/relay.sock --agent-socket /run/onboard-app/agent.sock --expected-agent-user onboard-agent --active-release /var/lib/onboard/active-release.bin --skills-dir /var/lib/onboard/skills --topology /etc/onboard/topology.json --limits /etc/onboard/limits.json --recordings-dir /var/lib/onboard/recordings --state-dir /var/lib/onboard/state
+Restart=on-failure
+RestartSec=1s
+
+# Hardened least-privilege isolation: zero hardware device nodes; exposes 0660 agent.sock inside 0750 /run/onboard-app.
+PrivateDevices=yes
+DevicePolicy=closed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0027
+
+ReadOnlyPaths=/var/lib/onboard/active-release.bin /var/lib/onboard/skills /etc/onboard
+ReadWritePaths=/var/lib/onboard/recordings /var/lib/onboard/state /run/onboard-app -/run/onboard-core -/run/onboard-relay -/run/onboard-hal -/run/onboard-media
+
+[Install]
+WantedBy=multi-user.target

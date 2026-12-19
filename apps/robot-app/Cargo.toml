@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin Onboard v0.6.0 robot-app: sole ordinary motion submitter, direct App->HAL E-Stop, 3-layer MIT 3D, Voice WS/guard, in-process MCAP recorder"
+publish = false
+
+[[bin]]
+name = "robot-app"
+path = "src/main.rs"
+
+[features]
+default = ["simulation"]
+simulation = ["dep:onboard-sim-scenario"]
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+mcap = { version = "0.26", default-features = false }
+onboard-hardware-sdk = { workspace = true, features = ["serde"] }
+onboard-realtime-wire.workspace = true
+onboard-robot-control-sdk.workspace = true
+onboard-sim-scenario = { workspace = true, optional = true }
+onboard-skill-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-deploy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline atomic release deployer and rollback tool for Onboard v0.6.0"
+publish = false
+
+[[bin]]
+name = "onboard-deploy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+onboard-hardware-sdk.workspace = true
+onboard-robot-control-sdk.workspace = true
+onboard-skill-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

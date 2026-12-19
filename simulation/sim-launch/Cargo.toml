@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-sim-launch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust v0.6.0 isomorphic MuJoCo desktop simulation launcher and supervisor"
+
+[[bin]]
+name = "sim-launch"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+onboard-hardware-sdk.workspace = true
+onboard-robot-control-sdk.workspace = true
+onboard-sim-engine.workspace = true
+onboard-sim-mujoco.workspace = true
+onboard-skill-sdk.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

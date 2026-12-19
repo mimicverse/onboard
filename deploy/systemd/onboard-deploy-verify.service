@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[Unit]
+Description=Onboard v0.6.0 Offline Deploy Release Integrity Verification Gate
+DefaultDependencies=no
+After=local-fs.target
+Before=robot-core.service robot-app.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=onboard-app
+Group=onboard-ipc
+SupplementaryGroups=onboard-ipc
+ExecStart=/opt/onboard/current/bin/onboard-deploy verify
+
+# Hardened read-only verification gate: zero writes, zero network, zero devices.
+PrivateNetwork=yes
+PrivateDevices=yes
+DevicePolicy=closed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0027
+
+ReadOnlyPaths=/opt/onboard /var/lib/onboard
+
+[Install]
+WantedBy=multi-user.target
