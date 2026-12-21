@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "studio-interactive",
+  "mjcf": "world.xml",
+  "mjcf_sha256": "c931e85f6c37c93819a08dba47b313c91000e085408a56382eea0abd41788337",
+  "floor_material": "studio_floor_mat",
+  "assets": {}
+}

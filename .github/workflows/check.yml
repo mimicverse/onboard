@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
-name: Onboard
+name: Onboard v0.6.0
 on:
   push:
     branches: [main]
@@ -12,6 +12,14 @@ on:
         description: Onboard release tag supplying the four locked SDK archives
         required: false
         type: string
+      robot_control_ref:
+        description: Git ref of mimicverse/onboard-robot-control used to build robot-core for the 5-layer zero-sim gate
+        required: false
+        type: string
+      require_sim_tests:
+        description: Fail closed if MuJoCo simulation tests cannot run (REQUIRE_SIM_TESTS=1)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -20,7 +28,9 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
+    env:
+      REQUIRE_SIM_TESTS: ${{ inputs.require_sim_tests == true && '1' || '0' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -36,69 +46,58 @@ jobs:
           fi
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
-          node-version: "26.8.1"
-      - name: Fetch the locked SDK archives
+          node-version: "24"
+      - name: Install host media encoder tool (ffmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install locked agent-host dependencies
+        working-directory: apps/agent-host
+        run: npm ci --ignore-scripts
+      - name: Fetch, verify, and unpack the four locked SDK archives
         env:
           GH_TOKEN: ${{ github.token }}
-          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.5.0' }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.6.0' }}
         run: |
+          set -euo pipefail
           sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
           gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
-            --pattern 'onboard-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
-          (cd "$sdk_dir" && sha256sum onboard-*.crate | sort) > "$RUNNER_TEMP/consumed-sdk-sha256.txt"
+            --pattern 'onboard-*.crate' --pattern 'SHA256SUMS' -- "$ONBOARD_SDK_RELEASE_TAG"
+          python3 -B build/package_sdks.py unpack \
+            --sdk-dir "$sdk_dir" \
+            --dest target/inputs \
+            --write-cargo-config .cargo/config.toml \
+            --checksum-out "$RUNNER_TEMP/consumed-sdk-sha256.txt"
           cat "$RUNNER_TEMP/consumed-sdk-sha256.txt"
-          printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: consumed-sdk-sha256
           path: ${{ runner.temp }}/consumed-sdk-sha256.txt
           if-no-files-found: error
-      - name: Build paired Skill Execution read-only fixture host and Wasm
-        run: |
-          skill_commit=$(python3.12 -B -c 'import tomllib; print(tomllib.load(open("build/inputs/skill-execution.toml", "rb"))["source_commit"])')
-          skill_checkout="$RUNNER_TEMP/onboard-skill-execution"
-          git init "$skill_checkout"
-          git -C "$skill_checkout" fetch --depth 1 https://github.com/mimicverse/onboard-skill-execution.git "$skill_commit"
-          git -C "$skill_checkout" checkout --detach FETCH_HEAD
-          (
-            cd "$skill_checkout"
-            python3.12 -B ci/prepare.py
-            cargo fetch --manifest-path fixtures/read-only-host/Cargo.toml --locked
-            cargo build --manifest-path fixtures/read-only-host/Cargo.toml --locked --offline --release \
-              --bin read-only-fixture-host --target-dir "$RUNNER_TEMP/skill-host-target"
-            fixture_stage=$(mktemp -d "$RUNNER_TEMP/skill-fixture.XXXXXX")
-            mkdir -p "$fixture_stage"/{sdk,task-api}
-            cp fixtures/sdk-consumers/workspace.Cargo.toml.in "$fixture_stage/Cargo.toml"
-            cp -R fixtures/sdk-consumers/{Cargo.lock,client,skill} "$fixture_stage/"
-            cp rust-toolchain.toml "$fixture_stage/"
-            shopt -s nullglob
-            sdk_crates=("$ONBOARD_SDK_DIR"/onboard-skill-execution-sdk-*.crate)
-            task_crates=("$ONBOARD_SDK_DIR"/onboard-task-api-*.crate)
-            if [[ ${#sdk_crates[@]} != 1 || ${#task_crates[@]} != 1 ]]; then
-              echo "Expected one onboard-skill-execution-sdk and one onboard-task-api crate in ONBOARD_SDK_DIR" >&2
-              exit 1
-            fi
-            tar -xzf "${sdk_crates[0]}" --strip-components=1 -C "$fixture_stage/sdk"
-            tar -xzf "${task_crates[0]}" --strip-components=1 -C "$fixture_stage/task-api"
-            cargo build --manifest-path "$fixture_stage/Cargo.toml" --locked --release \
-              -p observation-skill-fixture --target wasm32-unknown-unknown --target-dir "$fixture_stage/target"
-            install -m755 "$RUNNER_TEMP/skill-host-target/release/read-only-fixture-host" "$RUNNER_TEMP/read-only-fixture-host"
-            install -m644 "$fixture_stage/target/wasm32-unknown-unknown/release/observation_skill_fixture.wasm" \
-              "$RUNNER_TEMP/observation_skill_fixture.wasm"
-          )
-          printf 'ONBOARD_TASK_RUNTIME=%s\n' "$RUNNER_TEMP/read-only-fixture-host" >> "$GITHUB_ENV"
-          printf 'ONBOARD_TASK_FIXTURE_WASM=%s\n' "$RUNNER_TEMP/observation_skill_fixture.wasm" >> "$GITHUB_ENV"
-      - name: Prepare Python verification environment
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3.12-venv python3.12-dev
-          python3.12 -m venv "$RUNNER_TEMP/recorder-venv"
-          "$RUNNER_TEMP/recorder-venv/bin/pip" install --only-binary=:all: --require-hashes -r apps/tests/reader-requirements.txt
-          printf 'RECORDER_CHECK_PYTHON=%s\n' "$RUNNER_TEMP/recorder-venv/bin/python" >> "$GITHUB_ENV"
-          printf 'PYO3_PYTHON=%s\n' "$(command -v python3.12)" >> "$GITHUB_ENV"
-      - name: Run full repository verification
+      - name: Build paired public robot-core for the 5-layer zero-sim gate
         env:
-          CARGO_ARCHIVES_FETCH: "1"
+          ROBOT_CONTROL_REF: ${{ inputs.robot_control_ref || vars.ONBOARD_ROBOT_CONTROL_REF || 'main' }}
+        run: |
+          set -euo pipefail
+          rc_checkout="$RUNNER_TEMP/onboard-robot-control"
+          hwi_src="$(pwd)/target/inputs/onboard-hardware-sdk"
+          git init -q "$rc_checkout"
+          git -C "$rc_checkout" remote add origin https://github.com/mimicverse/onboard-robot-control.git
+          git -C "$rc_checkout" fetch --depth 1 origin "$ROBOT_CONTROL_REF"
+          git -C "$rc_checkout" checkout --detach -q FETCH_HEAD
+          mkdir -p "$rc_checkout/.cargo"
+          cat > "$rc_checkout/.cargo/config.toml" <<EOF
+          [patch.crates-io]
+          onboard-hardware-sdk = { path = "${hwi_src}" }
+          EOF
+          (
+            cd "$rc_checkout"
+            cargo fetch --locked
+            cargo build -p onboard-robot-control-core --bin robot-core --release --locked --offline
+          )
+          printf 'ONBOARD_RUNTIME_EXTRA_BIN_DIRS=%s\n' "$rc_checkout/target/release" >> "$GITHUB_ENV"
+      - name: Fetch locked Cargo dependencies and run full v0.6.0 verification
         run: |
           rustup show active-toolchain
+          cargo fetch --locked
           ci/check.sh

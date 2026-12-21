@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[Unit]
+Description=Onboard v0.6.0 Robot Core (50 Hz RT safety and policy kernel)
+Requires=onboard-deploy-verify.service
+After=onboard-deploy-verify.service
+After=onboard-hal.service
+Wants=onboard-hal.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=onboard-control
+Group=onboard-ipc
+SupplementaryGroups=onboard-ipc
+AllowedCPUs=4-7
+RuntimeDirectory=onboard-core
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0750
+ExecStart=/opt/onboard/current/bin/robot-core --config /etc/onboard/robot-core.json --mlockall
+Restart=on-failure
+RestartSec=1s
+
+# Hardened least-privilege isolation: zero device nodes, 0 network, 0 SQLite, RT mlockall only.
+PrivateNetwork=yes
+PrivateDevices=yes
+DevicePolicy=closed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+UMask=0007
+
+CapabilityBoundingSet=CAP_SYS_NICE
+AmbientCapabilities=CAP_SYS_NICE
+LimitMEMLOCK=infinity
+
+ReadOnlyPaths=/etc/onboard /var/lib/onboard/skills /var/lib/onboard/active-release.bin
+ReadWritePaths=/run/onboard-core -/run/onboard-hal
+
+[Install]
+WantedBy=multi-user.target

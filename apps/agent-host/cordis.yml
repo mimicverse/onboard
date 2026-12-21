@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Reference pointer for onboard/apps/agent-host.
+# The single executable source of truth (SSOT) for the allowlisted Cordis 4.1.0 +
+# DeepSeek Harness 0.2.2-rc.5 plugin graph and embedded attachment/image budgets is:
+#   ./src/start.mjs (`startAgentHost`)
+#
+# Zero shell / fs-local / pty / terminal / sandbox-local / browser / computer-use / ptc
+# plugins are mounted. Do not duplicate the plugin list here.

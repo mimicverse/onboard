@@ -3,54 +3,39 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Use Assistant voice in the Web Console
+# Realtime Voice (`v0.6.0`)
 
-Assistant voice is optional. It requires a configured Realtime relay, network access from the relay to its provider, and provider credentials stored by the relay service. Open the Web Console on localhost or over HTTPS and grant browser access to a microphone. Local simulation controls work offline.
+Voice separates credential isolation (`onboard-realtime-relay`, `User=onboard-relay`, stateless `ONBRTS04` TLS/WSS proxy with zero HAL/core/recordings access) from robot safety enforcement (`robot-app`, `User=onboard-app`, same-origin `GET /api/voice/ws`, in-process `onboard-skill-sdk` catalog projection, and 16 kHz mono PCM16 `/voice-capture.js` AudioWorklet capture).
 
-<a id="use-assistant-voice"></a>
+## Quickstart
 
-## Full-duplex voice, barge-in, and playback
+1. Provision `/etc/onboard/relay-config.json` (see [Relay Configuration](#relay-configuration-onbrts04) below) and the provider API key (`root`-owned `0700` dir / `0600` file, injected via systemd `LoadCredential=realtime-api-token`):
+   ```sh
+   sudo install -d -m 0700 /etc/onboard/credentials
+   printf '%s' "$REALTIME_API_KEY" | sudo install -m 0600 /dev/stdin /etc/onboard/credentials/realtime-api-token
+   ```
+2. Restart services:
+   ```sh
+   sudo systemctl restart onboard-realtime-relay.service robot-app.service
+   ```
+3. Open the Web UI (`http://127.0.0.1:8088` or HTTPS origin), open **Agent**, toggle **Microphone** / **Speaker** / **Camera** as desired, and click **Connect**.
 
-1. Open the Console on loopback or at its configured HTTPS origin. Select **Voice**, allow microphone access, and wait for **Listening**.
-2. Speak naturally over the single full-duplex WebSocket stream (`/api/realtime/ws`). The Console streams 16 kHz mono PCM16 audio up to the relay and plays 24 kHz mono PCM16 assistant audio back as it arrives.
-3. Speaking while the assistant is replying triggers instant barge-in: the Console stops local playback immediately and the relay cancels the active upstream response.
-4. **You** shows what the provider heard. **Assistant** shows its reply. Open **Voice details** to mute or unmute **Monitor audio**, send an optional text message over the same live stream, and inspect the latest **Model action** and **Execution feedback**.
+## Safety & Media Boundaries
 
-Turning off **Monitor audio** mutes local speaker playback while keeping the microphone and live stream active. Turning off **Voice** closes the WebSocket session, releases the microphone, retires pending voice tickets, and releases any voice-held motor or gimbal control lease.
+- **Hardware-First E-Stop**: Voice `emergency_stop` dispatches directly over `PeerRole::EmergencyOnly` to the HAL daemon before WebSocket notification, guard persistence, or logging.
+- **Bounded Turn Budget**: Each user turn caps write steps and reasoning rounds, supports terminal cancellation, and latches E-Stop while keeping `emergency_stop`, `stop_motion`, `skill_stop`, and `skill_cancel` unconditionally reachable.
+- **Immutable Turn Binding & Manual Takeover**: Responses bind to `(subject_id, user_turn_id, response_id, context_revision)`; any manual control (`Start`, `Stop`, `Release torque`, `Body joints`, `E-Stop`) immediately preempts all active/in-flight voice turns via `AuthorityGate`.
+- **Opt-In Media Streams**: `web_preview`, `ai_vision` (validated by capture-time `camera_gen`), `recorder`, `mic_enabled`, and `speaker_enabled` default off (`POST /api/media/streams`); camera frames come strictly from `hal-media.sock`.
 
-If the browser denies microphone access, allow it in site settings and select **Voice** again. If local audio playback fails, check your output device or read the **Assistant** reply in the transcript.
+## Relay Configuration (`ONBRTS04`)
 
-## Closed-loop tools and safety boundaries
+Validate `/etc/onboard/relay-config.json` offline before starting (keys: `version` `1`, `socket` `/run/onboard-relay/relay.sock`, mutually exclusive `console_user` or `console_uid` distinct from relay UID, `endpoint` `wss://...`, `credential_name` `realtime-api-token`, `io_timeout_ms`, `max_connections`):
 
-Conversation works even when the Skill Runtime is offline. On session open and whenever motion state changes, the Console sends a fresh context update fitting within the relay's 16 KiB command frame. Active runs and their protective controls (`Stop`, `Cancel`, and status) are reserved first, followed by eligible skills in selection ID order (up to 32 per update), with body observations and the previous turn using remaining space.
+```sh
+/opt/onboard/current/bin/onboard-realtime-relay check-config \
+  --config /etc/onboard/relay-config.json \
+  --service-uid "$(id -u onboard-relay)" \
+  --enforce-distinct-uid
+```
 
-When authorized by the deployment, the single full-duplex stream supports closed-loop execution and `function_call_output` feedback for:
-
-- **Skill and locomotion tools** (dispatched through the browser's authorized motion session with the same task permissions and device checks as the Skill panel): start an authorized skill, adjust walk velocity within active walk bounds, stop a walk (zero velocity while staying active), query active skill status, or cancel the active skill.
-- **Direct hardware and console tools** (executed on the Console server with automatic feedback to both the assistant and the **Voice details** panel): `emergency_stop`, `read_system_status`, `read_tactile`, `camera_snapshot` (exposed only when a deployment server camera is configured; captures a live JPEG frame from MJPEG server camera streams—hardware H.264/H.265 preview is fMP4-only—and dispatches it to the active Realtime stream while surfacing explicit snapshot errors, without claiming synchronous provider image acceptance), `motor_jog`, `motor_release`, `gimbal_point`, `gimbal_home`, and `gimbal_calibrate`. Motor and gimbal voice actions respect Emergency Stop latching, configured joint limits, and active operator control grants without preempting manual control.
-
-### What the camera shares
-
-Select **Camera** to preview the configured main stream. That stream uses the deployment’s camera-reader permission. If local simulation has no main stream, the browser asks for permission to use this computer’s camera. To recover from a denial, allow access in the browser and select **Camera** again.
-
-With **Voice** off, the camera preview stays in the browser. While Voice is active, **Camera sharing on** indicates that the displayed camera is being sampled and sent over the active Voice WebSocket. The relay prioritizes audio and forwards up to one JPEG per second. Turning off **Camera** or **Voice** immediately stops browser frame capture, advances the stream's camera generation (or marks the stream closed), and blocks queued, cross-batch, or send-waiting frames and snapshots in the Console and relay before WebSocket frame queuing (`start_send`)—continuously draining client revocations ahead of outbound queue backpressure and failing closed if control backlog prevents confirming freshness; bytes already written into the upstream TLS/TCP socket buffer before revocation arrives cannot be un-sent.
-
-The provider can also receive available skill descriptions, a summary of the active run, body pose and gravity direction, and the previous turn’s text. Motion session tokens, device request IDs, raw device denial reasons, and internal diagnostics stay local to the Console and are never forwarded to external Realtime providers.
-
-## Build for your target
-
-- **Linux x86-64 simulator.** The standard runtime includes `onboard-realtime-relay`. Pass `--voice-config /path/to/voice.json` to the launcher and supply your provider credential separately. See [Realtime voice settings](../../docs/simulation.md#realtime-voice).
-
-## Configure a directly managed relay
-
-Run `onboard-realtime-relay serve --config <profile.json>` under its dedicated service UID. The version 1 profile requires `socket`, `console_uid`, `endpoint`, `model`, `voice`, `io_timeout_ms`, and `max_turns`.
-
-Supply the approved Realtime WebSocket endpoint (`wss://...`), model, voice, and optional ASR model in the profile. The relay appends the `model` query parameter and uses the deployment's TLS trust store. Provide the API token through the service manager's `realtime-api-token` credential in `$CREDENTIALS_DIRECTORY`. Keep it out of the profile and browser.
-
-Keep the runtime directory private. Give the Console group access to the socket and have the service manager remove the old listener after shutdown. On connection, the Console and relay verify each other’s peer UID and perform the `ONBRTS01` full-duplex stream handshake.
-
-Before startup, run `onboard-realtime-relay check-config --config <profile.json> --service-uid <approved-uid>`. Record the relay’s `config_sha256`. Match its socket path and protocol (`ONBRTS01`) to the Console’s `realtime_relay` settings. Verify that each service expects the other service’s UID and that the two UIDs are distinct. The offline check reads neither the socket nor the credential.
-
-Connect the Console to the relay with `--realtime-turns <absolute-relay-socket> <relay-uid>`. This opens full-duplex voice conversation and any configured direct hardware tools. To also enable voice control of skills, configure the authorized Task endpoint and motion actions, then append `<absolute-state-directory> <retained-turns> <retention-ms>` to that option. Give the Console a private, pre-existing state directory for retained skill requests so it can query the Task Runtime after a lost reply.
-
-The provider must confirm voice activity detection and mono PCM at 16 kHz input and 24 kHz output. The relay checks the reported output format on every response start and completion, suppresses tool calls from superseded or barge-in-cancelled responses, and forwards only validated tool calls matching the active context.
+Licensed under [GPL-3.0-only](../../LICENSE).

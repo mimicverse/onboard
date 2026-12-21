@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-sim-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust MuJoCo 4.0.1 simulation engine: world compiler, sampled-PD actuator, gimbal, disturbances, skill_eval, and multi-robot companions"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+onboard-hardware-sdk.workspace = true
+onboard-robot-control-policy.workspace = true
+onboard-robot-control-sdk.workspace = true
+onboard-sim-mujoco.workspace = true
+onboard-sim-scenario.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

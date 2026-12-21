@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-sim-mediad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified MuJoCo simulation Media daemon (hal_media SOCK_SEQPACKET + in-process EGL camera + persistent ffmpeg MJPEG + host health)"
+publish = false
+
+[[bin]]
+name = "sim-mediad"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+getrandom = "0.4"
+onboard-hardware-sdk.workspace = true
+onboard-sim-mujoco.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

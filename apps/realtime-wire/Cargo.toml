@@ -3,16 +3,15 @@
 
 [package]
 name = "onboard-realtime-wire"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.93"
-license = "GPL-3.0-only"
-repository = "https://github.com/mimicverse/onboard"
-description = "Shared wire protocol types between Onboard Web Console and realtime voice relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal framed wire codec between robot-app and stateless onboard-realtime-relay"
 publish = false
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
 
 [lints.rust]
 unsafe_code = "forbid"
